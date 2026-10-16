@@ -1,0 +1,74 @@
+# wicket
+
+Auto SSH port-forwarding TUI — the VS Code Remote "port auto-discovery"
+feature, as a standalone tool you own.
+
+Start an app on a remote host; within seconds it is reachable on
+`localhost:<port>` on your machine. Stop the app; the forward is removed.
+
+## Why not just use VS Code / the bash script?
+
+Same mechanism, owned locally:
+
+- **Transport stays OpenSSH.** devtun shells out to the `ssh` CLI, so
+  `~/.ssh/config`, ControlMaster multiplexing, keys and agent behaviour are
+  inherited unchanged. No libssh2, no reimplemented crypto, no surprises.
+- **Self-healing.** The watcher owns the master connection: on network blips
+  it restarts the master and re-forwards everything, like VS Code's reconnect.
+- **Visible state.** Which forwards are live, since when, master up/down,
+  full log — instead of a silent loop you have to `tail`.
+
+## Requirements
+
+- OpenSSH client on your machine
+- Remote host in `~/.ssh/config` with:
+  ```
+  ControlMaster auto
+  ControlPath ~/.ssh/cm-%r@%h:%p
+  ControlPersist 30m
+  ```
+
+## Build & run
+
+```
+cargo build --release
+./target/release/devtun            # watches host "dev-teo"
+./target/release/devtun prod-box   # or any other ssh config alias
+./target/release/devtun --host dev-teo --poll 3
+```
+
+## Keys
+
+| key      | action                     |
+|----------|----------------------------|
+| `q`      | quit (forwards survive)    |
+| `↑`/`↓`/`jk` | select forward         |
+| `d`      | drop selected forward      |
+| `m`      | restart master + re-forward|
+| `p`      | pause / resume watching    |
+
+## How it works
+
+```
+┌──────────┐   ssh -O check/forward/cancel   ┌─────────────┐
+│  devtun  │ ◄────────────────────────────►  │ ssh (local) │
+│ watcher  │   ssh host "ss -tlnH …"         │  master -MNf│
+└────┬─────┘                                 └──────┬──────┘
+     │ Snapshot/Log                                 │ forwarded channels
+     ▼                                              ▼
+┌──────────┐                                 ┌─────────────┐
+│  TUI     │                                 │   dev-teo   │
+└──────────┘                                 └─────────────┘
+```
+
+1. Ensure a ControlMaster connection exists (`ssh -MNf`).
+2. Poll remote listening sockets (`ss -tlnH`).
+3. Diff against registry; `ssh -O forward` for new ports, `-O cancel` for gone ones.
+4. Repeat; survive death of terminals, TUI, and network.
+
+## Roadmap
+
+- [ ] Reverse direction (`-R`) with an explicit allowlist
+- [ ] Config file (~/.config/devtun.toml): per-host poll interval, skip/allow lists
+- [ ] Throughput counters per forward (like tunnel9)
+- [ ] `cargo install` / release binaries
