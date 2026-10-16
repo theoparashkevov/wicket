@@ -1,0 +1,10 @@
+[package]
+name = "devtun"
+version = "0.1.0"
+edition = "2021"
+description = "Auto SSH port-forwarding TUI (VS Code Remote-style listener autodiscovery)"
+license = "MIT"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.28"

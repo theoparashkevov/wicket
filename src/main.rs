@@ -1,0 +1,58 @@
+mod ssh;
+mod tui;
+mod watcher;
+
+use std::sync::mpsc::channel;
+use std::thread;
+use std::time::Duration;
+
+fn main() {
+    let mut host = "dev-teo".to_string();
+    let mut poll_secs: u64 = 5;
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    host = v.clone();
+                }
+            }
+            "--poll" => {
+                i += 1;
+                if let Some(v) = args.get(i).and_then(|v| v.parse().ok()) {
+                    poll_secs = v;
+                }
+            }
+            "-h" | "--help" => {
+                eprintln!(
+                    "devtun — auto SSH port-forwarding TUI (VS Code Remote-style)\n\nUSAGE:\n    devtun [--host <host>] [--poll <seconds>]\n\nThe host must exist in ~/.ssh/config with ControlMaster/ControlPath configured."
+                );
+                return;
+            }
+            other => host = other.to_string(),
+        }
+        i += 1;
+    }
+
+    let host_tui = host.clone();
+
+    let (ev_tx, ev_rx) = channel::<watcher::Event>();
+    let (cmd_tx, cmd_rx) = channel::<watcher::Command>();
+
+    thread::spawn(move || {
+        watcher::run(
+            ssh::Ssh { host },
+            Duration::from_secs(poll_secs),
+            ev_tx,
+            cmd_rx,
+        )
+    });
+
+    if let Err(e) = tui::run(host_tui, ev_rx, cmd_tx) {
+        eprintln!("devtun: {e}");
+        std::process::exit(1);
+    }
+}
