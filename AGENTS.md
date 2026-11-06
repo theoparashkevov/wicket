@@ -31,6 +31,22 @@ watcher communicate exclusively through the two mpsc channels created in
   Adding a feature = extend `watcher::Command`/`Event`, not new channels.
 - No async runtime; threads + `mpsc` + `recv_timeout` polling loop.
 
+## Branch flow
+
+- `main` is the release branch. `development` is the integration branch.
+- Every feature branches off `development` as
+  `feature/<short-kebab-name>`; when done it is merged back into
+  `development`. Releases merge `development` into `main`.
+- Never commit features directly on `main` or `development`.
+
+## TUI keybinds
+
+- `q` quit · `↑↓`/`jk` select · `d` drop forward · `m` restart master ·
+  `p` pause
+- `v`/`Tab` next view mode, `V`/`Shift-Tab` previous (compact / normal /
+  detailed — detailed enlarges the log and hides nothing; compact hides it)
+- `+`/`-` raise/lower log verbosity (debug / info / warn)
+
 ## Operational notes
 
 - Remote host must be in `~/.ssh/config` with ControlMaster/ControlPath/

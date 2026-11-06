@@ -1,6 +1,6 @@
 //! ratatui frontend: forwards list, log, footer status line.
 
-use crate::watcher::{Command, Event, Forward};
+use crate::watcher::{Command, Event, Forward, Level};
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -19,13 +19,48 @@ use std::time::Duration;
 const ACCENT: Color = Color::Rgb(94, 234, 212); // #5eead4
 const MUTED: Color = Color::Rgb(120, 128, 138);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Compact,
+    Normal,
+    Detailed,
+}
+
+impl ViewMode {
+    fn next(self) -> Self {
+        match self {
+            ViewMode::Compact => ViewMode::Normal,
+            ViewMode::Normal => ViewMode::Detailed,
+            ViewMode::Detailed => ViewMode::Compact,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            ViewMode::Compact => ViewMode::Detailed,
+            ViewMode::Normal => ViewMode::Compact,
+            ViewMode::Detailed => ViewMode::Normal,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ViewMode::Compact => "compact",
+            ViewMode::Normal => "normal",
+            ViewMode::Detailed => "detailed",
+        }
+    }
+}
+
 struct App {
     host: String,
     forwards: Vec<Forward>,
-    log: Vec<String>,
+    log: Vec<(Level, String)>,
     list_state: ListState,
     paused: bool,
     master: bool,
+    view: ViewMode,
+    log_level: Level,
 }
 
 pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result<()> {
@@ -41,14 +76,16 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
         list_state: ListState::default(),
         paused: false,
         master: false,
+        view: ViewMode::Normal,
+        log_level: Level::Info,
     };
 
     'ui: loop {
         while let Ok(ev) = rx.try_recv() {
             match ev {
-                Event::Log(m) => {
-                    app.log.push(m);
-                    if app.log.len() > 200 {
+                Event::Log(level, m) => {
+                    app.log.push((level, m));
+                    if app.log.len() > 500 {
                         app.log.remove(0);
                     }
                 }
@@ -103,6 +140,26 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
                         app.paused = !app.paused;
                         let _ = tx.send(Command::TogglePause);
                     }
+                    KeyCode::Tab | KeyCode::Char('v') => {
+                        app.view = app.view.next();
+                    }
+                    KeyCode::BackTab | KeyCode::Char('V') => {
+                        app.view = app.view.prev();
+                    }
+                    KeyCode::Char('+') | KeyCode::Char('=') => {
+                        app.log_level = match app.log_level {
+                            Level::Debug => Level::Debug,
+                            Level::Info => Level::Debug,
+                            Level::Warn => Level::Info,
+                        };
+                    }
+                    KeyCode::Char('-') => {
+                        app.log_level = match app.log_level {
+                            Level::Debug => Level::Info,
+                            Level::Info => Level::Warn,
+                            Level::Warn => Level::Warn,
+                        };
+                    }
                     _ => {}
                 }
             }
@@ -129,12 +186,27 @@ fn fmt_elapsed(d: Duration) -> String {
     }
 }
 
+fn level_color(level: Level) -> Color {
+    match level {
+        Level::Debug => MUTED,
+        Level::Info => Color::White,
+        Level::Warn => Color::Yellow,
+    }
+}
+
 fn ui(f: &mut ratatui::Frame, app: &mut App) {
+    let show_log = app.view != ViewMode::Compact;
+    let log_height = match app.view {
+        ViewMode::Compact => 0,
+        ViewMode::Normal => 8,
+        ViewMode::Detailed => 16,
+    };
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(6),
-            Constraint::Length(8),
+            Constraint::Length(log_height),
             Constraint::Length(1),
         ])
         .split(f.area());
@@ -143,20 +215,45 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         .forwards
         .iter()
         .map(|fwd| {
-            ListItem::new(Line::from(vec![
-                Span::styled(format!(" :{:<5}", fwd.port), Style::default().fg(ACCENT)),
-                Span::raw(format!("localhost:{} ", fwd.port)),
-                Span::styled("->", Style::default().fg(MUTED)),
-                Span::raw(format!(" {}:{}  ", app.host, fwd.port)),
-                Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
-            ]))
+            let line = match app.view {
+                ViewMode::Compact => Line::from(vec![
+                    Span::styled(format!(" :{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                    Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
+                ]),
+                ViewMode::Normal => Line::from(vec![
+                    Span::styled(format!(" :{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                    Span::raw(format!("localhost:{} ", fwd.port)),
+                    Span::styled("->", Style::default().fg(MUTED)),
+                    Span::raw(format!(" {}:{}  ", app.host, fwd.port)),
+                    Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
+                ]),
+                ViewMode::Detailed => Line::from(vec![
+                    Span::styled(format!(" :{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                    Span::raw(format!("localhost:{} ", fwd.port)),
+                    Span::styled("->", Style::default().fg(MUTED)),
+                    Span::raw(format!(" {}:{}  ", app.host, fwd.port)),
+                    Span::raw(format!("up {}  ", fmt_elapsed(fwd.since.elapsed()))),
+                    Span::styled(
+                        format!("ssh -L {0}:localhost:{0} {1}", fwd.port, app.host),
+                        Style::default().fg(MUTED),
+                    ),
+                ]),
+            };
+            ListItem::new(line)
         })
         .collect();
 
     let title = if app.forwards.is_empty() {
-        " forwards · none yet — start an app on the remote ".to_string()
+        format!(
+            " forwards · none yet — start an app on the remote [{}] ",
+            app.view.label()
+        )
     } else {
-        format!(" forwards · {} active ", app.forwards.len())
+        format!(
+            " forwards · {} active [{}] ",
+            app.forwards.len(),
+            app.view.label()
+        )
     };
 
     let list = List::new(items)
@@ -170,13 +267,32 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         .highlight_symbol("  ");
     f.render_stateful_widget(list, chunks[0], &mut app.list_state);
 
-    let log = Paragraph::new(app.log.join("\n")).block(
-        Block::default()
-            .title(" log ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(MUTED)),
-    );
-    f.render_widget(log, chunks[1]);
+    if show_log {
+        let visible: Vec<Line> = app
+            .log
+            .iter()
+            .filter(|(l, _)| *l >= app.log_level)
+            .map(|(l, m)| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("{:<5} ", format!("{l:?}").to_lowercase()),
+                        Style::default().fg(level_color(*l)),
+                    ),
+                    Span::raw(m),
+                ])
+            })
+            .collect();
+        let log = Paragraph::new(visible).block(
+            Block::default()
+                .title(format!(
+                    " log [{}] ",
+                    format!("{:?}", app.log_level).to_lowercase()
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(MUTED)),
+        );
+        f.render_widget(log, chunks[1]);
+    }
 
     let dot = if app.master {
         Span::styled("●", Style::default().fg(Color::Green))
@@ -198,9 +314,13 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         Span::styled(" d ", Style::default().fg(ACCENT)),
         Span::raw("drop · "),
         Span::styled(" m ", Style::default().fg(ACCENT)),
-        Span::raw("restart master · "),
+        Span::raw("master · "),
         Span::styled(" p ", Style::default().fg(ACCENT)),
-        Span::raw("pause"),
+        Span::raw("pause · "),
+        Span::styled(" v ", Style::default().fg(ACCENT)),
+        Span::raw("view · "),
+        Span::styled(" +/- ", Style::default().fg(ACCENT)),
+        Span::raw("log verbosity"),
     ]);
     f.render_widget(Paragraph::new(footer), chunks[2]);
 }
