@@ -1,6 +1,6 @@
 //! Thin adapter over the OpenSSH client binary.
 //!
-//! devtun deliberately does NOT implement SSH itself: it drives the same
+//! wicket deliberately does NOT implement SSH itself: it drives the same
 //! `ssh` CLI that the bash version used, so ControlMaster, ~/.ssh/config,
 //! keys and agent behaviour are inherited unchanged. Swap this module if the
 //! transport ever changes; nothing else should care.
@@ -63,15 +63,27 @@ impl Ssh {
 
     pub fn add_forward(&self, port: u16) -> bool {
         let spec = format!("{port}:127.0.0.1:{port}");
-        self.run(&["-O".into(), "forward".into(), "-L".into(), spec, self.host.clone()])
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        self.run(&[
+            "-O".into(),
+            "forward".into(),
+            "-L".into(),
+            spec,
+            self.host.clone(),
+        ])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
     }
 
     pub fn cancel_forward(&self, port: u16) -> bool {
         let spec = format!("{port}:127.0.0.1:{port}");
-        self.run(&["-O".into(), "cancel".into(), "-L".into(), spec, self.host.clone()])
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        self.run(&[
+            "-O".into(),
+            "cancel".into(),
+            "-L".into(),
+            spec,
+            self.host.clone(),
+        ])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
     }
 }

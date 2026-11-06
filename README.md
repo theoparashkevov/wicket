@@ -10,7 +10,7 @@ Start an app on a remote host; within seconds it is reachable on
 
 Same mechanism, owned locally:
 
-- **Transport stays OpenSSH.** devtun shells out to the `ssh` CLI, so
+- **Transport stays OpenSSH.** wicket shells out to the `ssh` CLI, so
   `~/.ssh/config`, ControlMaster multiplexing, keys and agent behaviour are
   inherited unchanged. No libssh2, no reimplemented crypto, no surprises.
 - **Self-healing.** The watcher owns the master connection: on network blips
@@ -32,9 +32,9 @@ Same mechanism, owned locally:
 
 ```
 cargo build --release
-./target/release/devtun            # watches host "dev-teo"
-./target/release/devtun prod-box   # or any other ssh config alias
-./target/release/devtun --host dev-teo --poll 3
+./target/release/wicket            # watches host "dev-teo"
+./target/release/wicket prod-box   # or any other ssh config alias
+./target/release/wicket --host dev-teo --poll 3
 ```
 
 ## Keys
@@ -51,7 +51,7 @@ cargo build --release
 
 ```
 ┌──────────┐   ssh -O check/forward/cancel   ┌─────────────┐
-│  devtun  │ ◄────────────────────────────►  │ ssh (local) │
+│  wicket  │ ◄────────────────────────────►  │ ssh (local) │
 │ watcher  │   ssh host "ss -tlnH …"         │  master -MNf│
 └────┬─────┘                                 └──────┬──────┘
      │ Snapshot/Log                                 │ forwarded channels
@@ -69,6 +69,6 @@ cargo build --release
 ## Roadmap
 
 - [ ] Reverse direction (`-R`) with an explicit allowlist
-- [ ] Config file (~/.config/devtun.toml): per-host poll interval, skip/allow lists
+- [ ] Config file (~/.config/wicket.toml): per-host poll interval, skip/allow lists
 - [ ] Throughput counters per forward (like tunnel9)
 - [ ] `cargo install` / release binaries

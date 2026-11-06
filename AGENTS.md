@@ -1,0 +1,39 @@
+# AGENTS.md
+
+## What this is
+
+`wicket` — an auto SSH port-forwarding TUI (VS Code Remote-style listener
+autodiscovery). Single Rust binary, no workspace, no tests yet. The crate,
+binary, and repo directory are all named `wicket`.
+
+## Layout
+
+- `src/main.rs` — CLI arg parsing and thread wiring only. No logic lives here.
+- `src/ssh.rs` — the ONLY place that talks to the `ssh` CLI. Thin adapter;
+  transport must stay OpenSSH (ControlMaster etc.). Nothing else should
+  spawn processes.
+- `src/watcher.rs` — the state machine that owns the master connection and
+  the forward registry. Runs on its own thread; talks to the TUI only via
+  `Event`/`Command` channels (`watcher::Event`, `watcher::Command`).
+- `src/tui.rs` — ratatui/crossterm frontend. Renders `Event` state, sends
+  `Command`s. Must not call `ssh` directly.
+
+Dependency direction: `main → {tui, watcher} → watcher → ssh`. The TUI and
+watcher communicate exclusively through the two mpsc channels created in
+`main`.
+
+## Conventions
+
+- Rust 2021 edition. Dependencies: `ratatui 0.29`, `crossterm 0.28`.
+- `cargo build --release` is the build; there is no test suite, CI, or
+  formatter config yet — run `cargo fmt` before committing.
+- Architecture rule: swapping the transport = rewrite `ssh.rs` only.
+  Adding a feature = extend `watcher::Command`/`Event`, not new channels.
+- No async runtime; threads + `mpsc` + `recv_timeout` polling loop.
+
+## Operational notes
+
+- Remote host must be in `~/.ssh/config` with ControlMaster/ControlPath/
+  ControlPersist (see README).
+- Default host is hardcoded as `"dev-teo"` in `main.rs`.
+- Forwards survive quitting the TUI via ControlPersist.

@@ -91,7 +91,13 @@ pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
 
                 for &p in &ports {
                     if !registry.contains_key(&p) && ssh.add_forward(p) {
-                        registry.insert(p, Forward { port: p, since: Instant::now() });
+                        registry.insert(
+                            p,
+                            Forward {
+                                port: p,
+                                since: Instant::now(),
+                            },
+                        );
                         let _ = tx.send(Event::Log(format!(
                             "forwarded   :{p}   (localhost:{p} -> {}:{p})",
                             ssh.host
@@ -120,9 +126,7 @@ pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
                 }
             }
             None => {
-                if last_poll_error
-                    .map_or(true, |t| t.elapsed() > Duration::from_secs(30))
-                {
+                if last_poll_error.map_or(true, |t| t.elapsed() > Duration::from_secs(30)) {
                     let _ = tx.send(Event::Log(
                         "poll failed — is the host reachable? (retrying)".into(),
                     ));

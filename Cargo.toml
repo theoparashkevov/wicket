@@ -1,5 +1,5 @@
 [package]
-name = "devtun"
+name = "wicket"
 version = "0.1.0"
 edition = "2021"
 description = "Auto SSH port-forwarding TUI (VS Code Remote-style listener autodiscovery)"

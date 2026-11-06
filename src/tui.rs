@@ -3,7 +3,9 @@
 use crate::watcher::{Command, Event, Forward};
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind};
 use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -54,7 +56,10 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
                     app.forwards = fs;
                     let n = app.forwards.len();
                     match app.list_state.selected() {
-                        Some(i) if i >= n => app.list_state.select(if n == 0 { None } else { Some(n - 1) }),
+                        Some(i) if i >= n => {
+                            app.list_state
+                                .select(if n == 0 { None } else { Some(n - 1) })
+                        }
                         None if n > 0 => app.list_state.select(Some(0)),
                         _ => {}
                     }
@@ -86,10 +91,7 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
                         }
                     }
                     KeyCode::Char('d') => {
-                        if let Some(f) = app
-                            .list_state
-                            .selected()
-                            .and_then(|i| app.forwards.get(i))
+                        if let Some(f) = app.list_state.selected().and_then(|i| app.forwards.get(i))
                         {
                             let _ = tx.send(Command::Drop(f.port));
                         }

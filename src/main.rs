@@ -28,7 +28,7 @@ fn main() {
             }
             "-h" | "--help" => {
                 eprintln!(
-                    "devtun — auto SSH port-forwarding TUI (VS Code Remote-style)\n\nUSAGE:\n    devtun [--host <host>] [--poll <seconds>]\n\nThe host must exist in ~/.ssh/config with ControlMaster/ControlPath configured."
+                    "wicket — auto SSH port-forwarding TUI (VS Code Remote-style)\n\nUSAGE:\n    wicket [--host <host>] [--poll <seconds>]\n\nThe host must exist in ~/.ssh/config with ControlMaster/ControlPath configured."
                 );
                 return;
             }
@@ -52,7 +52,7 @@ fn main() {
     });
 
     if let Err(e) = tui::run(host_tui, ev_rx, cmd_tx) {
-        eprintln!("devtun: {e}");
+        eprintln!("wicket: {e}");
         std::process::exit(1);
     }
 }
