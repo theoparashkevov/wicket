@@ -46,6 +46,8 @@ watcher communicate exclusively through the two mpsc channels created in
 - `v`/`Tab` next view mode, `V`/`Shift-Tab` previous (compact / normal /
   detailed — detailed enlarges the log and hides nothing; compact hides it)
 - `+`/`-` raise/lower log verbosity (debug / info / warn)
+- `PgUp`/`PgDown` scroll the log, `g`/`G` jump to oldest/newest; log
+  auto-follows new lines when scrolled to the bottom
 
 ## Operational notes
 
