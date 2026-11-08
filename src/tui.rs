@@ -148,6 +148,18 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
                             app.confirm_drop = Some(f.port);
                         }
                     }
+                    KeyCode::Char('c') | KeyCode::Char('y') => {
+                        if let Some(f) = app.list_state.selected().and_then(|i| app.forwards.get(i))
+                        {
+                            let cmd = format!("ssh -L {0}:localhost:{0} {1}", f.port, app.host);
+                            match crate::ssh::copy_to_clipboard(&cmd) {
+                                Ok(()) => app
+                                    .log
+                                    .push((Level::Info, format!("copied to clipboard: {cmd}"))),
+                                Err(e) => app.log.push((Level::Warn, format!("clipboard: {e}"))),
+                            }
+                        }
+                    }
                     KeyCode::Char('m') => {
                         let _ = tx.send(Command::RestartMaster);
                     }
@@ -364,6 +376,8 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         Span::raw(" select · "),
         Span::styled(" d ", Style::default().fg(ACCENT)),
         Span::raw("drop · "),
+        Span::styled(" c ", Style::default().fg(ACCENT)),
+        Span::raw("copy · "),
         Span::styled(" m ", Style::default().fg(ACCENT)),
         Span::raw("master · "),
         Span::styled(" p ", Style::default().fg(ACCENT)),
