@@ -14,7 +14,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Terminal;
 use std::io;
 use std::sync::mpsc::{Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ACCENT: Color = Color::Rgb(94, 234, 212); // #5eead4
 const MUTED: Color = Color::Rgb(120, 128, 138);
@@ -65,6 +65,8 @@ struct App {
     log_scroll: u16,
     /// pending drop confirmation: the port awaiting a y/n answer
     confirm_drop: Option<u16>,
+    /// transient banner: (text, color, when it was set); auto-clears
+    flash: Option<(String, Color, Instant)>,
 }
 
 pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result<()> {
@@ -84,7 +86,11 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
         log_level: Level::Info,
         log_scroll: 0,
         confirm_drop: None,
+        flash: None,
     };
+
+    let mut prev_ports: Vec<u16> = Vec::new();
+    let mut prev_master = false;
 
     'ui: loop {
         while let Ok(ev) = rx.try_recv() {
@@ -96,6 +102,32 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
                     }
                 }
                 Event::Snapshot(fs) => {
+                    let new_ports: Vec<u16> = fs.iter().map(|f| f.port).collect();
+                    let added: Vec<u16> = new_ports
+                        .iter()
+                        .copied()
+                        .filter(|p| !prev_ports.contains(p))
+                        .collect();
+                    let removed: Vec<u16> = prev_ports
+                        .iter()
+                        .copied()
+                        .filter(|p| !new_ports.contains(p))
+                        .collect();
+                    if added.len() == 1 && removed.is_empty() {
+                        app.flash = Some((
+                            format!("+ :{} forwarded", added[0]),
+                            Color::Green,
+                            Instant::now(),
+                        ));
+                    } else if removed.len() == 1 && added.is_empty() {
+                        app.flash = Some((
+                            format!("− :{} dropped", removed[0]),
+                            Color::Red,
+                            Instant::now(),
+                        ));
+                    }
+                    prev_ports = new_ports;
+
                     app.forwards = fs;
                     let n = app.forwards.len();
                     match app.list_state.selected() {
@@ -107,7 +139,21 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
                         _ => {}
                     }
                 }
-                Event::Master(up) => app.master = up,
+                Event::Master(up) => {
+                    if up != prev_master {
+                        app.flash = Some((
+                            if up {
+                                "master connection up".into()
+                            } else {
+                                "master connection down".into()
+                            },
+                            if up { Color::Green } else { Color::Red },
+                            Instant::now(),
+                        ));
+                        prev_master = up;
+                    }
+                    app.master = up;
+                }
             }
         }
 
@@ -305,6 +351,31 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("  ");
     f.render_stateful_widget(list, chunks[0], &mut app.list_state);
+
+    // transient event banner; auto-clears after 3s
+    if let Some((msg, color, since)) = &app.flash {
+        if since.elapsed() > Duration::from_secs(3) {
+            app.flash = None;
+        } else {
+            use ratatui::layout::{Alignment, Rect};
+            let area = Rect {
+                x: f.area().width.saturating_sub(msg.len() as u16 + 6) / 2,
+                y: 0,
+                width: (msg.len() as u16 + 6).min(f.area().width),
+                height: 1,
+            };
+            let banner = Paragraph::new(format!("  {msg}  "))
+                .style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(*color)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .alignment(Alignment::Center);
+            f.render_widget(ratatui::widgets::Clear, area);
+            f.render_widget(banner, area);
+        }
+    }
 
     if show_log {
         let visible: Vec<Line> = app
