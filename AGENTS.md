@@ -20,8 +20,9 @@ binary, and repo directory are all named `wicket`.
   `Command`s. Must not call `ssh` directly.
 
 Dependency direction: `main → {tui, watcher} → watcher → ssh`. The TUI and
-watcher communicate exclusively through the two mpsc channels created in
-`main`.
+watchers communicate over mpsc: one shared `Event` channel (every event is
+tagged with its host) and one `Command` channel per host (main wires one
+watcher thread per host; the TUI routes commands by host).
 
 ## Conventions
 
@@ -43,8 +44,9 @@ watcher communicate exclusively through the two mpsc channels created in
 
 ## TUI keybinds
 
-- `q` quit · `↑↓`/`jk` select · `d` drop forward · `m` restart master ·
-  `p` pause · `c`/`y` copy selected forward's `ssh -L` command to clipboard
+- `q` quit · `↑↓`/`jk` select · `d` drop forward · `m` restart selected
+  host's master · `p` pause selected host · `c`/`y` copy selected forward's
+  `ssh -L` command to clipboard
 - `v`/`Tab` next view mode, `V`/`Shift-Tab` previous (compact / normal /
   detailed — detailed enlarges the log and hides nothing; compact hides it)
 - `+`/`-` raise/lower log verbosity (debug / info / warn)

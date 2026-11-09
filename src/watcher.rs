@@ -24,18 +24,19 @@ pub enum Level {
 }
 
 pub enum Event {
-    Log(Level, String),
-    Snapshot(Vec<Forward>),
-    Master(bool),
-    /// startup SSH context detection: description of the inbound session
-    /// (Some when wicket runs inside SSH) and the master role string
-    Context(Option<String>, String),
+    Log(String, Level, String),
+    Snapshot(String, Vec<Forward>),
+    Master(String, bool),
+    /// startup SSH context detection: host, inbound session description
+    /// (Some when wicket runs inside SSH), master role string
+    Context(String, Option<String>, String),
 }
 
 pub enum Command {
-    RestartMaster,
-    Drop(u16),
-    TogglePause,
+    /// all commands are routed by host; watchers ignore other hosts
+    RestartMaster(String),
+    Drop(String, u16),
+    TogglePause(String),
 }
 
 /// how long to wait before retrying a failed forward
@@ -113,6 +114,7 @@ pub fn run(
     tx: Sender<Event>,
     rx: Receiver<Command>,
 ) {
+    let host = ssh.host.clone();
     let mut registry: BTreeMap<u16, Forward> = BTreeMap::new();
     let mut paused = false;
     let mut last_poll_error: Option<Instant> = None;
@@ -120,6 +122,7 @@ pub fn run(
     let mut next_master_attempt: Option<Instant> = None;
 
     let _ = tx.send(Event::Log(
+        host.clone(),
         Level::Info,
         format!(
             "watching {} (poll {}s) — forwards survive Ctrl-C via ControlPersist",
@@ -156,6 +159,7 @@ pub fn run(
     };
 
     let _ = tx.send(Event::Log(
+        host.clone(),
         Level::Info,
         format!(
             "ssh context: {} | {}",
@@ -163,7 +167,7 @@ pub fn run(
             master_role
         ),
     ));
-    let _ = tx.send(Event::Context(inbound, master_role));
+    let _ = tx.send(Event::Context(host.clone(), inbound, master_role));
 
     // reconcile stale state: OpenSSH offers no way to list a master's
     // forwards, so closing any existing master tears down ALL of them —
@@ -171,6 +175,7 @@ pub fn run(
     // re-forwards whatever is actually listening, from a clean slate.
     ssh.exit_master();
     let _ = tx.send(Event::Log(
+        host.clone(),
         Level::Debug,
         "reconciled: closed any pre-existing master and its forwards".into(),
     ));
@@ -212,11 +217,15 @@ pub fn run(
             continue;
         }
         if !ssh.check_master() {
-            let _ = tx.send(Event::Master(false));
+            let _ = tx.send(Event::Master(host.clone(), false));
             registry.clear();
-            let _ = tx.send(Event::Snapshot(registry.values().cloned().collect()));
+            let _ = tx.send(Event::Snapshot(
+                host.clone(),
+                registry.values().cloned().collect(),
+            ));
             if master_failures == 0 {
                 let _ = tx.send(Event::Log(
+                    host.clone(),
                     Level::Warn,
                     "master down — restarting and re-forwarding everything".into(),
                 ));
@@ -225,13 +234,14 @@ pub fn run(
                 Ok(()) => {
                     master_failures = 0;
                     next_master_attempt = None;
-                    let _ = tx.send(Event::Master(true));
+                    let _ = tx.send(Event::Master(host.clone(), true));
                 }
                 Err(e) => {
                     master_failures += 1;
                     let delay = master_backoff(master_failures);
                     next_master_attempt = Some(Instant::now() + delay);
                     let _ = tx.send(Event::Log(
+                        host.clone(),
                         Level::Debug,
                         format!("master failed ({e}), retry in {}s", delay.as_secs()),
                     ));
@@ -241,7 +251,7 @@ pub fn run(
         } else {
             master_failures = 0;
             next_master_attempt = None;
-            let _ = tx.send(Event::Master(true));
+            let _ = tx.send(Event::Master(host.clone(), true));
         }
 
         // --- poll listeners, diff, act ---
@@ -250,6 +260,7 @@ pub fn run(
                 last_poll_error = None;
                 let ports = parse_ports(&socks, &include, &exclude);
                 let _ = tx.send(Event::Log(
+                    host.clone(),
                     Level::Debug,
                     format!("poll ok — {} remote listener(s)", ports.len()),
                 ));
@@ -280,6 +291,7 @@ pub fn run(
                             },
                         );
                         let _ = tx.send(Event::Log(
+                            host.clone(),
                             Level::Info,
                             format!("forwarded   :{p}   (localhost:{p} -> {}:{p})", ssh.host),
                         ));
@@ -296,6 +308,7 @@ pub fn run(
                         );
                         if first {
                             let _ = tx.send(Event::Log(
+                                host.clone(),
                                 Level::Warn,
                                 format!(
                                     "⚠ :{p}   forward failed — retrying every {}s",
@@ -304,6 +317,7 @@ pub fn run(
                             ));
                         } else {
                             let _ = tx.send(Event::Log(
+                                host.clone(),
                                 Level::Debug,
                                 format!("⚠ :{p}   forward retry failed"),
                             ));
@@ -319,6 +333,7 @@ pub fn run(
                     if ssh.cancel_forward(p) || had_error {
                         registry.remove(&p);
                         let _ = tx.send(Event::Log(
+                            host.clone(),
                             Level::Info,
                             format!("dropped     :{p}   (app no longer listening)"),
                         ));
@@ -327,12 +342,16 @@ pub fn run(
                 }
 
                 if changed {
-                    let _ = tx.send(Event::Snapshot(registry.values().cloned().collect()));
+                    let _ = tx.send(Event::Snapshot(
+                        host.clone(),
+                        registry.values().cloned().collect(),
+                    ));
                 }
             }
             None => {
                 if last_poll_error.map_or(true, |t| t.elapsed() > Duration::from_secs(30)) {
                     let _ = tx.send(Event::Log(
+                        host.clone(),
                         Level::Warn,
                         "poll failed — is the host reachable? (retrying)".into(),
                     ));
@@ -352,10 +371,15 @@ fn process_command(
     next_master_attempt: &mut Option<Instant>,
     cmd: Command,
 ) {
+    let host = &ssh.host;
     match cmd {
-        Command::TogglePause => {
+        Command::TogglePause(target) => {
+            if target != *host {
+                return;
+            }
             *paused = !*paused;
             let _ = tx.send(Event::Log(
+                host.clone(),
                 Level::Info,
                 if *paused {
                     "paused".into()
@@ -364,37 +388,59 @@ fn process_command(
                 },
             ));
         }
-        Command::RestartMaster => {
+        Command::RestartMaster(target) => {
+            if target != *host {
+                return;
+            }
             // manual restarts reset the backoff so they take effect now
             *master_failures = 0;
             *next_master_attempt = None;
-            let _ = tx.send(Event::Log(Level::Info, "restarting master…".into()));
+            let _ = tx.send(Event::Log(
+                host.clone(),
+                Level::Info,
+                "restarting master…".into(),
+            ));
             ssh.exit_master();
             registry.clear();
-            let _ = tx.send(Event::Snapshot(registry.values().cloned().collect()));
+            let _ = tx.send(Event::Snapshot(
+                host.clone(),
+                registry.values().cloned().collect(),
+            ));
             match ssh.start_master() {
                 Ok(()) => {
-                    let _ = tx.send(Event::Master(true));
+                    let _ = tx.send(Event::Master(host.clone(), true));
                     let _ = tx.send(Event::Log(
+                        host.clone(),
                         Level::Info,
                         "master up — re-forwarding everything".into(),
                     ));
                 }
                 Err(e) => {
-                    let _ = tx.send(Event::Master(false));
-                    let _ = tx.send(Event::Log(Level::Warn, format!("master failed: {e}")));
+                    let _ = tx.send(Event::Master(host.clone(), false));
+                    let _ = tx.send(Event::Log(
+                        host.clone(),
+                        Level::Warn,
+                        format!("master failed: {e}"),
+                    ));
                 }
             }
         }
-        Command::Drop(port) => {
+        Command::Drop(target, port) => {
+            if target != *host {
+                return;
+            }
             let had_error = registry.get(&port).and_then(|f| f.error.as_ref()).is_some();
             if registry.contains_key(&port) && (ssh.cancel_forward(port) || had_error) {
                 registry.remove(&port);
                 let _ = tx.send(Event::Log(
+                    host.clone(),
                     Level::Info,
                     format!("dropped     :{port}   (manual)"),
                 ));
-                let _ = tx.send(Event::Snapshot(registry.values().cloned().collect()));
+                let _ = tx.send(Event::Snapshot(
+                    host.clone(),
+                    registry.values().cloned().collect(),
+                ));
             }
         }
     }

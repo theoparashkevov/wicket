@@ -11,6 +11,8 @@ use std::path::PathBuf;
 #[derive(Default, Debug)]
 pub struct Config {
     pub host: Option<String>,
+    /// multiple hosts to watch at once (overrides `host` when non-empty)
+    pub hosts: Vec<String>,
     pub poll_secs: Option<u64>,
     /// compact | normal | detailed
     pub view: Option<String>,
@@ -65,6 +67,10 @@ pub fn load() -> Config {
         let value = value.trim().trim_matches('"').trim_matches('\'');
         match key {
             "host" => cfg.host = Some(value.to_string()),
+            "hosts" => match parse_string_list(value) {
+                Ok(hosts) => cfg.hosts = hosts,
+                Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", path.display(), lineno + 1),
+            },
             "poll" | "poll_secs" => match value.parse::<u64>() {
                 Ok(v) => cfg.poll_secs = Some(v),
                 Err(_) => eprintln!(
@@ -112,9 +118,23 @@ fn parse_port_list(value: &str) -> Result<Vec<u16>, String> {
     Ok(ports)
 }
 
+/// Parse `["a", "b"]`-style string lists (brackets optional, quotes optional).
+fn parse_string_list(value: &str) -> Result<Vec<String>, String> {
+    let inner = value.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut items = Vec::new();
+    for part in inner.split(',') {
+        let part = part.trim().trim_matches('"').trim_matches('\'');
+        if part.is_empty() {
+            continue;
+        }
+        items.push(part.to_string());
+    }
+    Ok(items)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_port_list;
+    use super::{parse_port_list, parse_string_list};
 
     #[test]
     fn parses_bracketed_list() {
@@ -131,5 +151,19 @@ mod tests {
     fn rejects_junk() {
         assert!(parse_port_list("[abc]").is_err());
         assert!(parse_port_list("[70000]").is_err());
+    }
+
+    #[test]
+    fn parses_quoted_list() {
+        assert_eq!(
+            parse_string_list(r#"["dev-teo", "prod"]"#).unwrap(),
+            vec!["dev-teo".to_string(), "prod".to_string()]
+        );
+    }
+
+    #[test]
+    fn parses_bare_single() {
+        assert_eq!(parse_string_list("dev-teo").unwrap(), vec!["dev-teo"]);
+        assert!(parse_string_list("[]").unwrap().is_empty());
     }
 }

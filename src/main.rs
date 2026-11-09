@@ -3,26 +3,25 @@ mod ssh;
 mod tui;
 mod watcher;
 
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Sender};
 use std::thread;
 use std::time::Duration;
 
 const USAGE: &str = "wicket — auto SSH port-forwarding TUI (VS Code Remote-style)
 
 USAGE:
-    wicket <host> [--host <host>] [--poll <seconds>]
+    wicket <host> [<host>...] [--host <host>]... [--poll <seconds>]
 
 ARGS:
     host                ssh config alias (same as --host)
 
 OPTIONS:
-    --host <host>       ssh config alias to watch
+    --host <host>       ssh config alias to watch (repeatable)
     --poll <seconds>    seconds between listener scans [default: 5]
     -h, --help          print this help
 
-The host must be given on the command line, via --host, or as `host` in the
-config file. It must exist in ~/.ssh/config with ControlMaster/ControlPath
-configured.";
+Hosts must exist in ~/.ssh/config with ControlMaster/ControlPath configured.
+Multiple hosts can be watched at once; all forwards appear in one list.";
 
 fn fail(msg: &str) -> ! {
     eprintln!("wicket: {msg}\n\n{USAGE}");
@@ -31,13 +30,13 @@ fn fail(msg: &str) -> ! {
 
 fn print_usage() {
     println!(
-        "{USAGE}\n\nConfig: {} (keys: host, poll, view, log_level; CLI flags override)",
+        "{USAGE}\n\nConfig: {} (keys: host, hosts, poll, view, log_level; CLI flags override)",
         config::path().display()
     );
 }
 
-fn parse_args() -> (Option<String>, Option<u64>) {
-    let mut host: Option<String> = None;
+fn parse_args() -> (Vec<String>, Option<u64>) {
+    let mut hosts: Vec<String> = Vec::new();
     let mut poll_secs: Option<u64> = None;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -46,7 +45,7 @@ fn parse_args() -> (Option<String>, Option<u64>) {
         match args[i].as_str() {
             "--host" => {
                 i += 1;
-                host = Some(
+                hosts.push(
                     args.get(i)
                         .map(String::as_str)
                         .filter(|v| !v.starts_with('-'))
@@ -69,46 +68,51 @@ fn parse_args() -> (Option<String>, Option<u64>) {
                 std::process::exit(0);
             }
             other if other.starts_with('-') => fail(&format!("unknown flag `{other}`")),
-            other => {
-                if host.is_some() {
-                    fail(&format!("unexpected extra argument `{other}`"));
-                }
-                host = Some(other.to_string());
-            }
+            other => hosts.push(other.to_string()),
         }
         i += 1;
     }
 
-    (host, poll_secs)
+    hosts.dedup();
+    (hosts, poll_secs)
 }
 
 fn main() {
     let cfg = config::load();
 
-    // precedence: CLI flags > config file; the host has no built-in default
-    let (cli_host, cli_poll) = parse_args();
-    let host = cli_host.or(cfg.host).unwrap_or_else(|| {
-        fail("no host given — pass it as an argument, --host, or set `host` in the config")
-    });
+    // precedence: CLI flags > config file; at least one host is required
+    let (cli_hosts, cli_poll) = parse_args();
+    let hosts = if !cli_hosts.is_empty() {
+        cli_hosts
+    } else if !cfg.hosts.is_empty() {
+        cfg.hosts.clone()
+    } else if let Some(h) = &cfg.host {
+        vec![h.clone()]
+    } else {
+        fail("no host given — pass it as an argument, --host, or set `host`/`hosts` in the config")
+    };
     let poll_secs = cli_poll.or(cfg.poll_secs).unwrap_or(5);
 
-    let host_tui = host.clone();
-
     let (ev_tx, ev_rx) = channel::<watcher::Event>();
-    let (cmd_tx, cmd_rx) = channel::<watcher::Command>();
+    let mut cmd_txs: Vec<(String, Sender<watcher::Command>)> = Vec::new();
+    let include = cfg.include.clone();
+    let exclude = cfg.exclude.clone();
+    let poll = Duration::from_secs(poll_secs);
 
-    thread::spawn(move || {
-        watcher::run(
-            ssh::Ssh { host },
-            Duration::from_secs(poll_secs),
-            cfg.include,
-            cfg.exclude,
-            ev_tx,
-            cmd_rx,
-        )
-    });
+    for host in hosts {
+        let (cmd_tx, cmd_rx) = channel::<watcher::Command>();
+        let ev_tx = ev_tx.clone();
+        let include = include.clone();
+        let exclude = exclude.clone();
+        cmd_txs.push((host.clone(), cmd_tx));
+        thread::spawn(move || {
+            watcher::run(ssh::Ssh { host }, poll, include, exclude, ev_tx, cmd_rx)
+        });
+    }
+    // drop the extra sender so the TUI's channel closes when all watchers end
+    drop(ev_tx);
 
-    if let Err(e) = tui::run(host_tui, cfg.view, cfg.log_level, ev_rx, cmd_tx) {
+    if let Err(e) = tui::run(cfg.view, cfg.log_level, ev_rx, cmd_txs) {
         eprintln!("wicket: {e}");
         std::process::exit(1);
     }
