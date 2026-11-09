@@ -81,26 +81,24 @@ impl Ssh {
         )
     }
 
-    pub fn add_forward(&self, port: u16) -> bool {
-        let spec = format!("{port}:127.0.0.1:{port}");
+    pub fn add_forward(&self, spec: &str) -> bool {
         self.run(&[
             "-O".into(),
             "forward".into(),
             "-L".into(),
-            spec,
+            spec.to_string(),
             self.host.clone(),
         ])
         .map(|o| o.status.success())
         .unwrap_or(false)
     }
 
-    pub fn cancel_forward(&self, port: u16) -> bool {
-        let spec = format!("{port}:127.0.0.1:{port}");
+    pub fn cancel_forward(&self, spec: &str) -> bool {
         self.run(&[
             "-O".into(),
             "cancel".into(),
             "-L".into(),
-            spec,
+            spec.to_string(),
             self.host.clone(),
         ])
         .map(|o| o.status.success())

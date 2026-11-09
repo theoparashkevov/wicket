@@ -10,10 +10,50 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct Forward {
+    /// local port the forward binds
     pub port: u16,
+    /// remote port on the host (defaults to `port` when unmapped)
+    pub remote: u16,
+    /// local bind address
+    pub bind: String,
     pub since: Instant,
     /// set when the last add_forward attempt failed; row shows a warning
     pub error: Option<String>,
+}
+
+impl Forward {
+    /// the `-L` spec for ssh: `[bind:]local:remote-host:remote`
+    pub fn spec(&self) -> String {
+        format!("{}:{}:127.0.0.1:{}", self.bind, self.port, self.remote)
+    }
+}
+
+/// Per-host forward options derived from config.
+#[derive(Clone, Debug)]
+pub struct FwdOptions {
+    /// local bind address for new forwards
+    pub bind: String,
+    /// local:remote port overrides (local 0 = identity default)
+    pub map: Vec<(u16, u16)>,
+}
+
+impl Default for FwdOptions {
+    fn default() -> Self {
+        FwdOptions {
+            bind: "127.0.0.1".into(),
+            map: Vec::new(),
+        }
+    }
+}
+
+impl FwdOptions {
+    pub fn remote_for(&self, port: u16) -> u16 {
+        self.map
+            .iter()
+            .find(|(l, _)| *l == port)
+            .map(|(_, r)| *r)
+            .unwrap_or(port)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -109,6 +149,7 @@ fn diff_ports(registered: &[u16], errored: &[u16], observed: &[u16]) -> (Vec<u16
 pub fn run(
     ssh: Ssh,
     poll: Duration,
+    opts: FwdOptions,
     include: Vec<u16>,
     exclude: Vec<u16>,
     tx: Sender<Event>,
@@ -281,29 +322,31 @@ pub fn run(
                     if registry.contains_key(&p) && !retry_due {
                         continue;
                     }
-                    if ssh.add_forward(p) {
-                        registry.insert(
-                            p,
-                            Forward {
-                                port: p,
-                                since: Instant::now(),
-                                error: None,
-                            },
-                        );
+                    let fwd = Forward {
+                        port: p,
+                        remote: opts.remote_for(p),
+                        bind: opts.bind.clone(),
+                        since: Instant::now(),
+                        error: None,
+                    };
+                    if ssh.add_forward(&fwd.spec()) {
                         let _ = tx.send(Event::Log(
                             host.clone(),
                             Level::Info,
-                            format!("forwarded   :{p}   (localhost:{p} -> {}:{p})", ssh.host),
+                            format!(
+                                "forwarded   :{p}   ({}:{p} -> {}:{})",
+                                fwd.bind, ssh.host, fwd.remote
+                            ),
                         ));
+                        registry.insert(p, fwd);
                         changed = true;
                     } else {
                         let first = !registry.contains_key(&p);
                         registry.insert(
                             p,
                             Forward {
-                                port: p,
-                                since: Instant::now(),
                                 error: Some("add_forward failed".into()),
+                                ..fwd
                             },
                         );
                         if first {
@@ -330,7 +373,13 @@ pub fn run(
                     // a port with a recorded error may never have been
                     // forwarded, so remove it even if cancel fails
                     let had_error = registry.get(&p).and_then(|f| f.error.as_ref()).is_some();
-                    if ssh.cancel_forward(p) || had_error {
+                    // entry is always in the registry for `gone` ports; the
+                    // fallback is a bare identity spec that simply won't match
+                    let spec = registry
+                        .get(&p)
+                        .map(|f| f.spec())
+                        .unwrap_or_else(|| format!("127.0.0.1:{p}:127.0.0.1:{p}"));
+                    if ssh.cancel_forward(&spec) || had_error {
                         registry.remove(&p);
                         let _ = tx.send(Event::Log(
                             host.clone(),
@@ -430,7 +479,12 @@ fn process_command(
                 return;
             }
             let had_error = registry.get(&port).and_then(|f| f.error.as_ref()).is_some();
-            if registry.contains_key(&port) && (ssh.cancel_forward(port) || had_error) {
+            let spec = registry.get(&port).map(|f| f.spec());
+            let cancelled = spec
+                .as_deref()
+                .map(|s| ssh.cancel_forward(s))
+                .unwrap_or(false);
+            if registry.contains_key(&port) && (cancelled || had_error) {
                 registry.remove(&port);
                 let _ = tx.send(Event::Log(
                     host.clone(),

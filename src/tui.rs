@@ -254,7 +254,7 @@ pub fn run(
                     KeyCode::Char('c') | KeyCode::Char('y') => {
                         if let Some(e) = app.list_state.selected().and_then(|i| app.entries.get(i))
                         {
-                            let cmd = format!("ssh -L {0}:localhost:{0} {1}", e.fwd.port, e.host);
+                            let cmd = format!("ssh -L {} {}", e.fwd.spec(), e.host);
                             match crate::ssh::copy_to_clipboard(&cmd) {
                                 Ok(()) => app.log.push((
                                     Level::Info,
@@ -408,6 +408,8 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 .error
                 .as_ref()
                 .map(|_| Span::styled("⚠ ", Style::default().fg(Color::Yellow)));
+            let local = format!("{}:{}", fwd.bind, fwd.port);
+            let remote = format!("{host}:{}", fwd.remote);
             let mut line = match app.view {
                 ViewMode::Compact => Line::from(vec![
                     Span::styled(format!("{host} "), Style::default().fg(MUTED)),
@@ -417,22 +419,19 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 ViewMode::Normal => Line::from(vec![
                     Span::styled(format!("{host} "), Style::default().fg(MUTED)),
                     Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
-                    Span::raw(format!("localhost:{} ", fwd.port)),
+                    Span::raw(format!("{local} ")),
                     Span::styled("->", Style::default().fg(MUTED)),
-                    Span::raw(format!(" {host}:{}  ", fwd.port)),
+                    Span::raw(format!(" {remote}  ")),
                     Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
                 ]),
                 ViewMode::Detailed => Line::from(vec![
                     Span::styled(format!("{host} "), Style::default().fg(MUTED)),
                     Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
-                    Span::raw(format!("localhost:{} ", fwd.port)),
+                    Span::raw(format!("{local} ")),
                     Span::styled("->", Style::default().fg(MUTED)),
-                    Span::raw(format!(" {host}:{}  ", fwd.port)),
+                    Span::raw(format!(" {remote}  ")),
                     Span::raw(format!("up {}  ", fmt_elapsed(fwd.since.elapsed()))),
-                    Span::styled(
-                        format!("ssh -L {0}:localhost:{0} {1}", fwd.port, host),
-                        Style::default().fg(MUTED),
-                    ),
+                    Span::styled(fwd.spec(), Style::default().fg(MUTED)),
                 ]),
             };
             if let Some(w) = warn {
