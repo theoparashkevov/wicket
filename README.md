@@ -50,6 +50,7 @@ Defaults can live in `$XDG_CONFIG_HOME/wicket/config.toml` (fallback
 host = "dev-teo"   # single host (ssh config alias)
 hosts = ["dev-teo", "prod"]  # or several; overrides `host`
 poll = 5           # seconds between listener scans
+dev-teo.poll = 2   # per-host poll override (alias must not contain dots)
 view = "normal"    # compact | normal | detailed
 log_level = "info" # debug | info | warn
 include = [3000, 8080]  # if set, forward ONLY these ports

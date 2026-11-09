@@ -6,6 +6,7 @@
 //! and malformed lines are ignored with a warning on stderr so a typo never
 //! prevents startup.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Default, Debug)]
@@ -14,6 +15,8 @@ pub struct Config {
     /// multiple hosts to watch at once (overrides `host` when non-empty)
     pub hosts: Vec<String>,
     pub poll_secs: Option<u64>,
+    /// per-host overrides, e.g. `dev-teo.poll = 3`
+    pub host_poll: BTreeMap<String, u64>,
     /// compact | normal | detailed
     pub view: Option<String>,
     /// debug | info | warn
@@ -65,6 +68,28 @@ pub fn load() -> Config {
         };
         let key = key.trim();
         let value = value.trim().trim_matches('"').trim_matches('\'');
+        // per-host override: "<host>.poll = 3"
+        if let Some((h, k)) = key.split_once('.') {
+            if k == "poll" || k == "poll_secs" {
+                match value.parse::<u64>() {
+                    Ok(v) => {
+                        cfg.host_poll.insert(h.trim().to_string(), v);
+                    }
+                    Err(_) => eprintln!(
+                        "wicket: {}:{}: poll must be an integer, skipping",
+                        path.display(),
+                        lineno + 1
+                    ),
+                }
+            } else {
+                eprintln!(
+                    "wicket: {}:{}: unknown per-host key `{k}`, skipping",
+                    path.display(),
+                    lineno + 1
+                );
+            }
+            continue;
+        }
         match key {
             "host" => cfg.host = Some(value.to_string()),
             "hosts" => match parse_string_list(value) {

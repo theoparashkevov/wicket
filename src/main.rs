@@ -92,12 +92,12 @@ fn main() {
         fail("no host given — pass it as an argument, --host, or set `host`/`hosts` in the config")
     };
     let poll_secs = cli_poll.or(cfg.poll_secs).unwrap_or(5);
+    let global_poll = Duration::from_secs(poll_secs);
 
     let (ev_tx, ev_rx) = channel::<watcher::Event>();
     let mut cmd_txs: Vec<(String, Sender<watcher::Command>)> = Vec::new();
     let include = cfg.include.clone();
     let exclude = cfg.exclude.clone();
-    let poll = Duration::from_secs(poll_secs);
 
     for host in hosts {
         let (cmd_tx, cmd_rx) = channel::<watcher::Command>();
@@ -105,6 +105,16 @@ fn main() {
         let include = include.clone();
         let exclude = exclude.clone();
         cmd_txs.push((host.clone(), cmd_tx));
+        // precedence: CLI --poll > per-host config > global config > 5s
+        let poll = match cli_poll {
+            Some(s) => Duration::from_secs(s),
+            None => cfg
+                .host_poll
+                .get(&host)
+                .copied()
+                .map(Duration::from_secs)
+                .unwrap_or(global_poll),
+        };
         thread::spawn(move || {
             watcher::run(ssh::Ssh { host }, poll, include, exclude, ev_tx, cmd_rx)
         });
