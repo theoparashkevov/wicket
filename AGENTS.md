@@ -9,9 +9,10 @@ binary, and repo directory are all named `wicket`.
 ## Layout
 
 - `src/main.rs` — CLI arg parsing and thread wiring only. No logic lives here.
-- `src/ssh.rs` — the ONLY place that talks to the `ssh` CLI. Thin adapter;
-  transport must stay OpenSSH (ControlMaster etc.). Nothing else should
-  spawn processes.
+- `src/ssh.rs` — the ONLY place that spawns processes. Thin adapter over
+  the OpenSSH CLI; transport must stay OpenSSH (ControlMaster etc.).
+  Also hosts the clipboard helper (`copy_to_clipboard`), which has nothing
+  to do with SSH but needs to spawn tools (`wl-copy`/`xclip`/`pbcopy`).
 - `src/watcher.rs` — the state machine that owns the master connection and
   the forward registry. Runs on its own thread; talks to the TUI only via
   `Event`/`Command` channels (`watcher::Event`, `watcher::Command`).
@@ -42,7 +43,7 @@ watcher communicate exclusively through the two mpsc channels created in
 ## TUI keybinds
 
 - `q` quit · `↑↓`/`jk` select · `d` drop forward · `m` restart master ·
-  `p` pause
+  `p` pause · `c`/`y` copy selected forward's `ssh -L` command to clipboard
 - `v`/`Tab` next view mode, `V`/`Shift-Tab` previous (compact / normal /
   detailed — detailed enlarges the log and hides nothing; compact hides it)
 - `+`/`-` raise/lower log verbosity (debug / info / warn)
