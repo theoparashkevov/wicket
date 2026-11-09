@@ -50,6 +50,8 @@ host = "dev-teo"   # ssh config alias
 poll = 5           # seconds between listener scans
 view = "normal"    # compact | normal | detailed
 log_level = "info" # debug | info | warn
+include = [3000, 8080]  # if set, forward ONLY these ports
+exclude = [5432]        # otherwise forward all except these (and sshd :22)
 ```
 
 Unknown keys or malformed lines are skipped with a stderr warning.

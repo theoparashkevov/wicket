@@ -16,6 +16,10 @@ pub struct Config {
     pub view: Option<String>,
     /// debug | info | warn
     pub log_level: Option<String>,
+    /// only forward these ports (empty = all except excludes)
+    pub include: Vec<u16>,
+    /// never forward these ports (defaults to [22] when include is empty)
+    pub exclude: Vec<u16>,
 }
 
 pub fn path() -> PathBuf {
@@ -71,6 +75,16 @@ pub fn load() -> Config {
             },
             "view" => cfg.view = Some(value.to_string()),
             "log_level" => cfg.log_level = Some(value.to_string()),
+            "include" | "exclude" => match parse_port_list(value) {
+                Ok(ports) => {
+                    if key == "include" {
+                        cfg.include = ports;
+                    } else {
+                        cfg.exclude = ports;
+                    }
+                }
+                Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", path.display(), lineno + 1),
+            },
             other => eprintln!(
                 "wicket: {}:{}: unknown key `{other}`, skipping",
                 path.display(),
@@ -79,4 +93,43 @@ pub fn load() -> Config {
         }
     }
     cfg
+}
+
+/// Parse `[80, 443]`-style port lists (brackets optional, whitespace fine).
+fn parse_port_list(value: &str) -> Result<Vec<u16>, String> {
+    let inner = value.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut ports = Vec::new();
+    for part in inner.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        ports.push(
+            part.parse::<u16>()
+                .map_err(|_| format!("`{part}` is not a port number"))?,
+        );
+    }
+    Ok(ports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_port_list;
+
+    #[test]
+    fn parses_bracketed_list() {
+        assert_eq!(parse_port_list("[80, 443]").unwrap(), vec![80, 443]);
+    }
+
+    #[test]
+    fn parses_bare_and_empty() {
+        assert_eq!(parse_port_list("22").unwrap(), vec![22]);
+        assert!(parse_port_list("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejects_junk() {
+        assert!(parse_port_list("[abc]").is_err());
+        assert!(parse_port_list("[70000]").is_err());
+    }
 }

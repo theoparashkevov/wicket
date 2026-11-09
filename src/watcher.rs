@@ -65,13 +65,22 @@ fn rand_u32() -> u32 {
     (h.finish() & 0xffff_ffff) as u32
 }
 
-/// Parse `addr:port` listener lines into a sorted, deduped port list:
-/// unparseable lines are ignored, port 22 (sshd) is excluded.
-fn parse_ports(socks: &[String]) -> Vec<u16> {
+/// Parse `addr:port` listener lines into a sorted, deduped port list,
+/// honoring include/exclude filters. Unparseable lines are ignored.
+/// Rules: a non-empty include list forwards exactly those ports; otherwise
+/// everything is forwarded except the excludes AND port 22 (sshd) — 22 is
+/// only ever forwarded if explicitly included.
+pub fn parse_ports(socks: &[String], include: &[u16], exclude: &[u16]) -> Vec<u16> {
     let mut ports: Vec<u16> = socks
         .iter()
         .filter_map(|s| s.rsplit(':').next()?.parse::<u16>().ok())
-        .filter(|&p| p != 22)
+        .filter(|p| {
+            if !include.is_empty() {
+                include.contains(p)
+            } else {
+                *p != 22 && !exclude.contains(p)
+            }
+        })
         .collect();
     ports.sort_unstable();
     ports.dedup();
@@ -96,7 +105,14 @@ fn diff_ports(registered: &[u16], errored: &[u16], observed: &[u16]) -> (Vec<u16
     (to_attempt, to_drop)
 }
 
-pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
+pub fn run(
+    ssh: Ssh,
+    poll: Duration,
+    include: Vec<u16>,
+    exclude: Vec<u16>,
+    tx: Sender<Event>,
+    rx: Receiver<Command>,
+) {
     let mut registry: BTreeMap<u16, Forward> = BTreeMap::new();
     let mut paused = false;
     let mut last_poll_error: Option<Instant> = None;
@@ -232,7 +248,7 @@ pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
         match ssh.remote_listeners() {
             Some(socks) => {
                 last_poll_error = None;
-                let ports = parse_ports(&socks);
+                let ports = parse_ports(&socks, &include, &exclude);
                 let _ = tx.send(Event::Log(
                     Level::Debug,
                     format!("poll ok — {} remote listener(s)", ports.len()),
@@ -395,7 +411,7 @@ mod tests {
     #[test]
     fn parse_ports_extracts_ports() {
         let s = socks(&["127.0.0.1:8080", "0.0.0.0:3000", "[::]:9090"]);
-        assert_eq!(parse_ports(&s), vec![3000, 8080, 9090]);
+        assert_eq!(parse_ports(&s, &[], &[]), vec![3000, 8080, 9090]);
     }
 
     #[test]
@@ -408,13 +424,25 @@ mod tests {
             ":::8000",
             "",
         ]);
-        assert_eq!(parse_ports(&s), vec![8000]);
+        assert_eq!(parse_ports(&s, &[], &[]), vec![8000]);
     }
 
     #[test]
     fn parse_ports_dedups_and_sorts() {
         let s = socks(&["a:9000", "b:80", "c:9000"]);
-        assert_eq!(parse_ports(&s), vec![80, 9000]);
+        assert_eq!(parse_ports(&s, &[], &[]), vec![80, 9000]);
+    }
+
+    #[test]
+    fn parse_ports_include_whitelists() {
+        let s = socks(&["a:22", "b:3000", "c:8080"]);
+        assert_eq!(parse_ports(&s, &[22, 3000], &[]), vec![22, 3000]);
+    }
+
+    #[test]
+    fn parse_ports_exclude_filters() {
+        let s = socks(&["a:22", "b:25", "c:3000"]);
+        assert_eq!(parse_ports(&s, &[], &[25]), vec![3000]);
     }
 
     #[test]
