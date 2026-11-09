@@ -35,8 +35,9 @@ Same mechanism, owned locally:
 
 ```
 cargo build --release
-./target/release/wicket dev-teo      # watches the "dev-teo" ssh alias
-./target/release/wicket prod-box     # or any other ssh config alias
+./target/release/wicket dev-teo            # watches the "dev-teo" ssh alias
+./target/release/wicket prod-box           # or any other ssh config alias
+./target/release/wicket dev prod --poll 3  # watch several hosts at once
 ./target/release/wicket --host dev-teo --poll 3
 ```
 
@@ -46,7 +47,8 @@ Defaults can live in `$XDG_CONFIG_HOME/wicket/config.toml` (fallback
 `~/.config/wicket/config.toml`). CLI flags override config values.
 
 ```toml
-host = "dev-teo"   # ssh config alias
+host = "dev-teo"   # single host (ssh config alias)
+hosts = ["dev-teo", "prod"]  # or several; overrides `host`
 poll = 5           # seconds between listener scans
 view = "normal"    # compact | normal | detailed
 log_level = "info" # debug | info | warn

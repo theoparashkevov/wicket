@@ -12,6 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Terminal;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -61,32 +62,42 @@ impl ViewMode {
     }
 }
 
-struct App {
+/// A forward bound to the host it was discovered on.
+#[derive(Clone)]
+struct Entry {
     host: String,
-    forwards: Vec<Forward>,
+    fwd: Forward,
+}
+
+struct App {
+    entries: Vec<Entry>,
+    /// per-host master state
+    masters: BTreeMap<String, bool>,
+    /// per-host pause state
+    paused: BTreeMap<String, bool>,
+    /// per-host previous snapshot ports (for flash detection)
+    prev_ports: BTreeMap<String, Vec<u16>>,
+    /// per-host startup SSH context
+    contexts: BTreeMap<String, (Option<String>, String)>,
     log: Vec<(Level, String, String)>,
     list_state: ListState,
-    paused: bool,
-    master: bool,
     view: ViewMode,
     log_level: Level,
     /// log scroll offset from the tail; 0 = follow new lines
     log_scroll: u16,
-    /// pending drop confirmation: the port awaiting a y/n answer
-    confirm_drop: Option<u16>,
+    /// pending drop confirmation: (host, port) awaiting a y/n answer
+    confirm_drop: Option<(String, u16)>,
     /// transient banner: (text, color, when it was set); auto-clears
     flash: Option<(String, Color, Instant)>,
-    /// startup SSH context: (inbound session description, master role)
-    ssh_context: (Option<String>, String),
 }
 
 pub fn run(
-    host: String,
     default_view: Option<String>,
     default_level: Option<String>,
     rx: Receiver<Event>,
-    tx: Sender<Command>,
+    tx: Vec<(String, Sender<Command>)>,
 ) -> io::Result<()> {
+    let tx: BTreeMap<String, Sender<Command>> = tx.into_iter().collect();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -104,12 +115,13 @@ pub fn run(
     }
 
     let mut app = App {
-        host,
-        forwards: Vec::new(),
+        entries: Vec::new(),
+        masters: BTreeMap::new(),
+        paused: BTreeMap::new(),
+        prev_ports: BTreeMap::new(),
+        contexts: BTreeMap::new(),
         log: Vec::new(),
         list_state: ListState::default(),
-        paused: false,
-        master: false,
         view: default_view
             .as_deref()
             .and_then(ViewMode::parse)
@@ -121,50 +133,57 @@ pub fn run(
         log_scroll: 0,
         confirm_drop: None,
         flash: None,
-        ssh_context: (None, String::new()),
     };
-
-    let mut prev_ports: Vec<u16> = Vec::new();
-    let mut prev_master = false;
 
     'ui: loop {
         while let Ok(ev) = rx.try_recv() {
             match ev {
-                Event::Log(level, m) => {
+                Event::Log(_host, level, m) => {
                     app.log.push((level, fmt_time(), m));
                     if app.log.len() > 500 {
                         app.log.remove(0);
                     }
                 }
-                Event::Snapshot(fs) => {
+                Event::Snapshot(host, fs) => {
                     let new_ports: Vec<u16> = fs.iter().map(|f| f.port).collect();
+                    let prev = app.prev_ports.entry(host.clone()).or_default();
                     let added: Vec<u16> = new_ports
                         .iter()
                         .copied()
-                        .filter(|p| !prev_ports.contains(p))
+                        .filter(|p| !prev.contains(p))
                         .collect();
-                    let removed: Vec<u16> = prev_ports
+                    let removed: Vec<u16> = prev
                         .iter()
                         .copied()
                         .filter(|p| !new_ports.contains(p))
                         .collect();
                     if added.len() == 1 && removed.is_empty() {
                         app.flash = Some((
-                            format!("+ :{} forwarded", added[0]),
+                            format!("+ {host}:{} forwarded", added[0]),
                             Color::Green,
                             Instant::now(),
                         ));
                     } else if removed.len() == 1 && added.is_empty() {
                         app.flash = Some((
-                            format!("− :{} dropped", removed[0]),
+                            format!("− {host}:{} dropped", removed[0]),
                             Color::Red,
                             Instant::now(),
                         ));
                     }
-                    prev_ports = new_ports;
+                    *prev = new_ports;
 
-                    app.forwards = fs;
-                    let n = app.forwards.len();
+                    // replace this host's entries, keep others' order stable
+                    app.entries.retain(|e| e.host != host);
+                    for fwd in fs {
+                        app.entries.push(Entry {
+                            host: host.clone(),
+                            fwd,
+                        });
+                    }
+                    app.entries
+                        .sort_by(|a, b| a.host.cmp(&b.host).then(a.fwd.port.cmp(&b.fwd.port)));
+
+                    let n = app.entries.len();
                     match app.list_state.selected() {
                         Some(i) if i >= n => {
                             app.list_state
@@ -174,22 +193,22 @@ pub fn run(
                         _ => {}
                     }
                 }
-                Event::Master(up) => {
-                    if up != prev_master {
+                Event::Master(host, up) => {
+                    let prev = app.masters.insert(host.clone(), up).unwrap_or(up);
+                    if up != prev {
                         app.flash = Some((
-                            if up {
-                                "master connection up".into()
-                            } else {
-                                "master connection down".into()
-                            },
+                            format!(
+                                "{host}: master connection {}",
+                                if up { "up" } else { "down" }
+                            ),
                             if up { Color::Green } else { Color::Red },
                             Instant::now(),
                         ));
-                        prev_master = up;
                     }
-                    app.master = up;
                 }
-                Event::Context(inbound, role) => app.ssh_context = (inbound, role),
+                Event::Context(host, inbound, role) => {
+                    app.contexts.insert(host, (inbound, role));
+                }
             }
         }
 
@@ -202,38 +221,40 @@ pub fn run(
                     KeyCode::Char('q') => break 'ui,
                     _ if app.confirm_drop.is_some() => {
                         if key.code == KeyCode::Char('y') {
-                            if let Some(port) = app.confirm_drop.take() {
-                                let _ = tx.send(Command::Drop(port));
+                            if let Some((host, port)) = app.confirm_drop.take() {
+                                let _ = tx
+                                    .get(&host)
+                                    .map(|s| s.send(Command::Drop(host.clone(), port)));
                             }
                         } else {
                             app.confirm_drop = None;
                         }
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if !app.forwards.is_empty() {
+                        if !app.entries.is_empty() {
                             let i = app
                                 .list_state
                                 .selected()
-                                .map_or(0, |i| (i + 1).min(app.forwards.len() - 1));
+                                .map_or(0, |i| (i + 1).min(app.entries.len() - 1));
                             app.list_state.select(Some(i));
                         }
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        if !app.forwards.is_empty() {
+                        if !app.entries.is_empty() {
                             let i = app.list_state.selected().map_or(0, |i| i.saturating_sub(1));
                             app.list_state.select(Some(i));
                         }
                     }
                     KeyCode::Char('d') => {
-                        if let Some(f) = app.list_state.selected().and_then(|i| app.forwards.get(i))
+                        if let Some(e) = app.list_state.selected().and_then(|i| app.entries.get(i))
                         {
-                            app.confirm_drop = Some(f.port);
+                            app.confirm_drop = Some((e.host.clone(), e.fwd.port));
                         }
                     }
                     KeyCode::Char('c') | KeyCode::Char('y') => {
-                        if let Some(f) = app.list_state.selected().and_then(|i| app.forwards.get(i))
+                        if let Some(e) = app.list_state.selected().and_then(|i| app.entries.get(i))
                         {
-                            let cmd = format!("ssh -L {0}:localhost:{0} {1}", f.port, app.host);
+                            let cmd = format!("ssh -L {0}:localhost:{0} {1}", e.fwd.port, e.host);
                             match crate::ssh::copy_to_clipboard(&cmd) {
                                 Ok(()) => app.log.push((
                                     Level::Info,
@@ -249,11 +270,22 @@ pub fn run(
                         }
                     }
                     KeyCode::Char('m') => {
-                        let _ = tx.send(Command::RestartMaster);
+                        if let Some(e) = app.list_state.selected().and_then(|i| app.entries.get(i))
+                        {
+                            let _ = tx
+                                .get(&e.host)
+                                .map(|s| s.send(Command::RestartMaster(e.host.clone())));
+                        }
                     }
                     KeyCode::Char('p') => {
-                        app.paused = !app.paused;
-                        let _ = tx.send(Command::TogglePause);
+                        if let Some(e) = app.list_state.selected().and_then(|i| app.entries.get(i))
+                        {
+                            let paused = app.paused.entry(e.host.clone()).or_insert(false);
+                            *paused = !*paused;
+                            let _ = tx
+                                .get(&e.host)
+                                .map(|s| s.send(Command::TogglePause(e.host.clone())));
+                        }
                     }
                     KeyCode::Tab | KeyCode::Char('v') => {
                         app.view = app.view.next();
@@ -367,33 +399,38 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         .split(f.area());
 
     let items: Vec<ListItem> = app
-        .forwards
+        .entries
         .iter()
-        .map(|fwd| {
+        .map(|e| {
+            let host = &e.host;
+            let fwd = &e.fwd;
             let warn = fwd
                 .error
                 .as_ref()
                 .map(|_| Span::styled("⚠ ", Style::default().fg(Color::Yellow)));
             let mut line = match app.view {
                 ViewMode::Compact => Line::from(vec![
-                    Span::styled(format!(" :{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                    Span::styled(format!("{host} "), Style::default().fg(MUTED)),
+                    Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
                     Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
                 ]),
                 ViewMode::Normal => Line::from(vec![
-                    Span::styled(format!(" :{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                    Span::styled(format!("{host} "), Style::default().fg(MUTED)),
+                    Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
                     Span::raw(format!("localhost:{} ", fwd.port)),
                     Span::styled("->", Style::default().fg(MUTED)),
-                    Span::raw(format!(" {}:{}  ", app.host, fwd.port)),
+                    Span::raw(format!(" {host}:{}  ", fwd.port)),
                     Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
                 ]),
                 ViewMode::Detailed => Line::from(vec![
-                    Span::styled(format!(" :{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                    Span::styled(format!("{host} "), Style::default().fg(MUTED)),
+                    Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
                     Span::raw(format!("localhost:{} ", fwd.port)),
                     Span::styled("->", Style::default().fg(MUTED)),
-                    Span::raw(format!(" {}:{}  ", app.host, fwd.port)),
+                    Span::raw(format!(" {host}:{}  ", fwd.port)),
                     Span::raw(format!("up {}  ", fmt_elapsed(fwd.since.elapsed()))),
                     Span::styled(
-                        format!("ssh -L {0}:localhost:{0} {1}", fwd.port, app.host),
+                        format!("ssh -L {0}:localhost:{0} {1}", fwd.port, host),
                         Style::default().fg(MUTED),
                     ),
                 ]),
@@ -405,15 +442,16 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         })
         .collect();
 
-    let title = if app.forwards.is_empty() {
+    let title = if app.entries.is_empty() {
         format!(
-            " forwards · none yet — start an app on the remote [{}] ",
+            " forwards · none yet — start an app on a remote [{}] ",
             app.view.label()
         )
     } else {
         format!(
-            " forwards · {} active [{}] ",
-            app.forwards.len(),
+            " forwards · {} active across {} host(s) [{}] ",
+            app.entries.len(),
+            app.masters.len(),
             app.view.label()
         )
     };
@@ -489,13 +527,13 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         f.render_widget(log, chunks[1]);
     }
 
-    if let Some(port) = app.confirm_drop {
+    if let Some((host, port)) = &app.confirm_drop {
         let prompt = Line::from(vec![
             Span::styled(
                 " drop ",
                 Style::default().fg(Color::Black).bg(Color::Yellow),
             ),
-            Span::raw(format!(" :{port} ?  ")),
+            Span::raw(format!(" {host}:{port} ?  ")),
             Span::styled(" y ", Style::default().fg(ACCENT)),
             Span::raw("confirm · "),
             Span::styled(" any other key ", Style::default().fg(ACCENT)),
@@ -505,25 +543,22 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         return;
     }
 
-    let dot = if app.master {
-        Span::styled("●", Style::default().fg(Color::Green))
-    } else {
-        Span::styled("●", Style::default().fg(Color::Red))
-    };
-    let inbound = app.ssh_context.0.as_deref().unwrap_or("");
-    let footer = Line::from(vec![
-        dot,
-        Span::raw(format!(" {} ", app.host)),
-        if !inbound.is_empty() {
-            Span::styled(format!("⇄ {inbound} · "), Style::default().fg(MUTED))
+    // footer: one dot + label per host, then global keybinds
+    let mut spans: Vec<Span> = Vec::new();
+    for (host, up) in &app.masters {
+        let dot = if *up {
+            Span::styled("●", Style::default().fg(Color::Green))
         } else {
-            Span::raw("")
-        },
-        if app.paused {
-            Span::styled("⏸ paused ", Style::default().fg(Color::Yellow))
-        } else {
-            Span::raw("")
-        },
+            Span::styled("●", Style::default().fg(Color::Red))
+        };
+        spans.push(dot);
+        let mut label = format!(" {host} ");
+        if app.paused.get(host).copied().unwrap_or(false) {
+            label = format!("{label}⏸ ");
+        }
+        spans.push(Span::raw(label));
+    }
+    spans.extend([
         Span::styled(" q ", Style::default().fg(ACCENT)),
         Span::raw("quit · "),
         Span::styled("↑↓/jk", Style::default().fg(ACCENT)),
@@ -543,5 +578,5 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         Span::styled(" PgUp/PgDown ", Style::default().fg(ACCENT)),
         Span::raw("scroll log"),
     ]);
-    f.render_widget(Paragraph::new(footer), chunks[2]);
+    f.render_widget(Paragraph::new(Line::from(spans)), chunks[2]);
 }
