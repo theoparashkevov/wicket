@@ -64,7 +64,7 @@ impl ViewMode {
 struct App {
     host: String,
     forwards: Vec<Forward>,
-    log: Vec<(Level, String)>,
+    log: Vec<(Level, String, String)>,
     list_state: ListState,
     paused: bool,
     master: bool,
@@ -128,7 +128,7 @@ pub fn run(
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 Event::Log(level, m) => {
-                    app.log.push((level, m));
+                    app.log.push((level, fmt_time(), m));
                     if app.log.len() > 500 {
                         app.log.remove(0);
                     }
@@ -231,10 +231,16 @@ pub fn run(
                         {
                             let cmd = format!("ssh -L {0}:localhost:{0} {1}", f.port, app.host);
                             match crate::ssh::copy_to_clipboard(&cmd) {
-                                Ok(()) => app
-                                    .log
-                                    .push((Level::Info, format!("copied to clipboard: {cmd}"))),
-                                Err(e) => app.log.push((Level::Warn, format!("clipboard: {e}"))),
+                                Ok(()) => app.log.push((
+                                    Level::Info,
+                                    fmt_time(),
+                                    format!("copied to clipboard: {cmd}"),
+                                )),
+                                Err(e) => app.log.push((
+                                    Level::Warn,
+                                    fmt_time(),
+                                    format!("clipboard: {e}"),
+                                )),
                             }
                         }
                     }
@@ -290,6 +296,25 @@ pub fn run(
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     Ok(())
+}
+
+/// local time as HH:MM:SS for log prefixes
+fn fmt_time() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = t.as_secs() as libc::time_t;
+    // SAFETY: localtime_r writes to the provided tm and returns either
+    // null or a pointer to it; no other thread state is touched.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
+    if ok {
+        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+    } else {
+        // fall back to UTC arithmetic if localtime_r fails
+        let s = t.as_secs() % 86_400;
+        format!("{:02}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    }
 }
 
 fn fmt_elapsed(d: Duration) -> String {
@@ -429,11 +454,11 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         let visible: Vec<Line> = app
             .log
             .iter()
-            .filter(|(l, _)| *l >= app.log_level)
-            .map(|(l, m)| {
+            .filter(|(l, _, _)| *l >= app.log_level)
+            .map(|(l, t, m)| {
                 Line::from(vec![
                     Span::styled(
-                        format!("{:<5} ", format!("{l:?}").to_lowercase()),
+                        format!("{t} {:<5} ", format!("{l:?}").to_lowercase()),
                         Style::default().fg(level_color(*l)),
                     ),
                     Span::raw(m),
