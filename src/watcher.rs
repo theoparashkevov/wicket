@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 pub struct Forward {
     pub port: u16,
     pub since: Instant,
+    /// set when the last add_forward attempt failed; row shows a warning
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -32,6 +34,9 @@ pub enum Command {
     Drop(u16),
     TogglePause,
 }
+
+/// how long to wait before retrying a failed forward
+const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
     let mut registry: BTreeMap<u16, Forward> = BTreeMap::new();
@@ -105,18 +110,50 @@ pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
                 let mut changed = false;
 
                 for &p in &ports {
-                    if !registry.contains_key(&p) && ssh.add_forward(p) {
+                    let retry_due = registry.get(&p).map_or(true, |f| {
+                        f.error.is_some() && f.since.elapsed() >= RETRY_AFTER
+                    });
+                    if registry.contains_key(&p) && !retry_due {
+                        continue;
+                    }
+                    if ssh.add_forward(p) {
                         registry.insert(
                             p,
                             Forward {
                                 port: p,
                                 since: Instant::now(),
+                                error: None,
                             },
                         );
                         let _ = tx.send(Event::Log(
                             Level::Info,
                             format!("forwarded   :{p}   (localhost:{p} -> {}:{p})", ssh.host),
                         ));
+                        changed = true;
+                    } else {
+                        let first = !registry.contains_key(&p);
+                        registry.insert(
+                            p,
+                            Forward {
+                                port: p,
+                                since: Instant::now(),
+                                error: Some("add_forward failed".into()),
+                            },
+                        );
+                        if first {
+                            let _ = tx.send(Event::Log(
+                                Level::Warn,
+                                format!(
+                                    "⚠ :{p}   forward failed — retrying every {}s",
+                                    RETRY_AFTER.as_secs()
+                                ),
+                            ));
+                        } else {
+                            let _ = tx.send(Event::Log(
+                                Level::Debug,
+                                format!("⚠ :{p}   forward retry failed"),
+                            ));
+                        }
                         changed = true;
                     }
                 }
@@ -127,7 +164,10 @@ pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
                     .filter(|p| !ports.contains(p))
                     .collect();
                 for p in gone {
-                    if ssh.cancel_forward(p) {
+                    // a port with a recorded error may never have been
+                    // forwarded, so remove it even if cancel fails
+                    let had_error = registry.get(&p).and_then(|f| f.error.as_ref()).is_some();
+                    if ssh.cancel_forward(p) || had_error {
                         registry.remove(&p);
                         let _ = tx.send(Event::Log(
                             Level::Info,
@@ -193,7 +233,8 @@ fn process_command(
             }
         }
         Command::Drop(port) => {
-            if registry.contains_key(&port) && ssh.cancel_forward(port) {
+            let had_error = registry.get(&port).and_then(|f| f.error.as_ref()).is_some();
+            if registry.contains_key(&port) && (ssh.cancel_forward(port) || had_error) {
                 registry.remove(&port);
                 let _ = tx.send(Event::Log(
                     Level::Info,
