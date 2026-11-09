@@ -42,6 +42,22 @@ impl Ssh {
         let _ = self.run(&["-O".into(), "exit".into(), self.host.clone()]);
     }
 
+    /// Resolved ControlPath for this host (`ssh -G`), if configured.
+    pub fn control_path(&self) -> Option<String> {
+        let out = self.run(&["-G".into(), self.host.clone()])?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("controlpath ").map(str::to_string))?;
+        if path == "none" {
+            None
+        } else {
+            Some(path)
+        }
+    }
+
     /// Listening TCP sockets on the remote as `addr:port` strings.
     pub fn remote_listeners(&self) -> Option<Vec<String>> {
         let out = self.run(&[
