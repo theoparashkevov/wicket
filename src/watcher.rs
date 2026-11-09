@@ -27,6 +27,9 @@ pub enum Event {
     Log(Level, String),
     Snapshot(Vec<Forward>),
     Master(bool),
+    /// startup SSH context detection: description of the inbound session
+    /// (Some when wicket runs inside SSH) and the master role string
+    Context(Option<String>, String),
 }
 
 pub enum Command {
@@ -108,6 +111,43 @@ pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
             poll.as_secs()
         ),
     ));
+
+    // --- SSH context detection (before reconcile tears anything down) ---
+    let inbound = std::env::var("SSH_CONNECTION")
+        .or_else(|_| std::env::var("SSH_CLIENT"))
+        .ok()
+        .map(|v| {
+            let mut parts = v.split_whitespace();
+            match (parts.next(), parts.next()) {
+                (Some(from), Some(port)) => format!("inbound SSH session from {from}:{port}"),
+                _ => "inbound SSH session".to_string(),
+            }
+        });
+
+    let master_role = match (ssh.control_path(), ssh.check_master()) {
+        (Some(path), true) => {
+            format!("master already active at {path} — startup reconcile will reset it")
+        }
+        (Some(path), false) => {
+            let socket_exists = std::path::Path::new(&path).exists();
+            if socket_exists {
+                format!("stale control socket at {path} will be replaced")
+            } else {
+                format!("will create master ({path})")
+            }
+        }
+        (None, _) => "no ControlPath configured — master multiplexing disabled".to_string(),
+    };
+
+    let _ = tx.send(Event::Log(
+        Level::Info,
+        format!(
+            "ssh context: {} | {}",
+            inbound.as_deref().unwrap_or("no inbound SSH session"),
+            master_role
+        ),
+    ));
+    let _ = tx.send(Event::Context(inbound, master_role));
 
     // reconcile stale state: OpenSSH offers no way to list a master's
     // forwards, so closing any existing master tears down ALL of them —

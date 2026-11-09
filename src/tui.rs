@@ -76,6 +76,8 @@ struct App {
     confirm_drop: Option<u16>,
     /// transient banner: (text, color, when it was set); auto-clears
     flash: Option<(String, Color, Instant)>,
+    /// startup SSH context: (inbound session description, master role)
+    ssh_context: (Option<String>, String),
 }
 
 pub fn run(
@@ -119,6 +121,7 @@ pub fn run(
         log_scroll: 0,
         confirm_drop: None,
         flash: None,
+        ssh_context: (None, String::new()),
     };
 
     let mut prev_ports: Vec<u16> = Vec::new();
@@ -186,6 +189,7 @@ pub fn run(
                     }
                     app.master = up;
                 }
+                Event::Context(inbound, role) => app.ssh_context = (inbound, role),
             }
         }
 
@@ -506,9 +510,15 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
     } else {
         Span::styled("●", Style::default().fg(Color::Red))
     };
+    let inbound = app.ssh_context.0.as_deref().unwrap_or("");
     let footer = Line::from(vec![
         dot,
         Span::raw(format!(" {} ", app.host)),
+        if !inbound.is_empty() {
+            Span::styled(format!("⇄ {inbound} · "), Style::default().fg(MUTED))
+        } else {
+            Span::raw("")
+        },
         if app.paused {
             Span::styled("⏸ paused ", Style::default().fg(Color::Yellow))
         } else {
