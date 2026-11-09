@@ -62,6 +62,37 @@ fn rand_u32() -> u32 {
     (h.finish() & 0xffff_ffff) as u32
 }
 
+/// Parse `addr:port` listener lines into a sorted, deduped port list:
+/// unparseable lines are ignored, port 22 (sshd) is excluded.
+fn parse_ports(socks: &[String]) -> Vec<u16> {
+    let mut ports: Vec<u16> = socks
+        .iter()
+        .filter_map(|s| s.rsplit(':').next()?.parse::<u16>().ok())
+        .filter(|&p| p != 22)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+/// Pure diff between the registry and a fresh observation, where `errored`
+/// lists registered ports whose last add attempt failed: those are returned
+/// as candidates again so the caller can retry them. Returns (to_attempt,
+/// to_drop).
+fn diff_ports(registered: &[u16], errored: &[u16], observed: &[u16]) -> (Vec<u16>, Vec<u16>) {
+    let to_attempt: Vec<u16> = observed
+        .iter()
+        .copied()
+        .filter(|p| !registered.contains(p) || errored.contains(p))
+        .collect();
+    let to_drop: Vec<u16> = registered
+        .iter()
+        .copied()
+        .filter(|p| !observed.contains(p))
+        .collect();
+    (to_attempt, to_drop)
+}
+
 pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
     let mut registry: BTreeMap<u16, Forward> = BTreeMap::new();
     let mut paused = false;
@@ -161,19 +192,22 @@ pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
         match ssh.remote_listeners() {
             Some(socks) => {
                 last_poll_error = None;
-                let ports: Vec<u16> = socks
-                    .iter()
-                    .filter_map(|s| s.rsplit(':').next()?.parse::<u16>().ok())
-                    .filter(|&p| p != 22)
-                    .collect();
+                let ports = parse_ports(&socks);
                 let _ = tx.send(Event::Log(
                     Level::Debug,
                     format!("poll ok — {} remote listener(s)", ports.len()),
                 ));
 
+                let registered: Vec<u16> = registry.keys().copied().collect();
+                let errored: Vec<u16> = registry
+                    .values()
+                    .filter(|f| f.error.is_some())
+                    .map(|f| f.port)
+                    .collect();
+                let (candidates, gone) = diff_ports(&registered, &errored, &ports);
                 let mut changed = false;
 
-                for &p in &ports {
+                for p in candidates {
                     let retry_due = registry.get(&p).map_or(true, |f| {
                         f.error.is_some() && f.since.elapsed() >= RETRY_AFTER
                     });
@@ -222,11 +256,6 @@ pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
                     }
                 }
 
-                let gone: Vec<u16> = registry
-                    .keys()
-                    .copied()
-                    .filter(|p| !ports.contains(p))
-                    .collect();
                 for p in gone {
                     // a port with a recorded error may never have been
                     // forwarded, so remove it even if cancel fails
@@ -312,5 +341,70 @@ fn process_command(
                 let _ = tx.send(Event::Snapshot(registry.values().cloned().collect()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn socks(lines: &[&str]) -> Vec<String> {
+        lines.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_ports_extracts_ports() {
+        let s = socks(&["127.0.0.1:8080", "0.0.0.0:3000", "[::]:9090"]);
+        assert_eq!(parse_ports(&s), vec![3000, 8080, 9090]);
+    }
+
+    #[test]
+    fn parse_ports_skips_ssh_and_junk() {
+        let s = socks(&[
+            "10.0.0.1:22",
+            "not-a-socket",
+            ":abc",
+            "127.0.0.1:22",
+            ":::8000",
+            "",
+        ]);
+        assert_eq!(parse_ports(&s), vec![8000]);
+    }
+
+    #[test]
+    fn parse_ports_dedups_and_sorts() {
+        let s = socks(&["a:9000", "b:80", "c:9000"]);
+        assert_eq!(parse_ports(&s), vec![80, 9000]);
+    }
+
+    #[test]
+    fn diff_adds_new_and_drops_gone() {
+        let (add, drop) = diff_ports(&[3000, 8080], &[], &[3000, 9090]);
+        assert_eq!(add, vec![9090]);
+        assert_eq!(drop, vec![8080]);
+    }
+
+    #[test]
+    fn diff_unchanged_is_empty() {
+        let (add, drop) = diff_ports(&[3000], &[], &[3000]);
+        assert!(add.is_empty());
+        assert!(drop.is_empty());
+    }
+
+    #[test]
+    fn diff_errored_port_is_retried() {
+        // 8080 is registered but errored -> attempted again; 3000 healthy -> untouched
+        let (add, drop) = diff_ports(&[3000, 8080], &[8080], &[3000, 8080]);
+        assert_eq!(add, vec![8080]);
+        assert!(drop.is_empty());
+    }
+
+    #[test]
+    fn diff_errored_but_gone_is_dropped() {
+        // 8080 was registered with an error and the app is gone -> dropped;
+        // 3000 is newly observed -> attempted
+        let (add, drop) = diff_ports(&[8080], &[8080], &[3000]);
+        assert_eq!(add, vec![3000]);
+        assert_eq!(drop, vec![8080]);
     }
 }

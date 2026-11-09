@@ -3,7 +3,7 @@
 ## What this is
 
 `wicket` — an auto SSH port-forwarding TUI (VS Code Remote-style listener
-autodiscovery). Single Rust binary, no workspace, no tests yet. The crate,
+autodiscovery). Single Rust binary, no workspace. The crate,
 binary, and repo directory are all named `wicket`.
 
 ## Layout
@@ -26,8 +26,9 @@ watcher communicate exclusively through the two mpsc channels created in
 ## Conventions
 
 - Rust 2021 edition. Dependencies: `ratatui 0.29`, `crossterm 0.28`.
-- `cargo build --release` is the build; there is no test suite, CI, or
-  formatter config yet — run `cargo fmt` before committing.
+- `cargo build --release` is the build; `cargo test` runs the std-only unit
+  tests (first suite: watcher diffing). No CI or formatter config yet — run
+  `cargo fmt` before committing.
 - Architecture rule: swapping the transport = rewrite `ssh.rs` only.
   Adding a feature = extend `watcher::Command`/`Event`, not new channels.
 - No async runtime; threads + `mpsc` + `recv_timeout` polling loop.
