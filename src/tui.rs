@@ -94,6 +94,10 @@ struct App {
     log_height_override: Option<u16>,
     /// whether the keybind help popup is visible
     show_help: bool,
+    /// ssh config host browser view (replaces the forwards list)
+    show_hosts: bool,
+    /// parsed ~/.ssh/config entries for the browser
+    ssh_hosts: Vec<crate::sshconfig::HostEntry>,
     /// terminal height at last layout, for mouse-drag resize math
     term_height: u16,
 }
@@ -103,8 +107,9 @@ pub fn run(
     default_level: Option<String>,
     rx: Receiver<Event>,
     tx: Vec<(String, Sender<Command>)>,
+    mut spawn_host: impl FnMut(String) -> Option<Sender<Command>>,
 ) -> io::Result<()> {
-    let tx: BTreeMap<String, Sender<Command>> = tx.into_iter().collect();
+    let mut tx: BTreeMap<String, Sender<Command>> = tx.into_iter().collect();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -142,6 +147,8 @@ pub fn run(
         flash: None,
         log_height_override: None,
         show_help: false,
+        show_hosts: false,
+        ssh_hosts: crate::sshconfig::parse(),
         term_height: 0,
     };
 
@@ -251,6 +258,31 @@ pub fn run(
                     }
                     KeyCode::Char('q') => break 'ui,
                     KeyCode::Char('?') => app.show_help = true,
+                    KeyCode::Char('s') => app.show_hosts = !app.show_hosts,
+                    KeyCode::Enter if app.show_hosts => {
+                        if let Some(i) = app.list_state.selected() {
+                            if let Some(h) = app.ssh_hosts.get(i) {
+                                let alias = h.alias.clone();
+                                if !tx.contains_key(&alias) {
+                                    match spawn_host(alias.clone()) {
+                                        Some(sender) => {
+                                            tx.insert(alias.clone(), sender);
+                                            app.flash = Some((
+                                                format!("+ watching {alias}"),
+                                                Color::Green,
+                                                Instant::now(),
+                                            ));
+                                        }
+                                        None => app.log.push((
+                                            Level::Warn,
+                                            fmt_time(),
+                                            format!("could not start watcher for {alias}"),
+                                        )),
+                                    }
+                                }
+                            }
+                        }
+                    }
                     KeyCode::Char('[') => {
                         let cur = effective_log_height(&app);
                         if cur > 3 {
@@ -281,16 +313,18 @@ pub fn run(
                         }
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if !app.entries.is_empty() {
+                        let len = app.active_list_len();
+                        if len > 0 {
                             let i = app
                                 .list_state
                                 .selected()
-                                .map_or(0, |i| (i + 1).min(app.entries.len() - 1));
+                                .map_or(0, |i| (i + 1).min(len - 1));
                             app.list_state.select(Some(i));
                         }
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        if !app.entries.is_empty() {
+                        let len = app.active_list_len();
+                        if len > 0 {
                             let i = app.list_state.selected().map_or(0, |i| i.saturating_sub(1));
                             app.list_state.select(Some(i));
                         }
@@ -396,6 +430,21 @@ fn effective_log_height(app: &App) -> u16 {
     })
 }
 
+impl App {
+    /// length of whichever list the main panel is showing
+    fn active_list_len(&self) -> usize {
+        if self.show_hosts {
+            self.ssh_hosts.len()
+        } else {
+            self.entries.len()
+        }
+    }
+}
+
+fn whoami() -> String {
+    std::env::var("USER").unwrap_or_else(|_| "?".into())
+}
+
 /// local time as HH:MM:SS for log prefixes
 fn fmt_time() -> String {
     let t = std::time::SystemTime::now()
@@ -457,50 +506,85 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         ])
         .split(f.area());
 
-    let items: Vec<ListItem> = app
-        .entries
-        .iter()
-        .map(|e| {
-            let host = &e.host;
-            let fwd = &e.fwd;
-            let warn = fwd
-                .error
-                .as_ref()
-                .map(|_| Span::styled("⚠ ", Style::default().fg(Color::Yellow)));
-            let local = format!("{}:{}", fwd.bind, fwd.port);
-            let remote = format!("{host}:{}", fwd.remote);
-            let mut line = match app.view {
-                ViewMode::Compact => Line::from(vec![
-                    Span::styled(format!("{host} "), Style::default().fg(MUTED)),
-                    Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
-                    Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
-                ]),
-                ViewMode::Normal => Line::from(vec![
-                    Span::styled(format!("{host} "), Style::default().fg(MUTED)),
-                    Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
-                    Span::raw(format!("{local} ")),
-                    Span::styled("->", Style::default().fg(MUTED)),
-                    Span::raw(format!(" {remote}  ")),
-                    Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
-                ]),
-                ViewMode::Detailed => Line::from(vec![
-                    Span::styled(format!("{host} "), Style::default().fg(MUTED)),
-                    Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
-                    Span::raw(format!("{local} ")),
-                    Span::styled("->", Style::default().fg(MUTED)),
-                    Span::raw(format!(" {remote}  ")),
-                    Span::raw(format!("up {}  ", fmt_elapsed(fwd.since.elapsed()))),
-                    Span::styled(fwd.spec(), Style::default().fg(MUTED)),
-                ]),
-            };
-            if let Some(w) = warn {
-                line.spans.insert(0, w);
-            }
-            ListItem::new(line)
-        })
-        .collect();
+    let items: Vec<ListItem> = if app.show_hosts {
+        app.ssh_hosts
+            .iter()
+            .map(|h| {
+                let watched = app.masters.contains_key(&h.alias);
+                let dot = if watched {
+                    Span::styled("● ", Style::default().fg(Color::Green))
+                } else {
+                    Span::styled("○ ", Style::default().fg(MUTED))
+                };
+                let target = h.hostname.clone().unwrap_or_else(|| "(no HostName)".into());
+                let user = h.user.clone().unwrap_or_else(|| whoami());
+                let mut spans = vec![
+                    dot,
+                    Span::styled(format!("{:<20} ", h.alias), Style::default().fg(ACCENT)),
+                    Span::raw(format!("{user}@{target} ")),
+                ];
+                if let Some(p) = h.port {
+                    spans.push(Span::styled(format!(":{p} "), Style::default().fg(MUTED)));
+                }
+                for w in h.wicket_warnings() {
+                    spans.push(Span::styled(
+                        format!("⚠ {w} "),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect()
+    } else {
+        app.entries
+            .iter()
+            .map(|e| {
+                let host = &e.host;
+                let fwd = &e.fwd;
+                let warn = fwd
+                    .error
+                    .as_ref()
+                    .map(|_| Span::styled("⚠ ", Style::default().fg(Color::Yellow)));
+                let local = format!("{}:{}", fwd.bind, fwd.port);
+                let remote = format!("{host}:{}", fwd.remote);
+                let mut line = match app.view {
+                    ViewMode::Compact => Line::from(vec![
+                        Span::styled(format!("{host} "), Style::default().fg(MUTED)),
+                        Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                        Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
+                    ]),
+                    ViewMode::Normal => Line::from(vec![
+                        Span::styled(format!("{host} "), Style::default().fg(MUTED)),
+                        Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                        Span::raw(format!("{local} ")),
+                        Span::styled("->", Style::default().fg(MUTED)),
+                        Span::raw(format!(" {remote}  ")),
+                        Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
+                    ]),
+                    ViewMode::Detailed => Line::from(vec![
+                        Span::styled(format!("{host} "), Style::default().fg(MUTED)),
+                        Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                        Span::raw(format!("{local} ")),
+                        Span::styled("->", Style::default().fg(MUTED)),
+                        Span::raw(format!(" {remote}  ")),
+                        Span::raw(format!("up {}  ", fmt_elapsed(fwd.since.elapsed()))),
+                        Span::styled(fwd.spec(), Style::default().fg(MUTED)),
+                    ]),
+                };
+                if let Some(w) = warn {
+                    line.spans.insert(0, w);
+                }
+                ListItem::new(line)
+            })
+            .collect()
+    };
 
-    let title = if app.entries.is_empty() {
+    let title = if app.show_hosts {
+        format!(
+            " ssh hosts · {} in ~/.ssh/config · Enter watch · s back ",
+            app.ssh_hosts.len()
+        )
+    } else if app.entries.is_empty() {
         format!(
             " forwards · none yet — start an app on a remote [{}] ",
             app.view.label()
@@ -656,6 +740,8 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ("g / G", "jump to oldest/newest log line"),
     ("[ / ]", "shrink/grow the log panel"),
     ("drag (mouse)", "resize the log panel by its border"),
+    ("s", "toggle the ~/.ssh/config host browser"),
+    ("Enter (in browser)", "start watching the selected host"),
     ("Esc", "reset panel size, cancel prompts, close help"),
     ("?", "toggle this help"),
     ("q", "quit (forwards survive via ControlPersist)"),

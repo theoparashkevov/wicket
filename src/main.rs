@@ -1,5 +1,6 @@
 mod config;
 mod ssh;
+mod sshconfig;
 mod tui;
 mod watcher;
 
@@ -93,18 +94,16 @@ fn main() {
     };
     let poll_secs = cli_poll.or(cfg.poll_secs).unwrap_or(5);
     let global_poll = Duration::from_secs(poll_secs);
+    let default_view = cfg.view.clone();
+    let default_level = cfg.log_level.clone();
 
     let (ev_tx, ev_rx) = channel::<watcher::Event>();
     let mut cmd_txs: Vec<(String, Sender<watcher::Command>)> = Vec::new();
-    let include = cfg.include.clone();
-    let exclude = cfg.exclude.clone();
 
-    for host in hosts {
-        let (cmd_tx, cmd_rx) = channel::<watcher::Command>();
-        let ev_tx = ev_tx.clone();
-        let include = include.clone();
-        let exclude = exclude.clone();
-        cmd_txs.push((host.clone(), cmd_tx));
+    // spawner shared by startup wiring and the TUI's host browser (Enter);
+    // thread spawning stays here in main per the architecture rules
+    let spawn_ev_tx = ev_tx.clone();
+    let spawn_host = move |host: String| -> Option<Sender<watcher::Command>> {
         // precedence: CLI --poll > per-host config > global config > 5s
         let poll = match cli_poll {
             Some(s) => Duration::from_secs(s),
@@ -123,6 +122,10 @@ fn main() {
                 .unwrap_or_else(|| "127.0.0.1".into()),
             map: cfg.host_map.get(&host).cloned().unwrap_or_default(),
         };
+        let (cmd_tx, cmd_rx) = channel::<watcher::Command>();
+        let ev_tx = spawn_ev_tx.clone();
+        let include = cfg.include.clone();
+        let exclude = cfg.exclude.clone();
         thread::spawn(move || {
             watcher::run(
                 ssh::Ssh { host },
@@ -134,11 +137,19 @@ fn main() {
                 cmd_rx,
             )
         });
+        Some(cmd_tx)
+    };
+    let spawn_host = spawn_host;
+
+    for host in hosts {
+        if let Some(tx) = spawn_host(host.clone()) {
+            cmd_txs.push((host, tx));
+        }
     }
     // drop the extra sender so the TUI's channel closes when all watchers end
     drop(ev_tx);
 
-    if let Err(e) = tui::run(cfg.view, cfg.log_level, ev_rx, cmd_txs) {
+    if let Err(e) = tui::run(default_view, default_level, ev_rx, cmd_txs, spawn_host) {
         eprintln!("wicket: {e}");
         std::process::exit(1);
     }

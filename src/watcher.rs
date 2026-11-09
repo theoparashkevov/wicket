@@ -4,6 +4,7 @@
 //! commands are processed immediately, ticks happen on a poll timeout.
 
 use crate::ssh::Ssh;
+use crate::sshconfig;
 use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -171,6 +172,30 @@ pub fn run(
             poll.as_secs()
         ),
     ));
+
+    // --- ssh config validation ---
+    let hosts_cfg = sshconfig::parse();
+    match sshconfig::lookup(&hosts_cfg, &ssh.host) {
+        Some(entry) => {
+            for w in entry.wicket_warnings() {
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Warn,
+                    format!("{}: {w}", ssh.host),
+                ));
+            }
+        }
+        None => {
+            let _ = tx.send(Event::Log(
+                host.clone(),
+                Level::Warn,
+                format!(
+                    "{}: not found in ~/.ssh/config — is the alias a typo?",
+                    ssh.host
+                ),
+            ));
+        }
+    }
 
     // --- SSH context detection (before reconcile tears anything down) ---
     let inbound = std::env::var("SSH_CONNECTION")

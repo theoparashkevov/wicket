@@ -13,6 +13,10 @@ binary, and repo directory are all named `wicket`.
   the OpenSSH CLI; transport must stay OpenSSH (ControlMaster etc.).
   Also hosts the clipboard helper (`copy_to_clipboard`), which has nothing
   to do with SSH but needs to spawn tools (`wl-copy`/`xclip`/`pbcopy`).
+- `src/sshconfig.rs` — hand-rolled parser for `~/.ssh/config` (pure file
+  reading, no processes): host aliases, HostName/User/Port, and the
+  ControlMaster/ControlPath/ControlPersist settings wicket validates.
+  Used by the watcher (startup warnings) and the TUI (host browser).
 - `src/watcher.rs` — the state machine that owns the master connection and
   the forward registry. Runs on its own thread; talks to the TUI only via
   `Event`/`Command` channels (`watcher::Event`, `watcher::Command`).
@@ -56,6 +60,9 @@ watcher thread per host; the TUI routes commands by host).
   `Esc` resets the panel size and cancels prompts
 - `?` opens the keybind help popup (`?`/`Esc` closes it; it swallows other
   keys while open)
+- `s` toggles the `~/.ssh/config` host browser; `Enter` on a host starts
+  watching it live (spawns a watcher via the closure `main` passes to
+  `tui::run` — thread spawning stays in `main`)
 
 ## Operational notes
 
