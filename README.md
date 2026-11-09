@@ -51,6 +51,8 @@ host = "dev-teo"   # single host (ssh config alias)
 hosts = ["dev-teo", "prod"]  # or several; overrides `host`
 poll = 5           # seconds between listener scans
 dev-teo.poll = 2   # per-host poll override (alias must not contain dots)
+dev-teo.bind = "0.0.0.0"        # local bind address for forwards
+dev-teo.map = "8080=80"         # local=remote port pairs
 view = "normal"    # compact | normal | detailed
 log_level = "info" # debug | info | warn
 include = [3000, 8080]  # if set, forward ONLY these ports

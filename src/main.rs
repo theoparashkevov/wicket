@@ -115,8 +115,16 @@ fn main() {
                 .map(Duration::from_secs)
                 .unwrap_or(global_poll),
         };
+        let opts = watcher::FwdOptions {
+            bind: cfg
+                .host_bind
+                .get(&host)
+                .cloned()
+                .unwrap_or_else(|| "127.0.0.1".into()),
+            map: cfg.host_map.get(&host).cloned().unwrap_or_default(),
+        };
         thread::spawn(move || {
-            watcher::run(ssh::Ssh { host }, poll, include, exclude, ev_tx, cmd_rx)
+            watcher::run(ssh::Ssh { host }, poll, opts, include, exclude, ev_tx, cmd_rx)
         });
     }
     // drop the extra sender so the TUI's channel closes when all watchers end

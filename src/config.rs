@@ -17,6 +17,10 @@ pub struct Config {
     pub poll_secs: Option<u64>,
     /// per-host overrides, e.g. `dev-teo.poll = 3`
     pub host_poll: BTreeMap<String, u64>,
+    /// per-host local bind address for forwards
+    pub host_bind: BTreeMap<String, String>,
+    /// per-host local:remote port maps, e.g. `dev-teo.map = "8080=80"`
+    pub host_map: BTreeMap<String, Vec<(u16, u16)>>,
     /// compact | normal | detailed
     pub view: Option<String>,
     /// debug | info | warn
@@ -68,25 +72,36 @@ pub fn load() -> Config {
         };
         let key = key.trim();
         let value = value.trim().trim_matches('"').trim_matches('\'');
-        // per-host override: "<host>.poll = 3"
+        // per-host override: "<host>.poll = 3", "<host>.bind = ...", "<host>.map = ..."
         if let Some((h, k)) = key.split_once('.') {
-            if k == "poll" || k == "poll_secs" {
-                match value.parse::<u64>() {
+            let h = h.trim().to_string();
+            match k.trim() {
+                "poll" | "poll_secs" => match value.parse::<u64>() {
                     Ok(v) => {
-                        cfg.host_poll.insert(h.trim().to_string(), v);
+                        cfg.host_poll.insert(h, v);
                     }
                     Err(_) => eprintln!(
                         "wicket: {}:{}: poll must be an integer, skipping",
                         path.display(),
                         lineno + 1
                     ),
+                },
+                "bind" => {
+                    cfg.host_bind.insert(h, value.to_string());
                 }
-            } else {
-                eprintln!(
-                    "wicket: {}:{}: unknown per-host key `{k}`, skipping",
+                "map" => match parse_port_map(value) {
+                    Ok(m) => {
+                        cfg.host_map.insert(h, m);
+                    }
+                    Err(msg) => {
+                        eprintln!("wicket: {}:{}: {msg}, skipping", path.display(), lineno + 1)
+                    }
+                },
+                other => eprintln!(
+                    "wicket: {}:{}: unknown per-host key `{other}`, skipping",
                     path.display(),
                     lineno + 1
-                );
+                ),
             }
             continue;
         }
@@ -144,6 +159,31 @@ fn parse_port_list(value: &str) -> Result<Vec<u16>, String> {
 }
 
 /// Parse `["a", "b"]`-style string lists (brackets optional, quotes optional).
+/// Parse `"8080=80, 9090=9091"`-style local=remote port maps.
+fn parse_port_map(value: &str) -> Result<Vec<(u16, u16)>, String> {
+    let inner = value.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut pairs = Vec::new();
+    for part in inner.split(',') {
+        let part = part.trim().trim_matches('"').trim_matches('\'');
+        if part.is_empty() {
+            continue;
+        }
+        let Some((l, r)) = part.split_once('=') else {
+            return Err(format!("`{part}` is not a local=remote pair"));
+        };
+        let l = l
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("`{}` is not a port number", l.trim()))?;
+        let r = r
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("`{}` is not a port number", r.trim()))?;
+        pairs.push((l, r));
+    }
+    Ok(pairs)
+}
+
 fn parse_string_list(value: &str) -> Result<Vec<String>, String> {
     let inner = value.trim().trim_start_matches('[').trim_end_matches(']');
     let mut items = Vec::new();
