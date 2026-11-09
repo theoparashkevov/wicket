@@ -40,6 +40,20 @@ cargo build --release
 ./target/release/wicket --host dev-teo --poll 3
 ```
 
+## Config
+
+Defaults can live in `$XDG_CONFIG_HOME/wicket/config.toml` (fallback
+`~/.config/wicket/config.toml`). CLI flags override config values.
+
+```toml
+host = "dev-teo"   # ssh config alias
+poll = 5           # seconds between listener scans
+view = "normal"    # compact | normal | detailed
+log_level = "info" # debug | info | warn
+```
+
+Unknown keys or malformed lines are skipped with a stderr warning.
+
 ## Keys
 
 | key      | action                     |
