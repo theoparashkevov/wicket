@@ -55,5 +55,6 @@ watcher communicate exclusively through the two mpsc channels created in
 
 - Remote host must be in `~/.ssh/config` with ControlMaster/ControlPath/
   ControlPersist (see README).
-- Default host is hardcoded as `"dev-teo"` in `main.rs`.
+- The host has no built-in default: pass it as an argument, `--host`, or
+  `host` in the config file (see README).
 - Forwards survive quitting the TUI via ControlPersist.
