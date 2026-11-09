@@ -38,10 +38,36 @@ pub enum Command {
 /// how long to wait before retrying a failed forward
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 
+/// initial delay between failed master restarts; doubles per failure
+const MASTER_RETRY_MIN: Duration = Duration::from_secs(5);
+/// cap for the master restart backoff
+const MASTER_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// exponential backoff with jitter for the given consecutive-failure count
+fn master_backoff(failures: u32) -> Duration {
+    let shift = failures.min(6); // 5s * 2^6 = 320s > cap; clamp before shifting
+    let base = MASTER_RETRY_MIN.as_secs() << shift;
+    let base = base.min(MASTER_RETRY_MAX.as_secs());
+    // small jitter: ±10% so concurrent restarts don't lockstep
+    let jitter = (rand_u32() as u64 % (base / 10 + 1)) as i64 - (base as i64 / 20);
+    Duration::from_secs((base as i64 + jitter).max(1) as u64)
+}
+
+/// tiny xorshift PRNG seeded from the address of a local — plenty for jitter
+fn rand_u32() -> u32 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = RandomState::new().build_hasher();
+    h.write_u32(0x9e3779b9);
+    (h.finish() & 0xffff_ffff) as u32
+}
+
 pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
     let mut registry: BTreeMap<u16, Forward> = BTreeMap::new();
     let mut paused = false;
     let mut last_poll_error: Option<Instant> = None;
+    let mut master_failures: u32 = 0;
+    let mut next_master_attempt: Option<Instant> = None;
 
     let _ = tx.send(Event::Log(
         Level::Info,
@@ -65,13 +91,29 @@ pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
     loop {
         // wait for a command, or time out into a tick
         match rx.recv_timeout(poll) {
-            Ok(cmd) => process_command(&ssh, &tx, &mut paused, &mut registry, cmd),
+            Ok(cmd) => process_command(
+                &ssh,
+                &tx,
+                &mut paused,
+                &mut registry,
+                &mut master_failures,
+                &mut next_master_attempt,
+                cmd,
+            ),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         // drain anything queued while we were busy
         while let Ok(cmd) = rx.try_recv() {
-            process_command(&ssh, &tx, &mut paused, &mut registry, cmd);
+            process_command(
+                &ssh,
+                &tx,
+                &mut paused,
+                &mut registry,
+                &mut master_failures,
+                &mut next_master_attempt,
+                cmd,
+            );
         }
 
         if paused {
@@ -79,27 +121,39 @@ pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
         }
 
         // --- master ---
+        if next_master_attempt.is_some_and(|t| t > Instant::now()) {
+            continue;
+        }
         if !ssh.check_master() {
             let _ = tx.send(Event::Master(false));
             registry.clear();
             let _ = tx.send(Event::Snapshot(registry.values().cloned().collect()));
-            let _ = tx.send(Event::Log(
-                Level::Warn,
-                "master down — restarting and re-forwarding everything".into(),
-            ));
+            if master_failures == 0 {
+                let _ = tx.send(Event::Log(
+                    Level::Warn,
+                    "master down — restarting and re-forwarding everything".into(),
+                ));
+            }
             match ssh.start_master() {
                 Ok(()) => {
+                    master_failures = 0;
+                    next_master_attempt = None;
                     let _ = tx.send(Event::Master(true));
                 }
                 Err(e) => {
+                    master_failures += 1;
+                    let delay = master_backoff(master_failures);
+                    next_master_attempt = Some(Instant::now() + delay);
                     let _ = tx.send(Event::Log(
-                        Level::Warn,
-                        format!("master failed ({e}), retry in {}s", poll.as_secs()),
+                        Level::Debug,
+                        format!("master failed ({e}), retry in {}s", delay.as_secs()),
                     ));
                     continue;
                 }
             }
         } else {
+            master_failures = 0;
+            next_master_attempt = None;
             let _ = tx.send(Event::Master(true));
         }
 
@@ -209,6 +263,8 @@ fn process_command(
     tx: &Sender<Event>,
     paused: &mut bool,
     registry: &mut BTreeMap<u16, Forward>,
+    master_failures: &mut u32,
+    next_master_attempt: &mut Option<Instant>,
     cmd: Command,
 ) {
     match cmd {
@@ -224,6 +280,9 @@ fn process_command(
             ));
         }
         Command::RestartMaster => {
+            // manual restarts reset the backoff so they take effect now
+            *master_failures = 0;
+            *next_master_attempt = None;
             let _ = tx.send(Event::Log(Level::Info, "restarting master…".into()));
             ssh.exit_master();
             registry.clear();
