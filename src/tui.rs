@@ -61,6 +61,8 @@ struct App {
     master: bool,
     view: ViewMode,
     log_level: Level,
+    /// log scroll offset from the tail; 0 = follow new lines
+    log_scroll: u16,
 }
 
 pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result<()> {
@@ -78,6 +80,7 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
         master: false,
         view: ViewMode::Normal,
         log_level: Level::Info,
+        log_scroll: 0,
     };
 
     'ui: loop {
@@ -159,6 +162,18 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
                             Level::Info => Level::Warn,
                             Level::Warn => Level::Warn,
                         };
+                    }
+                    KeyCode::PageUp => {
+                        app.log_scroll = app.log_scroll.saturating_add(5);
+                    }
+                    KeyCode::PageDown => {
+                        app.log_scroll = app.log_scroll.saturating_sub(5);
+                    }
+                    KeyCode::Char('g') => {
+                        app.log_scroll = u16::MAX / 2;
+                    }
+                    KeyCode::Char('G') => {
+                        app.log_scroll = 0;
                     }
                     _ => {}
                 }
@@ -282,15 +297,23 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 ])
             })
             .collect();
-        let log = Paragraph::new(visible).block(
-            Block::default()
-                .title(format!(
-                    " log [{}] ",
-                    format!("{:?}", app.log_level).to_lowercase()
-                ))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(MUTED)),
+        let inner_height = chunks[1].height.saturating_sub(2) as usize;
+        let max_scroll = visible.len().saturating_sub(inner_height) as u16;
+        app.log_scroll = app.log_scroll.min(max_scroll);
+        let scrolled = app.log_scroll > 0;
+        let title = format!(
+            " log [{}]{} ",
+            format!("{:?}", app.log_level).to_lowercase(),
+            if scrolled { " · scrolled" } else { "" }
         );
+        let log = Paragraph::new(visible)
+            .block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(MUTED)),
+            )
+            .scroll((max_scroll - app.log_scroll, 0));
         f.render_widget(log, chunks[1]);
     }
 
@@ -320,7 +343,9 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         Span::styled(" v ", Style::default().fg(ACCENT)),
         Span::raw("view · "),
         Span::styled(" +/- ", Style::default().fg(ACCENT)),
-        Span::raw("log verbosity"),
+        Span::raw("verbosity · "),
+        Span::styled(" PgUp/PgDown ", Style::default().fg(ACCENT)),
+        Span::raw("scroll log"),
     ]);
     f.render_widget(Paragraph::new(footer), chunks[2]);
 }
