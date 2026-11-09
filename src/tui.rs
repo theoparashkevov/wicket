@@ -1,7 +1,8 @@
 //! ratatui frontend: forwards list, log, footer status line.
 
 use crate::watcher::{Command, Event, Forward, Level};
-use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind, MouseEventKind};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -89,6 +90,12 @@ struct App {
     confirm_drop: Option<(String, u16)>,
     /// transient banner: (text, color, when it was set); auto-clears
     flash: Option<(String, Color, Instant)>,
+    /// user-resized log height; None = follow the view mode default
+    log_height_override: Option<u16>,
+    /// whether the keybind help popup is visible
+    show_help: bool,
+    /// terminal height at last layout, for mouse-drag resize math
+    term_height: u16,
 }
 
 pub fn run(
@@ -100,7 +107,7 @@ pub fn run(
     let tx: BTreeMap<String, Sender<Command>> = tx.into_iter().collect();
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
     if let Some(v) = &default_view {
@@ -133,6 +140,9 @@ pub fn run(
         log_scroll: 0,
         confirm_drop: None,
         flash: None,
+        log_height_override: None,
+        show_help: false,
+        term_height: 0,
     };
 
     'ui: loop {
@@ -213,12 +223,52 @@ pub fn run(
         }
 
         while event::poll(Duration::from_millis(0)).unwrap_or(false) {
-            if let Ok(TermEvent::Key(key)) = event::read() {
+            let term_ev = event::read();
+            if let Ok(TermEvent::Mouse(m)) = term_ev {
+                // drag on the border between list and log resizes the log;
+                // only when the log panel is visible
+                if app.view != ViewMode::Compact && matches!(m.kind, MouseEventKind::Drag(_)) {
+                    let log_bottom = app.term_height.saturating_sub(1); // footer row
+                    let cur = effective_log_height(&app);
+                    let border_row = log_bottom.saturating_sub(cur);
+                    // grab zone: the border row itself ±1
+                    if m.row.abs_diff(border_row) <= 1 && m.row + 1 < log_bottom {
+                        app.log_height_override = Some(log_bottom - m.row - 1);
+                    }
+                }
+                continue;
+            }
+            if let Ok(TermEvent::Key(key)) = term_ev {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
                 match key.code {
+                    // help popup swallows all keys except its toggles
+                    _ if app.show_help => {
+                        if key.code == KeyCode::Char('?') || key.code == KeyCode::Esc {
+                            app.show_help = false;
+                        }
+                    }
                     KeyCode::Char('q') => break 'ui,
+                    KeyCode::Char('?') => app.show_help = true,
+                    KeyCode::Char('[') => {
+                        let cur = effective_log_height(&app);
+                        if cur > 3 {
+                            app.log_height_override = Some(cur - 1);
+                        }
+                    }
+                    KeyCode::Char(']') => {
+                        let cur = effective_log_height(&app);
+                        let max = app.term_height.saturating_sub(8).max(3);
+                        if cur < max {
+                            app.log_height_override = Some(cur + 1);
+                        }
+                    }
+                    KeyCode::Esc => {
+                        app.log_height_override = None;
+                        app.confirm_drop = None;
+                        app.show_help = false;
+                    }
                     _ if app.confirm_drop.is_some() => {
                         if key.code == KeyCode::Char('y') {
                             if let Some((host, port)) = app.confirm_drop.take() {
@@ -329,9 +379,21 @@ pub fn run(
     }
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
     Ok(())
+}
+
+fn effective_log_height(app: &App) -> u16 {
+    app.log_height_override.unwrap_or(match app.view {
+        ViewMode::Compact => 0,
+        ViewMode::Normal => 8,
+        ViewMode::Detailed => 16,
+    })
 }
 
 /// local time as HH:MM:SS for log prefixes
@@ -382,12 +444,9 @@ fn level_color(level: Level) -> Color {
 }
 
 fn ui(f: &mut ratatui::Frame, app: &mut App) {
+    app.term_height = f.area().height;
     let show_log = app.view != ViewMode::Compact;
-    let log_height = match app.view {
-        ViewMode::Compact => 0,
-        ViewMode::Normal => 8,
-        ViewMode::Detailed => 16,
-    };
+    let log_height = effective_log_height(app);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -574,8 +633,65 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         Span::raw("view · "),
         Span::styled(" +/- ", Style::default().fg(ACCENT)),
         Span::raw("verbosity · "),
-        Span::styled(" PgUp/PgDown ", Style::default().fg(ACCENT)),
-        Span::raw("scroll log"),
+        Span::styled(" ? ", Style::default().fg(ACCENT)),
+        Span::raw("help"),
     ]);
     f.render_widget(Paragraph::new(Line::from(spans)), chunks[2]);
+
+    if app.show_help {
+        render_help(f);
+    }
+}
+
+const HELP_ROWS: &[(&str, &str)] = &[
+    ("↑/↓ or j/k", "select a forward"),
+    ("d", "drop selected forward (asks y/n)"),
+    ("c or y", "copy selected forward's ssh -L command"),
+    ("m", "restart selected host's master connection"),
+    ("p", "pause/resume polling the selected host"),
+    ("v / Tab", "next view mode (compact → normal → detailed)"),
+    ("V / Shift-Tab", "previous view mode"),
+    ("+ / -", "raise/lower log verbosity (debug/info/warn)"),
+    ("PgUp/PgDown", "scroll the log"),
+    ("g / G", "jump to oldest/newest log line"),
+    ("[ / ]", "shrink/grow the log panel"),
+    ("drag (mouse)", "resize the log panel by its border"),
+    ("Esc", "reset panel size, cancel prompts, close help"),
+    ("?", "toggle this help"),
+    ("q", "quit (forwards survive via ControlPersist)"),
+];
+
+fn render_help(f: &mut ratatui::Frame) {
+    use ratatui::layout::{Alignment, Rect};
+    use ratatui::widgets::{Clear, Wrap};
+
+    let width = 56u16.min(f.area().width.saturating_sub(4));
+    let height = (HELP_ROWS.len() as u16 + 4).min(f.area().height.saturating_sub(2));
+    let area = Rect {
+        x: f.area().width.saturating_sub(width) / 2,
+        y: f.area().height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+
+    let lines: Vec<Line> = HELP_ROWS
+        .iter()
+        .map(|(k, desc)| {
+            Line::from(vec![
+                Span::styled(format!(" {k:<16} "), Style::default().fg(ACCENT)),
+                Span::raw(*desc),
+            ])
+        })
+        .collect();
+
+    let block = Block::default()
+        .title(" keybinds — ? or Esc to close ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    let para = Paragraph::new(lines)
+        .block(block)
+        .alignment(Alignment::Left)
+        .wrap(Wrap { trim: false });
+    f.render_widget(Clear, area);
+    f.render_widget(para, area);
 }

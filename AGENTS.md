@@ -52,6 +52,10 @@ watcher thread per host; the TUI routes commands by host).
 - `+`/`-` raise/lower log verbosity (debug / info / warn)
 - `PgUp`/`PgDown` scroll the log, `g`/`G` jump to oldest/newest; log
   auto-follows new lines when scrolled to the bottom
+- `[`/`]` or dragging the border with the mouse resize the log panel;
+  `Esc` resets the panel size and cancels prompts
+- `?` opens the keybind help popup (`?`/`Esc` closes it; it swallows other
+  keys while open)
 
 ## Operational notes
 
