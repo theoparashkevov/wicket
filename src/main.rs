@@ -101,6 +101,8 @@ fn main() {
         watcher::run(
             ssh::Ssh { host },
             Duration::from_secs(poll_secs),
+            cfg.include,
+            cfg.exclude,
             ev_tx,
             cmd_rx,
         )
