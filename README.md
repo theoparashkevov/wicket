@@ -15,6 +15,9 @@ Same mechanism, owned locally:
   inherited unchanged. No libssh2, no reimplemented crypto, no surprises.
 - **Self-healing.** The watcher owns the master connection: on network blips
   it restarts the master and re-forwards everything, like VS Code's reconnect.
+- **Clean slate on start.** Startup closes any pre-existing master for the
+  host (and its forwards) before re-forwarding, so unclean exits can't leave
+  orphaned local listeners behind.
 - **Visible state.** Which forwards are live, since when, master up/down,
   full log — instead of a silent loop you have to `tail`.
 
