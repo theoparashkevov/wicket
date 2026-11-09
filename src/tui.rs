@@ -50,6 +50,15 @@ impl ViewMode {
             ViewMode::Detailed => "detailed",
         }
     }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "compact" => Some(ViewMode::Compact),
+            "normal" | "" => Some(ViewMode::Normal),
+            "detailed" => Some(ViewMode::Detailed),
+            _ => None,
+        }
+    }
 }
 
 struct App {
@@ -69,11 +78,28 @@ struct App {
     flash: Option<(String, Color, Instant)>,
 }
 
-pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result<()> {
+pub fn run(
+    host: String,
+    default_view: Option<String>,
+    default_level: Option<String>,
+    rx: Receiver<Event>,
+    tx: Sender<Command>,
+) -> io::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+
+    if let Some(v) = &default_view {
+        if ViewMode::parse(v).is_none() {
+            eprintln!("wicket: unknown view mode `{v}` (compact|normal|detailed), using normal");
+        }
+    }
+    if let Some(l) = &default_level {
+        if parse_level(l).is_none() {
+            eprintln!("wicket: unknown log level `{l}` (debug|info|warn), using info");
+        }
+    }
 
     let mut app = App {
         host,
@@ -82,8 +108,14 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
         list_state: ListState::default(),
         paused: false,
         master: false,
-        view: ViewMode::Normal,
-        log_level: Level::Info,
+        view: default_view
+            .as_deref()
+            .and_then(ViewMode::parse)
+            .unwrap_or(ViewMode::Normal),
+        log_level: default_level
+            .as_deref()
+            .and_then(parse_level)
+            .unwrap_or(Level::Info),
         log_scroll: 0,
         confirm_drop: None,
         flash: None,
@@ -268,6 +300,15 @@ fn fmt_elapsed(d: Duration) -> String {
         format!("{}m{:02}s", s / 60, s % 60)
     } else {
         format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+fn parse_level(s: &str) -> Option<Level> {
+    match s {
+        "debug" => Some(Level::Debug),
+        "info" | "" => Some(Level::Info),
+        "warn" => Some(Level::Warn),
+        _ => None,
     }
 }
 
