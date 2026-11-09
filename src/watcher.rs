@@ -52,6 +52,16 @@ pub fn run(ssh: Ssh, poll: Duration, tx: Sender<Event>, rx: Receiver<Command>) {
         ),
     ));
 
+    // reconcile stale state: OpenSSH offers no way to list a master's
+    // forwards, so closing any existing master tears down ALL of them —
+    // including orphans from unclean exits. The poll loop below then
+    // re-forwards whatever is actually listening, from a clean slate.
+    ssh.exit_master();
+    let _ = tx.send(Event::Log(
+        Level::Debug,
+        "reconciled: closed any pre-existing master and its forwards".into(),
+    ));
+
     loop {
         // wait for a command, or time out into a tick
         match rx.recv_timeout(poll) {
