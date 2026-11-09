@@ -63,6 +63,8 @@ struct App {
     log_level: Level,
     /// log scroll offset from the tail; 0 = follow new lines
     log_scroll: u16,
+    /// pending drop confirmation: the port awaiting a y/n answer
+    confirm_drop: Option<u16>,
 }
 
 pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result<()> {
@@ -81,6 +83,7 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
         view: ViewMode::Normal,
         log_level: Level::Info,
         log_scroll: 0,
+        confirm_drop: None,
     };
 
     'ui: loop {
@@ -115,6 +118,15 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
                 }
                 match key.code {
                     KeyCode::Char('q') => break 'ui,
+                    _ if app.confirm_drop.is_some() => {
+                        if key.code == KeyCode::Char('y') {
+                            if let Some(port) = app.confirm_drop.take() {
+                                let _ = tx.send(Command::Drop(port));
+                            }
+                        } else {
+                            app.confirm_drop = None;
+                        }
+                    }
                     KeyCode::Down | KeyCode::Char('j') => {
                         if !app.forwards.is_empty() {
                             let i = app
@@ -133,7 +145,7 @@ pub fn run(host: String, rx: Receiver<Event>, tx: Sender<Command>) -> io::Result
                     KeyCode::Char('d') => {
                         if let Some(f) = app.list_state.selected().and_then(|i| app.forwards.get(i))
                         {
-                            let _ = tx.send(Command::Drop(f.port));
+                            app.confirm_drop = Some(f.port);
                         }
                     }
                     KeyCode::Char('m') => {
@@ -315,6 +327,22 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             )
             .scroll((max_scroll - app.log_scroll, 0));
         f.render_widget(log, chunks[1]);
+    }
+
+    if let Some(port) = app.confirm_drop {
+        let prompt = Line::from(vec![
+            Span::styled(
+                " drop ",
+                Style::default().fg(Color::Black).bg(Color::Yellow),
+            ),
+            Span::raw(format!(" :{port} ?  ")),
+            Span::styled(" y ", Style::default().fg(ACCENT)),
+            Span::raw("confirm · "),
+            Span::styled(" any other key ", Style::default().fg(ACCENT)),
+            Span::raw("cancel"),
+        ]);
+        f.render_widget(Paragraph::new(prompt), chunks[2]);
+        return;
     }
 
     let dot = if app.master {
