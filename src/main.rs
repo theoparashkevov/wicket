@@ -124,7 +124,15 @@ fn main() {
             map: cfg.host_map.get(&host).cloned().unwrap_or_default(),
         };
         thread::spawn(move || {
-            watcher::run(ssh::Ssh { host }, poll, opts, include, exclude, ev_tx, cmd_rx)
+            watcher::run(
+                ssh::Ssh { host },
+                poll,
+                opts,
+                include,
+                exclude,
+                ev_tx,
+                cmd_rx,
+            )
         });
     }
     // drop the extra sender so the TUI's channel closes when all watchers end
