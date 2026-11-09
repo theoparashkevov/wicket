@@ -35,8 +35,8 @@ Same mechanism, owned locally:
 
 ```
 cargo build --release
-./target/release/wicket            # watches host "dev-teo"
-./target/release/wicket prod-box   # or any other ssh config alias
+./target/release/wicket dev-teo      # watches the "dev-teo" ssh alias
+./target/release/wicket prod-box     # or any other ssh config alias
 ./target/release/wicket --host dev-teo --poll 3
 ```
 

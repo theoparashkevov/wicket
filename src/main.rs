@@ -10,17 +10,19 @@ use std::time::Duration;
 const USAGE: &str = "wicket — auto SSH port-forwarding TUI (VS Code Remote-style)
 
 USAGE:
-    wicket [host] [--host <host>] [--poll <seconds>]
+    wicket <host> [--host <host>] [--poll <seconds>]
 
 ARGS:
     host                ssh config alias (same as --host)
 
 OPTIONS:
     --host <host>       ssh config alias to watch
-    --poll <seconds>    seconds between listener scans
+    --poll <seconds>    seconds between listener scans [default: 5]
     -h, --help          print this help
 
-The host must exist in ~/.ssh/config with ControlMaster/ControlPath configured.";
+The host must be given on the command line, via --host, or as `host` in the
+config file. It must exist in ~/.ssh/config with ControlMaster/ControlPath
+configured.";
 
 fn fail(msg: &str) -> ! {
     eprintln!("wicket: {msg}\n\n{USAGE}");
@@ -83,11 +85,11 @@ fn parse_args() -> (Option<String>, Option<u64>) {
 fn main() {
     let cfg = config::load();
 
-    // precedence: CLI flags > config file > built-in defaults
+    // precedence: CLI flags > config file; the host has no built-in default
     let (cli_host, cli_poll) = parse_args();
-    let host = cli_host
-        .or(cfg.host)
-        .unwrap_or_else(|| "dev-teo".to_string());
+    let host = cli_host.or(cfg.host).unwrap_or_else(|| {
+        fail("no host given — pass it as an argument, --host, or set `host` in the config")
+    });
     let poll_secs = cli_poll.or(cfg.poll_secs).unwrap_or(5);
 
     let host_tui = host.clone();
