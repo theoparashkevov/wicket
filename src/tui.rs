@@ -300,7 +300,11 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         .forwards
         .iter()
         .map(|fwd| {
-            let line = match app.view {
+            let warn = fwd
+                .error
+                .as_ref()
+                .map(|_| Span::styled("⚠ ", Style::default().fg(Color::Yellow)));
+            let mut line = match app.view {
                 ViewMode::Compact => Line::from(vec![
                     Span::styled(format!(" :{:<5}", fwd.port), Style::default().fg(ACCENT)),
                     Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
@@ -324,6 +328,9 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                     ),
                 ]),
             };
+            if let Some(w) = warn {
+                line.spans.insert(0, w);
+            }
             ListItem::new(line)
         })
         .collect();
