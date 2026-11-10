@@ -263,4 +263,63 @@ mod tests {
         assert!(glob_match("a*b*c", "aXXbYYc"));
         assert!(!glob_match("a*b*c", "aXXbYY"));
     }
+
+    #[test]
+    fn include_followed_one_level() {
+        let dir = std::env::temp_dir().join(format!("wicket-sshcfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inc = dir.join("included");
+        std::fs::File::create(&inc)
+            .unwrap()
+            .write_all(b"Host inner\n  User inneruser\n")
+            .unwrap();
+        let main = dir.join("main-inc");
+        std::fs::File::create(&main)
+            .unwrap()
+            .write_all(b"Host outer\n  User outeruser\nInclude included\nHost outer2\n  User z\n")
+            .unwrap();
+        let hosts = parse_file(&main, 0);
+        let aliases: Vec<&str> = hosts.iter().map(|h| h.alias.as_str()).collect();
+        assert_eq!(aliases, vec!["outer", "inner", "outer2"]);
+    }
+
+    #[test]
+    fn include_does_not_recurse_forever() {
+        // an include cycle must stop at the depth guard: the nested parse
+        // yields its own Host block but never recurses past depth 0
+        let dir = std::env::temp_dir().join(format!("wicket-sshcfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cyc = dir.join("cycle");
+        std::fs::File::create(&cyc)
+            .unwrap()
+            .write_all(b"Host self\n  Include cycle\n")
+            .unwrap();
+        let hosts = parse_file(&cyc, 0);
+        assert_eq!(hosts.len(), 2);
+    }
+
+    #[test]
+    fn survives_weird_input() {
+        let p = write_config(
+            "weird",
+            "\n# only comments\n\nHost\nHost x\n  Port notaport\n  HostName\n  = stray\n\x00 binary\nHost y trailing words\n  User a b c\n",
+        );
+        let hosts = parse_file(&p, 0);
+        // "Host" continues-previous as "*" (no current block yet -> new "*"),
+        // then x with unparsable Port (stays None), then y
+        let y = lookup(&hosts, "y").unwrap();
+        assert_eq!(y.user.as_deref(), Some("a b c"));
+        let x = lookup(&hosts, "x").unwrap();
+        assert_eq!(x.port, None);
+    }
+
+    #[test]
+    fn quoted_values_kept_verbatim() {
+        let p = write_config("quoted", "Host q\n  HostName \"weird host\"\n");
+        let hosts = parse_file(&p, 0);
+        assert_eq!(
+            lookup(&hosts, "q").unwrap().hostname.as_deref(),
+            Some("\"weird host\"")
+        );
+    }
 }
