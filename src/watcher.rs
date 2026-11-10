@@ -302,6 +302,24 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
         }
     }
 
+    // wicket drives everything through ControlMaster multiplexing: with no
+    // ControlPath there is no master socket, every `ssh -O` fails, and the
+    // loop would just restart every poll forever. Refuse loudly, once.
+    if ssh.control_path().is_none() {
+        let _ = tx.send(Event::Master(host.clone(), Health::Down));
+        let _ = tx.send(Event::Log(
+            host.clone(),
+            Level::Warn,
+            format!(
+                "{}: no ControlPath in effective ssh config — not watching; \
+                 add ControlMaster/ControlPath/ControlPersist to ~/.ssh/config",
+                ssh.host
+            ),
+        ));
+        let _ = tx.send(Event::Snapshot(host.clone(), Vec::new()));
+        return;
+    }
+
     // --- SSH context detection (before reconcile tears anything down) ---
     let inbound = std::env::var("SSH_CONNECTION")
         .or_else(|_| std::env::var("SSH_CLIENT"))
@@ -882,7 +900,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wicket-fakessh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("ssh");
-        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\ncase \"$1\" in\n  -G) echo 'controlpath /tmp/fake-ctrl-%r@%h:%p' ;;\nesac\nexit 0\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -949,6 +971,63 @@ mod tests {
         assert!(saw_notify, "watcher did not apply SetNotify broadcast");
         drop(cmd_tx);
         handle.join().unwrap();
+        std::env::set_var("PATH", old_path);
+    }
+
+    #[test]
+    fn watcher_refuses_host_without_controlpath() {
+        use std::sync::mpsc::channel;
+        // no controlpath in `ssh -G` output → multiplexing impossible → the
+        // watcher must log once, mark Down, and EXIT instead of restarting
+        // every poll forever
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wicket-fakessh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("ssh");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var("PATH").unwrap();
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
+
+        let (tx, rx) = channel::<Event>();
+        let (cmd_tx, cmd_rx) = channel::<Command>();
+        let handle = std::thread::spawn(move || {
+            run(
+                crate::ssh::Ssh {
+                    host: "host-a".into(),
+                },
+                Settings {
+                    poll: Duration::from_millis(50),
+                    opts: FwdOptions::default(),
+                    include: Vec::new(),
+                    exclude: Vec::new(),
+                    notify: false,
+                    cli_poll: None,
+                },
+                tx,
+                cmd_rx,
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_refusal = false;
+        let mut saw_down = false;
+        while std::time::Instant::now() < deadline && !(saw_refusal && saw_down) {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Event::Log(_, _, m)) if m.contains("not watching") => saw_refusal = true,
+                Ok(Event::Master(_, Health::Down)) => saw_down = true,
+                _ => {}
+            }
+        }
+        assert!(saw_refusal, "watcher did not explain the refusal");
+        assert!(saw_down, "watcher did not mark the host Down");
+        // thread must exit on its own (no restart loop)
+        drop(cmd_tx);
+        let joined = handle.join();
+        assert!(joined.is_ok(), "watcher thread panicked");
         std::env::set_var("PATH", old_path);
     }
 

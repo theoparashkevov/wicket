@@ -17,7 +17,11 @@ binary, and repo directory are all named `wicket`.
   `SSH_ASKPASS_REQUIRE=force` when the askpass socket env is set.
 - `src/askpass.rs` — the SSH_ASKPASS bridge (pure socket/IPC, no processes):
   `wicket --askpass` re-exec helper, per-user Unix socket, and the acceptor
-  thread that turns prompts into `Event::AskPass` for the TUI popup.
+  thread that turns prompts into `Event::AskPass` for the TUI popup. ssh
+  execs `SSH_ASKPASS <prompt>` with NO flag, so SSH_ASKPASS must point at a
+  wrapper script (`install_helper`, written next to the socket) that
+  re-execs wicket with the hidden `--askpass` flag — pointing it at the
+  binary directly would start a full TUI with the prompt as its host.
 - `src/sshconfig.rs` — hand-rolled parser for `~/.ssh/config` (pure file
   reading, no processes): host aliases, HostName/User/Port, and the
   ControlMaster/ControlPath/ControlPersist settings wicket validates.
@@ -113,3 +117,7 @@ watcher thread per host; the TUI routes commands by host).
   keys are auto-saved; changed keys fail with a logged error. ssh must never
   prompt on /dev/tty — the TUI owns it, and an invisible prompt would eat
   keystrokes and garble the screen.
+- A host with no ControlPath in the effective ssh config is refused at
+  startup: the watcher logs one clear warning, marks the host Down, and
+  exits — without multiplexing every `ssh -O` fails and the loop would
+  restart forever.

@@ -99,9 +99,11 @@ fn parse_args() -> (Vec<String>, Option<u64>, bool) {
 }
 
 fn main() {
-    // hidden re-entry point: ssh execs `wicket --askpass <prompt>` when a
-    // password / key passphrase is needed (SSH_ASKPASS bridge); must run
-    // before any terminal setup
+    // hidden re-entry point: the askpass wrapper script (installed next to
+    // the socket by install_helper) re-execs us as
+    // `wicket --askpass <prompt>` when ssh needs a password / key passphrase
+    // — ssh itself never passes a flag, only the prompt. Must run before
+    // any terminal setup.
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(String::as_str) == Some("--askpass") {
         std::process::exit(askpass::run_helper(&argv[1..].join(" ")));
@@ -154,6 +156,9 @@ fn main() {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
             std::env::set_var(askpass::SOCK_ENV, &sock_path);
+            if let Some(helper) = askpass::install_helper() {
+                std::env::set_var(askpass::HELPER_ENV, helper);
+            }
             let accept_tx = ev_tx.clone();
             std::thread::spawn(move || askpass::serve(listener, accept_tx));
         }
