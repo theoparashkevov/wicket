@@ -14,6 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Terminal;
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -98,6 +99,10 @@ struct Entry {
     fwd: Forward,
 }
 
+/// a pending ssh password/passphrase request: host, prompt, typed input,
+/// reply channel (Some(secret) submits, None cancels)
+type AskPassReq = (String, String, String, Sender<Option<String>>);
+
 struct App {
     entries: Vec<Entry>,
     /// per-host health state
@@ -144,6 +149,10 @@ struct App {
     filter: Option<String>,
     /// in-progress filter text being typed at the prompt
     filter_input: Option<String>,
+    /// active ssh password/passphrase popup (swallows keys until answered)
+    askpass: Option<AskPassReq>,
+    /// further prompts queued behind the active one
+    askpass_queue: VecDeque<AskPassReq>,
 }
 
 pub fn run(
@@ -203,6 +212,8 @@ pub fn run(
         sort: SortMode::Port,
         filter: None,
         filter_input: None,
+        askpass: None,
+        askpass_queue: VecDeque::new(),
     };
     if start_in_browser && !app.ssh_hosts.is_empty() {
         app.flash = Some((
@@ -314,6 +325,14 @@ pub fn run(
                         }
                     }
                 }
+                Event::AskPass(host, prompt, reply) => {
+                    let req = (host, prompt, String::new(), reply);
+                    if app.askpass.is_some() {
+                        app.askpass_queue.push_back(req);
+                    } else {
+                        app.askpass = Some(req);
+                    }
+                }
             }
         }
 
@@ -321,6 +340,10 @@ pub fn run(
             let term_ev = event::read();
             if let Ok(TermEvent::Mouse(m)) = term_ev {
                 use crossterm::event::MouseButton;
+                // askpass popup swallows all clicks
+                if app.askpass.is_some() {
+                    continue;
+                }
                 // popups swallow clicks: help closes, drop confirms
                 if app.show_help {
                     if matches!(m.kind, MouseEventKind::Down(_)) {
@@ -387,13 +410,46 @@ pub fn run(
                     continue;
                 }
                 match key.code {
+                    // askpass popup swallows all keys until answered
+                    _ if app.askpass.is_some() => {
+                        if let Some((host, prompt, mut input, reply)) = app.askpass.take() {
+                            match key.code {
+                                KeyCode::Enter => {
+                                    let _ = reply.send(Some(input));
+                                    app.askpass = app.askpass_queue.pop_front();
+                                }
+                                KeyCode::Esc => {
+                                    let _ = reply.send(None);
+                                    app.askpass = app.askpass_queue.pop_front();
+                                }
+                                KeyCode::Backspace => {
+                                    input.pop();
+                                    app.askpass = Some((host, prompt, input, reply));
+                                }
+                                KeyCode::Char(c) => {
+                                    input.push(c);
+                                    app.askpass = Some((host, prompt, input, reply));
+                                }
+                                _ => app.askpass = Some((host, prompt, input, reply)),
+                            }
+                        }
+                    }
                     // help popup swallows all keys except its toggles
                     _ if app.show_help => {
                         if key.code == KeyCode::Char('?') || key.code == KeyCode::Esc {
                             app.show_help = false;
                         }
                     }
-                    KeyCode::Char('q') => break 'ui,
+                    KeyCode::Char('q') => {
+                        // cancel any pending prompts so ssh fails fast
+                        if let Some((_, _, _, reply)) = app.askpass.take() {
+                            let _ = reply.send(None);
+                        }
+                        for (_, _, _, reply) in app.askpass_queue.drain(..) {
+                            let _ = reply.send(None);
+                        }
+                        break 'ui;
+                    }
                     KeyCode::Char('?') => app.show_help = true,
                     KeyCode::Char('s') => app.show_hosts = !app.show_hosts,
                     KeyCode::Char('S') => app.sort = app.sort.next(),
@@ -594,7 +650,16 @@ pub fn run(
             }
         }
 
-        terminal.draw(|f| ui(f, &mut app))?;
+        if let Err(e) = terminal.draw(|f| ui(f, &mut app)) {
+            // cancel pending prompts so blocked ssh processes fail fast
+            if let Some((_, _, _, reply)) = app.askpass.take() {
+                let _ = reply.send(None);
+            }
+            for (_, _, _, reply) in app.askpass_queue.drain(..) {
+                let _ = reply.send(None);
+            }
+            return Err(e);
+        }
         std::thread::sleep(Duration::from_millis(120)); // ~8fps so elapsed timers tick
     }
 
@@ -1107,6 +1172,58 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
     if app.show_help {
         render_help(f);
     }
+    if let Some((host, prompt, input, _)) = &app.askpass {
+        render_askpass(f, host, prompt, input, !app.askpass_queue.is_empty());
+    }
+}
+
+fn render_askpass(f: &mut ratatui::Frame, host: &str, prompt: &str, input: &str, queued: bool) {
+    use ratatui::layout::{Alignment, Rect};
+    use ratatui::widgets::Clear;
+
+    let width = 54u16.min(f.area().width.saturating_sub(4));
+    let height = 8u16.min(f.area().height.saturating_sub(2));
+    let area = Rect {
+        x: f.area().width.saturating_sub(width) / 2,
+        y: f.area().height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    let masked: String = input.chars().map(|_| '●').collect();
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(" host ", Style::default().fg(Color::Black).bg(ACCENT)),
+            Span::raw(format!(" {host}")),
+        ]),
+        Line::from(prompt.to_string()),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(&masked, Style::default().fg(ACCENT)),
+            Span::styled("▏", Style::default().fg(ACCENT)),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" Enter ", Style::default().fg(ACCENT)),
+            Span::raw("submit · "),
+            Span::styled(" Esc ", Style::default().fg(ACCENT)),
+            Span::raw("cancel"),
+            if queued {
+                Span::styled(" · +1 more queued", Style::default().fg(Color::Yellow))
+            } else {
+                Span::raw("")
+            },
+        ]),
+    ];
+    let block = Block::default()
+        .title(" ssh — password / passphrase ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    let para = Paragraph::new(lines)
+        .block(block)
+        .alignment(Alignment::Left);
+    f.render_widget(Clear, area);
+    f.render_widget(para, area);
 }
 
 const HELP_ROWS: &[(&str, &str)] = &[

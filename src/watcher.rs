@@ -104,6 +104,10 @@ pub enum Event {
     Meta(String, u64),
     /// hot config reload: view mode / log level (sent when they change)
     Config(Option<String>, Option<String>),
+    /// ssh needs a secret (password / key passphrase): host, prompt, reply
+    /// channel — send Some(secret) to submit, None to cancel. Emitted by the
+    /// askpass bridge thread, not by watchers.
+    AskPass(String, String, std::sync::mpsc::Sender<Option<String>>),
 }
 
 pub enum Command {

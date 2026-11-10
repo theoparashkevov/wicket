@@ -1,3 +1,4 @@
+mod askpass;
 mod config;
 mod ssh;
 mod sshconfig;
@@ -98,6 +99,14 @@ fn parse_args() -> (Vec<String>, Option<u64>, bool) {
 }
 
 fn main() {
+    // hidden re-entry point: ssh execs `wicket --askpass <prompt>` when a
+    // password / key passphrase is needed (SSH_ASKPASS bridge); must run
+    // before any terminal setup
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(String::as_str) == Some("--askpass") {
+        std::process::exit(askpass::run_helper(&argv[1..].join(" ")));
+    }
+
     let cfg = config::load();
 
     // precedence: CLI flags > config file; with no host anywhere the TUI
@@ -131,6 +140,24 @@ fn main() {
 
     let (ev_tx, ev_rx) = channel::<watcher::Event>();
     let mut cmd_txs: Vec<(String, Sender<watcher::Command>)> = Vec::new();
+
+    if !headless {
+        // bring up the askpass socket BEFORE any watcher spawns ssh, so the
+        // SSH_ASKPASS env (set here, read by ssh.rs) is inherited; password /
+        // key-passphrase prompts then reach the TUI popup
+        let sock_path = askpass::socket_path();
+        if let Some(parent) = sock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&sock_path); // stale socket from a previous run
+        if let Ok(listener) = std::os::unix::net::UnixListener::bind(&sock_path) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+            std::env::set_var(askpass::SOCK_ENV, &sock_path);
+            let accept_tx = ev_tx.clone();
+            std::thread::spawn(move || askpass::serve(listener, accept_tx));
+        }
+    }
 
     // spawner shared by startup wiring and the TUI's host browser (Enter);
     // thread spawning stays here in main per the architecture rules
@@ -183,6 +210,7 @@ fn main() {
             cmd_txs.push((host, tx));
         }
     }
+
     // drop the extra sender so the TUI's channel closes when all watchers end
     drop(ev_tx);
 

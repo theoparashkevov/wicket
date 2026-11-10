@@ -69,9 +69,25 @@ pub struct Ssh {
 }
 
 impl Ssh {
+    /// SSH_ASKPASS env for child ssh processes: points at wicket itself so
+    /// password/key-passphrase prompts reach the TUI popup. Only set when
+    /// main has brought up the askpass socket (TUI mode); headless runs
+    /// leave it unset so prompts fail fast instead of hanging.
+    fn askpass_env(cmd: &mut Command, host: &str) {
+        if std::env::var(crate::askpass::SOCK_ENV).is_err() {
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("SSH_ASKPASS", exe)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env(crate::askpass::HOST_ENV, host);
+        }
+    }
+
     fn run(&self, args: &[String]) -> Option<std::process::Output> {
-        Command::new("ssh")
-            .args(args)
+        let mut cmd = Command::new("ssh");
+        Self::askpass_env(&mut cmd, &self.host);
+        cmd.args(args)
             .stdin(std::process::Stdio::null())
             .output()
             .ok()
