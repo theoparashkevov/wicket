@@ -98,6 +98,15 @@ Unknown keys or malformed lines are skipped with a stderr warning.
 3. Diff against registry; `ssh -O forward` for new ports, `-O cancel` for gone ones.
 4. Repeat; survive death of terminals, TUI, and network.
 
+## Headless / systemd
+
+`wicket --headless` skips the TUI and prints log lines to stdout — useful
+under tmux or as a service. A systemd **user** unit template lives in
+`contrib/wicket.service` (install to `~/.config/systemd/user/`, then
+`systemctl --user enable --now wicket`). Hosts come from the config file;
+logs via `journalctl --user -u wicket -f`. Forwards survive even a service
+stop via ControlPersist.
+
 ## Roadmap
 
 - [ ] Reverse direction (`-R`) with an explicit allowlist

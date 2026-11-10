@@ -19,6 +19,8 @@ ARGS:
 OPTIONS:
     --host <host>       ssh config alias to watch (repeatable)
     --poll <seconds>    seconds between listener scans [default: 5]
+    --headless          no TUI: log to stdout, run until killed
+                        (for systemd/tmux; forwards survive via ControlPersist)
     -h, --help          print this help
     --version           print version
 
@@ -46,14 +48,16 @@ fn print_usage() {
     );
 }
 
-fn parse_args() -> (Vec<String>, Option<u64>) {
+fn parse_args() -> (Vec<String>, Option<u64>, bool) {
     let mut hosts: Vec<String> = Vec::new();
     let mut poll_secs: Option<u64> = None;
+    let mut headless = false;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--headless" => headless = true,
             "--host" => {
                 i += 1;
                 hosts.push(
@@ -89,14 +93,14 @@ fn parse_args() -> (Vec<String>, Option<u64>) {
     }
 
     hosts.dedup();
-    (hosts, poll_secs)
+    (hosts, poll_secs, headless)
 }
 
 fn main() {
     let cfg = config::load();
 
     // precedence: CLI flags > config file; at least one host is required
-    let (cli_hosts, cli_poll) = parse_args();
+    let (cli_hosts, cli_poll, headless) = parse_args();
     let mut hosts = if !cli_hosts.is_empty() {
         cli_hosts
     } else if !cfg.hosts.is_empty() {
@@ -175,6 +179,21 @@ fn main() {
     }
     // drop the extra sender so the TUI's channel closes when all watchers end
     drop(ev_tx);
+
+    if headless {
+        // no TUI: hold the command senders (dropping them would disconnect
+        // the watchers) and print log events to stdout until killed
+        let _keep = cmd_txs;
+        loop {
+            match ev_rx.recv() {
+                Ok(watcher::Event::Log(host, level, msg)) => {
+                    println!("[{host}] {level:?}: {msg}");
+                }
+                Ok(_) => {}
+                Err(_) => return, // all watchers gone
+            }
+        }
+    }
 
     if let Err(e) = tui::run(default_view, default_level, ev_rx, cmd_txs, spawn_host) {
         eprintln!("wicket: {e}");
