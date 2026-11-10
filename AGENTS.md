@@ -46,6 +46,18 @@ watcher thread per host; the TUI routes commands by host).
   `development`. Releases merge `development` into `main`.
 - Never commit features directly on `main` or `development`.
 
+## Releases
+
+- `scripts/release.sh <version>` (e.g. `0.2.0`) is the release flow:
+  ff-merges `origin/development` into `main`, bumps `Cargo.toml`, builds,
+  tests, tags `v<version>`, packages `wicket-v<version>-linux-x86_64.tar.gz`,
+  and publishes a Forgejo release with the archive attached via `tea`.
+- The version-bump commit on `main` is the ONLY commit allowed directly on
+  `main` (a tag needs something to point at).
+- `.forgejo/workflows/release.yml` optionally rebuilds/attaches on tag push;
+  it needs an Actions runner + `GITEA_TOKEN` secret and is not the primary
+  path. `wicket --version` prints `CARGO_PKG_VERSION`.
+
 ## TUI keybinds
 
 - `q` quit · `↑↓`/`jk` select · `d` drop forward · `m` restart selected

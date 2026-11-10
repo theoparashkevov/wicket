@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# wicket release: merge development -> main, tag, build, publish a Forgejo
+# release with a packaged binary attached.
+#
+# usage: scripts/release.sh <version>        e.g. scripts/release.sh 0.2.0
+set -euo pipefail
+
+VERSION="${1:?usage: release.sh <version> (e.g. 0.2.0)}"
+TAG="v$VERSION"
+NOTES_FILE="$(mktemp)"
+
+cd "$(git rev-parse --show-toplevel)"
+
+if [ -n "$(git status --porcelain)" ]; then
+    echo "error: working tree is not clean" >&2
+    exit 1
+fi
+command -v tea >/dev/null || { echo "error: tea CLI not found" >&2; exit 1; }
+
+git fetch origin
+git checkout main
+git pull --ff-only origin main
+git merge --ff-only origin/development
+
+# Version bump is the one commit allowed directly on main (see AGENTS.md).
+sed -i "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+cargo build --release
+cargo test --release
+git add Cargo.toml Cargo.lock
+git commit -m "chore: release $TAG"
+git push origin main
+
+git tag -a "$TAG" -m "wicket $TAG"
+git push origin "$TAG"
+
+PREV_TAG=$(git tag --sort=-v:refname | sed -n '2p' || true)
+{
+    echo "Auto-generated release. Highlights since ${PREV_TAG:-the beginning}:"
+    echo
+    if [ -n "$PREV_TAG" ]; then
+        git log --no-merges --oneline --reverse "$PREV_TAG..$TAG"
+    else
+        git log --no-merges --oneline --reverse "$TAG"
+    fi
+} >"$NOTES_FILE"
+
+ARCHIVE="wicket-$TAG-linux-x86_64.tar.gz"
+cp target/release/wicket "target/release/wicket-$TAG"
+strip "target/release/wicket-$TAG" 2>/dev/null || true
+tar -C target/release -czf "target/$ARCHIVE" "wicket-$TAG"
+rm "target/release/wicket-$TAG"
+
+tea releases create --tag "$TAG" --target main \
+    --title "wicket $TAG" \
+    --note-file "$NOTES_FILE" \
+    --asset "target/$ARCHIVE"
+
+rm -f "$NOTES_FILE"
+echo "released $TAG with $ARCHIVE"
