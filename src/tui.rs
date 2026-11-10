@@ -149,6 +149,7 @@ struct App {
 pub fn run(
     default_view: Option<String>,
     default_level: Option<String>,
+    start_in_browser: bool,
     rx: Receiver<Event>,
     tx: Vec<(String, Sender<Command>)>,
     mut spawn_host: impl FnMut(String) -> Option<Sender<Command>>,
@@ -192,7 +193,7 @@ pub fn run(
         flash: None,
         log_height_override: None,
         show_help: false,
-        show_hosts: false,
+        show_hosts: start_in_browser,
         ssh_hosts: crate::sshconfig::parse(),
         term_height: 0,
         mouse: None,
@@ -203,6 +204,16 @@ pub fn run(
         filter: None,
         filter_input: None,
     };
+    if start_in_browser && !app.ssh_hosts.is_empty() {
+        app.flash = Some((
+            format!(
+                "no host given — pick one below · {} in ~/.ssh/config",
+                app.ssh_hosts.len()
+            ),
+            ACCENT,
+            Instant::now(),
+        ));
+    }
 
     'ui: loop {
         while let Ok(ev) = rx.try_recv() {
@@ -411,6 +422,12 @@ pub fn run(
                                             format!("could not start watcher for {alias}"),
                                         )),
                                     }
+                                } else {
+                                    app.flash = Some((
+                                        format!("already watching {alias}"),
+                                        MUTED,
+                                        Instant::now(),
+                                    ));
                                 }
                             }
                         }
@@ -798,6 +815,17 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 ];
                 if let Some(p) = h.port {
                     spans.push(Span::styled(format!(":{p} "), Style::default().fg(MUTED)));
+                }
+                let multiplexed = matches!(h.control_master.as_deref(), Some("auto") | Some("yes"))
+                    && h.control_path.is_some();
+                if multiplexed {
+                    spans.push(Span::styled("⚡ ", Style::default().fg(Color::Green)));
+                }
+                if let Some(persist) = &h.control_persist {
+                    spans.push(Span::styled(
+                        format!("∞ {persist} "),
+                        Style::default().fg(MUTED),
+                    ));
                 }
                 for w in h.wicket_warnings() {
                     spans.push(Span::styled(

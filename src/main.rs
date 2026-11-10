@@ -25,7 +25,8 @@ OPTIONS:
     --version           print version
 
 Hosts must exist in ~/.ssh/config with ControlMaster/ControlPath configured.
-Multiple hosts can be watched at once; all forwards appear in one list.";
+Multiple hosts can be watched at once; all forwards appear in one list.
+With no host given, wicket opens the ~/.ssh/config host browser to pick one.";
 
 fn fail(msg: &str) -> ! {
     eprintln!("wicket: {msg}\n\n{USAGE}");
@@ -99,16 +100,19 @@ fn parse_args() -> (Vec<String>, Option<u64>, bool) {
 fn main() {
     let cfg = config::load();
 
-    // precedence: CLI flags > config file; at least one host is required
+    // precedence: CLI flags > config file; with no host anywhere the TUI
+    // opens the ~/.ssh/config host browser instead of failing
     let (cli_hosts, cli_poll, headless) = parse_args();
-    let mut hosts = if !cli_hosts.is_empty() {
-        cli_hosts
+    let (mut hosts, start_in_browser) = if !cli_hosts.is_empty() {
+        (cli_hosts, false)
     } else if !cfg.hosts.is_empty() {
-        cfg.hosts.clone()
+        (cfg.hosts.clone(), false)
     } else if let Some(h) = &cfg.host {
-        vec![h.clone()]
-    } else {
+        (vec![h.clone()], false)
+    } else if headless {
         fail("no host given — pass it as an argument, --host, or set `host`/`hosts` in the config")
+    } else {
+        (Vec::new(), true)
     };
     let poll_secs = cli_poll.or(cfg.poll_secs).unwrap_or(5);
     let global_poll = Duration::from_secs(poll_secs);
@@ -197,7 +201,14 @@ fn main() {
         }
     }
 
-    if let Err(e) = tui::run(default_view, default_level, ev_rx, cmd_txs, spawn_host) {
+    if let Err(e) = tui::run(
+        default_view,
+        default_level,
+        start_in_browser,
+        ev_rx,
+        cmd_txs,
+        spawn_host,
+    ) {
         eprintln!("wicket: {e}");
         std::process::exit(1);
     }

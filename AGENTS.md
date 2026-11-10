@@ -79,12 +79,14 @@ watcher thread per host; the TUI routes commands by host).
   keys while open)
 - `s` toggles the `~/.ssh/config` host browser; `Enter` on a host starts
   watching it live (spawns a watcher via the closure `main` passes to
-  `tui::run` — thread spawning stays in `main`)
+  `tui::run` — thread spawning stays in `main`). With no host given anywhere
+  (args/config), the TUI starts in the browser instead of exiting.
 
 ## Operational notes
 
 - Remote host must be in `~/.ssh/config` with ControlMaster/ControlPath/
   ControlPersist (see README).
 - The host has no built-in default: pass it as an argument, `--host`, or
-  `host` in the config file (see README).
+  `host` in the config file (see README); with none of those, the TUI opens
+  the host browser on startup (headless mode still requires a host).
 - Forwards survive quitting the TUI via ControlPersist.
