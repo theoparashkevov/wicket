@@ -60,7 +60,11 @@ pub fn load() -> Config {
             return Config::default();
         }
     };
+    load_from_str(&text, &path.display().to_string())
+}
 
+/// Parse config text (extracted from `load` so tests can drive it directly).
+pub fn load_from_str(text: &str, src: &str) -> Config {
     let mut cfg = Config::default();
     for (lineno, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -70,7 +74,7 @@ pub fn load() -> Config {
         let Some((key, value)) = line.split_once('=') else {
             eprintln!(
                 "wicket: {}:{}: expected `key = value`, got `{line}` — skipping",
-                path.display(),
+                src,
                 lineno + 1
             );
             continue;
@@ -87,7 +91,7 @@ pub fn load() -> Config {
                     }
                     Err(_) => eprintln!(
                         "wicket: {}:{}: poll must be an integer, skipping",
-                        path.display(),
+                        src,
                         lineno + 1
                     ),
                 },
@@ -99,12 +103,12 @@ pub fn load() -> Config {
                         cfg.host_map.insert(h, m);
                     }
                     Err(msg) => {
-                        eprintln!("wicket: {}:{}: {msg}, skipping", path.display(), lineno + 1)
+                        eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1)
                     }
                 },
                 other => eprintln!(
                     "wicket: {}:{}: unknown per-host key `{other}` (expected poll, bind, or map) — skipping",
-                    path.display(),
+                    src,
                     lineno + 1
                 ),
             }
@@ -114,13 +118,13 @@ pub fn load() -> Config {
             "host" => cfg.host = Some(value.to_string()),
             "hosts" => match parse_string_list(value) {
                 Ok(hosts) => cfg.hosts = hosts,
-                Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", path.display(), lineno + 1),
+                Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1),
             },
             "poll" | "poll_secs" => match value.parse::<u64>() {
                 Ok(v) => cfg.poll_secs = Some(v),
                 Err(_) => eprintln!(
                     "wicket: {}:{}: poll must be an integer, skipping",
-                    path.display(),
+                    src,
                     lineno + 1
                 ),
             },
@@ -136,11 +140,11 @@ pub fn load() -> Config {
                         cfg.exclude = ports;
                     }
                 }
-                Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", path.display(), lineno + 1),
+                Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1),
             },
             other => eprintln!(
                 "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, notify) — skipping",
-                path.display(),
+                src,
                 lineno + 1
             ),
         }
@@ -206,7 +210,7 @@ fn parse_string_list(value: &str) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_port_list, parse_string_list};
+    use super::{load_from_str, parse_port_list, parse_string_list};
 
     #[test]
     fn parses_bracketed_list() {
@@ -237,5 +241,69 @@ mod tests {
     fn parses_bare_single() {
         assert_eq!(parse_string_list("dev-teo").unwrap(), vec!["dev-teo"]);
         assert!(parse_string_list("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn load_full_config() {
+        let cfg = load_from_str(
+            r#"
+# comment
+host = "dev-teo"
+hosts = ["a", "b"]
+poll = 3
+view = "detailed"
+log_level = "debug"
+include = [3000]
+exclude = [5432, 6379]
+notify = true
+import = "dev-*"
+a.poll = 2
+a.bind = "0.0.0.0"
+a.map = "8080=80, 9090=9091"
+"#,
+            "test",
+        );
+        assert_eq!(cfg.host.as_deref(), Some("dev-teo"));
+        assert_eq!(cfg.hosts, vec!["a", "b"]);
+        assert_eq!(cfg.poll_secs, Some(3));
+        assert_eq!(cfg.view.as_deref(), Some("detailed"));
+        assert_eq!(cfg.log_level.as_deref(), Some("debug"));
+        assert_eq!(cfg.include, vec![3000]);
+        assert_eq!(cfg.exclude, vec![5432, 6379]);
+        assert!(cfg.notify);
+        assert_eq!(cfg.import.as_deref(), Some("dev-*"));
+        assert_eq!(cfg.host_poll.get("a"), Some(&2));
+        assert_eq!(cfg.host_bind.get("a").map(String::as_str), Some("0.0.0.0"));
+        assert_eq!(cfg.host_map.get("a"), Some(&vec![(8080, 80), (9090, 9091)]));
+    }
+
+    #[test]
+    fn load_survives_garbage() {
+        // malformed lines must never panic and must not disturb other keys
+        let cfg = load_from_str(
+            "not a kv line\npoll = abc\nweird.key = 1\npoll = 7\n=novalue\n",
+            "test",
+        );
+        assert_eq!(cfg.poll_secs, Some(7));
+    }
+
+    #[test]
+    fn load_edge_values() {
+        let cfg = load_from_str(
+            "host = \"\"\ninclude = []\nexclude = [  ]\npoll = 0\nnotify = on\n",
+            "test",
+        );
+        assert_eq!(cfg.host.as_deref(), Some(""));
+        assert!(cfg.include.is_empty());
+        assert!(cfg.exclude.is_empty());
+        assert_eq!(cfg.poll_secs, Some(0));
+        assert!(cfg.notify);
+    }
+
+    #[test]
+    fn load_huge_line_and_crlf() {
+        let big = format!("host = \"{}\"\r\n", "x".repeat(100_000));
+        let cfg = load_from_str(&big, "test");
+        assert_eq!(cfg.host.map(|h| h.len()), Some(100_000));
     }
 }
