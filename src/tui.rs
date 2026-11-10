@@ -354,18 +354,18 @@ pub fn run(
                             app.list_state.select(Some(i));
                         }
                     }
-                    // drag (or click) on the border between list and log resizes
-                    // the log; only when the log panel is visible
-                    MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(_)
-                        if app.view != ViewMode::Compact
-                            && in_rect(app.log_area)
-                            && in_resize_grab_zone(&app, m.row) =>
+                    // click on the border between list and log starts a resize;
+                    // only when the log panel is visible
+                    MouseEventKind::Down(MouseButton::Left)
+                        if !app.log_area.is_empty() && in_resize_grab_zone(&app, m.row) =>
                     {
                         app.resize_drag = true;
-                        let log_bottom = app.term_height.saturating_sub(1); // footer row
-                        if m.row + 1 < log_bottom {
-                            app.log_height_override = Some(log_bottom - m.row - 1);
-                        }
+                        set_log_height_at(&mut app, m.row);
+                    }
+                    // once a resize drag is active, follow the cursor anywhere
+                    // (it will be over the list panel when growing the log)
+                    MouseEventKind::Drag(_) if app.resize_drag => {
+                        set_log_height_at(&mut app, m.row);
                     }
                     _ => {}
                 }
@@ -626,6 +626,17 @@ fn resize_hover(app: &App) -> bool {
         }
         _ => false,
     }
+}
+
+/// set the log height so its top border lands on `row` (footer stays put),
+/// clamped to a sane range
+fn set_log_height_at(app: &mut App, row: u16) {
+    let log_bottom = app.term_height.saturating_sub(1); // footer row
+    if row + 1 >= log_bottom {
+        return;
+    }
+    let max = app.term_height.saturating_sub(8).max(3);
+    app.log_height_override = Some((log_bottom - row - 1).clamp(3, max));
 }
 
 impl App {
