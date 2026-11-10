@@ -129,6 +129,12 @@ struct App {
     log_height_override: Option<u16>,
     /// whether the keybind help popup is visible
     show_help: bool,
+    /// settings panel (F2): editable runtime knobs
+    show_settings: bool,
+    /// selected row in the settings panel
+    settings_sel: usize,
+    /// desktop-notification switch (mirrored to all watchers via Command)
+    notify: bool,
     /// ssh config host browser view (replaces the forwards list)
     show_hosts: bool,
     /// parsed ~/.ssh/config entries for the browser
@@ -202,6 +208,9 @@ pub fn run(
         flash: None,
         log_height_override: None,
         show_help: false,
+        show_settings: false,
+        settings_sel: 0,
+        notify: crate::config::load().notify,
         show_hosts: start_in_browser,
         ssh_hosts: crate::sshconfig::parse(),
         term_height: 0,
@@ -344,6 +353,10 @@ pub fn run(
                 if app.askpass.is_some() {
                     continue;
                 }
+                // settings panel swallows clicks
+                if app.show_settings {
+                    continue;
+                }
                 // popups swallow clicks: help closes, drop confirms
                 if app.show_help {
                     if matches!(m.kind, MouseEventKind::Down(_)) {
@@ -434,6 +447,19 @@ pub fn run(
                             }
                         }
                     }
+                    // settings panel swallows keys until closed
+                    _ if app.show_settings => match key.code {
+                        KeyCode::F(2) | KeyCode::Esc => app.show_settings = false,
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            app.settings_sel = app.settings_sel.saturating_sub(1)
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            app.settings_sel = (app.settings_sel + 1).min(SETTINGS_ROWS - 1)
+                        }
+                        KeyCode::Left => change_setting(&mut app, &tx, -1),
+                        KeyCode::Right | KeyCode::Enter => change_setting(&mut app, &tx, 1),
+                        _ => {}
+                    },
                     // help popup swallows all keys except its toggles
                     _ if app.show_help => {
                         if key.code == KeyCode::Char('?') || key.code == KeyCode::Esc {
@@ -450,6 +476,7 @@ pub fn run(
                         }
                         break 'ui;
                     }
+                    KeyCode::F(2) => app.show_settings = true,
                     KeyCode::Char('?') => app.show_help = true,
                     KeyCode::Char('s') => app.show_hosts = !app.show_hosts,
                     KeyCode::Char('S') => app.sort = app.sort.next(),
@@ -1172,6 +1199,9 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
     if app.show_help {
         render_help(f);
     }
+    if app.show_settings {
+        render_settings(f, app);
+    }
     if let Some((host, prompt, input, _)) = &app.askpass {
         render_askpass(f, host, prompt, input, !app.askpass_queue.is_empty());
     }
@@ -1228,6 +1258,10 @@ fn render_askpass(f: &mut ratatui::Frame, host: &str, prompt: &str, input: &str,
 
 const HELP_ROWS: &[(&str, &str)] = &[
     ("↑/↓ or j/k", "select a forward"),
+    (
+        "F2",
+        "settings panel (view, log level, notifications, pause all)",
+    ),
     ("d", "drop selected forward (asks y/n)"),
     ("c or y", "copy selected forward's ssh -L/-R command"),
     ("m", "restart selected host's master connection"),
@@ -1252,6 +1286,133 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ("?", "toggle this help"),
     ("q", "quit (forwards survive via ControlPersist)"),
 ];
+
+/// number of editable rows in the settings panel
+const SETTINGS_ROWS: usize = 4;
+
+/// apply a ←/→ (or Enter) change to the selected settings row
+fn change_setting(app: &mut App, tx: &BTreeMap<String, Sender<Command>>, dir: i8) {
+    match app.settings_sel {
+        0 => {
+            app.view = if dir > 0 {
+                app.view.next()
+            } else {
+                app.view.prev()
+            };
+        }
+        1 => {
+            app.log_level = if dir > 0 {
+                app.log_level.next()
+            } else {
+                app.log_level.prev()
+            };
+        }
+        2 => {
+            app.notify = !app.notify;
+            for ch in tx.values() {
+                let _ = ch.send(Command::SetNotify(app.notify));
+            }
+            app.flash = Some((
+                format!("notifications {}", if app.notify { "on" } else { "off" }),
+                MUTED,
+                Instant::now(),
+            ));
+        }
+        _ => {
+            // pause/resume every watched host deterministically: send a
+            // TogglePause only to hosts whose state should flip
+            let all_paused = !app.masters.is_empty()
+                && app
+                    .masters
+                    .keys()
+                    .all(|h| app.paused.get(h).copied().unwrap_or(false));
+            for (host, ch) in tx {
+                let paused = app.paused.get(host).copied().unwrap_or(false);
+                if paused == all_paused {
+                    let _ = ch.send(Command::TogglePause(host.clone()));
+                }
+            }
+            app.flash = Some((
+                if all_paused {
+                    "resuming all hosts".into()
+                } else {
+                    "pausing all hosts".into()
+                },
+                MUTED,
+                Instant::now(),
+            ));
+        }
+    }
+}
+
+fn render_settings(f: &mut ratatui::Frame, app: &App) {
+    use ratatui::layout::{Alignment, Rect};
+    use ratatui::widgets::Clear;
+
+    let width = 46u16.min(f.area().width.saturating_sub(4));
+    let height = (SETTINGS_ROWS as u16 + 5).min(f.area().height.saturating_sub(2));
+    let area = Rect {
+        x: f.area().width.saturating_sub(width) / 2,
+        y: f.area().height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    let all_paused = !app.masters.is_empty()
+        && app
+            .masters
+            .keys()
+            .all(|h| app.paused.get(h).copied().unwrap_or(false));
+    let rows: [(&str, String); SETTINGS_ROWS] = [
+        ("view", format!("‹ {} ›", app.view.label())),
+        ("log level", format!("‹ {} ›", app.log_level.label())),
+        (
+            "notifications",
+            format!("‹ {} ›", if app.notify { "on" } else { "off" }),
+        ),
+        (
+            "all hosts",
+            if all_paused {
+                "‹ resume all ›".into()
+            } else {
+                "‹ pause all ›".into()
+            },
+        ),
+    ];
+    let mut lines = Vec::new();
+    for (i, (name, value)) in rows.iter().enumerate() {
+        let sel = i == app.settings_sel;
+        lines.push(Line::from(vec![
+            Span::styled(if sel { " › " } else { "   " }, Style::default().fg(ACCENT)),
+            Span::styled(format!("{name:<14}"), Style::default().fg(MUTED)),
+            Span::styled(
+                value.clone(),
+                if sel {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" ↑↓ ", Style::default().fg(ACCENT)),
+        Span::raw("select · "),
+        Span::styled(" ←→ ", Style::default().fg(ACCENT)),
+        Span::raw("change · "),
+        Span::styled(" F2 ", Style::default().fg(ACCENT)),
+        Span::raw("close"),
+    ]));
+    let block = Block::default()
+        .title(" settings ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    let para = Paragraph::new(lines)
+        .block(block)
+        .alignment(Alignment::Left);
+    f.render_widget(Clear, area);
+    f.render_widget(para, area);
+}
 
 fn render_help(f: &mut ratatui::Frame) {
     use ratatui::layout::{Alignment, Rect};

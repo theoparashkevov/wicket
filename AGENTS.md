@@ -82,6 +82,8 @@ watcher thread per host; the TUI routes commands by host).
   `Esc` resets the panel size and cancels prompts
 - `?` opens the keybind help popup (`?`/`Esc` closes it; it swallows other
   keys while open)
+- `F2` opens the settings panel: view mode, log level, notifications
+  (broadcast `Command::SetNotify` to all watchers), pause/resume all hosts
 - `s` toggles the `~/.ssh/config` host browser; `Enter` on a host starts
   watching it live (spawns a watcher via the closure `main` passes to
   `tui::run` — thread spawning stays in `main`). With no host given anywhere
