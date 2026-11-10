@@ -225,7 +225,7 @@ fn main() {
                 Ok(watcher::Event::Log(host, level, msg)) => {
                     let line = format!("[{}] [{host}] {}: {msg}", tui::fmt_time(), level.label());
                     println!("{line}");
-                    if let Some(f) = log_file.as_mut() {
+                    if let Some((_, f)) = log_file.as_mut() {
                         use std::io::Write;
                         let _ = writeln!(f, "{line}");
                     }

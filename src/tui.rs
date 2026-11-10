@@ -237,15 +237,16 @@ pub fn run(
         ));
     }
 
-    // best-effort file logging: every log line is mirrored to the state dir
+    // best-effort file logging: every log line is mirrored to a per-run
+    // timestamped file in the state dir
     let mut log_file = crate::config::open_log_file();
-    if let Some(f) = log_file.as_mut() {
+    if let Some((path, f)) = log_file.as_mut() {
         use std::io::Write;
         let _ = writeln!(
             f,
             "[{}] [wicket] info: TUI started, logging to {}",
             fmt_time(),
-            crate::config::log_path().display()
+            path.display()
         );
     }
 
@@ -264,7 +265,7 @@ pub fn run(
             drained += 1;
             match ev {
                 Event::Log(_host, level, m) => {
-                    if let Some(f) = log_file.as_mut() {
+                    if let Some((_, f)) = log_file.as_mut() {
                         use std::io::Write;
                         let _ = writeln!(f, "[{}] [{_host}] {}: {m}", fmt_time(), level.label());
                     }
