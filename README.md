@@ -33,6 +33,9 @@ Same mechanism, owned locally:
 
 ## Build & run
 
+Download a packaged binary from the
+[releases page](http://forgejo.internal.binary-rise/teo.parashkevov/wicket/releases) or build from source:
+
 ```
 cargo build --release
 ./target/release/wicket dev-teo            # watches the "dev-teo" ssh alias

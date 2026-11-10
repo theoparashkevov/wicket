@@ -20,6 +20,7 @@ OPTIONS:
     --host <host>       ssh config alias to watch (repeatable)
     --poll <seconds>    seconds between listener scans [default: 5]
     -h, --help          print this help
+    --version           print version
 
 Hosts must exist in ~/.ssh/config with ControlMaster/ControlPath configured.
 Multiple hosts can be watched at once; all forwards appear in one list.";
@@ -66,6 +67,10 @@ fn parse_args() -> (Vec<String>, Option<u64>) {
             }
             "-h" | "--help" => {
                 print_usage();
+                std::process::exit(0);
+            }
+            "--version" => {
+                println!("wicket {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             other if other.starts_with('-') => fail(&format!("unknown flag `{other}`")),
