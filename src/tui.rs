@@ -1,6 +1,6 @@
 //! ratatui frontend: forwards list, log, footer status line.
 
-use crate::watcher::{Command, Event, Forward, Level};
+use crate::watcher::{Command, Event, Forward, Health, Level};
 use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind, MouseEventKind};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
@@ -72,8 +72,8 @@ struct Entry {
 
 struct App {
     entries: Vec<Entry>,
-    /// per-host master state
-    masters: BTreeMap<String, bool>,
+    /// per-host health state
+    masters: BTreeMap<String, Health>,
     /// per-host pause state
     paused: BTreeMap<String, bool>,
     /// per-host previous snapshot ports (for flash detection)
@@ -214,15 +214,17 @@ pub fn run(
                         _ => {}
                     }
                 }
-                Event::Master(host, up) => {
-                    let prev = app.masters.insert(host.clone(), up).unwrap_or(up);
-                    if up != prev {
+                Event::Master(host, health) => {
+                    let prev = app.masters.insert(host.clone(), health);
+                    if prev != Some(health) {
+                        let (word, color) = match health {
+                            Health::Up => ("up", Color::Green),
+                            Health::Degraded => ("degraded", Color::Yellow),
+                            Health::Down => ("down", Color::Red),
+                        };
                         app.flash = Some((
-                            format!(
-                                "{host}: master connection {}",
-                                if up { "up" } else { "down" }
-                            ),
-                            if up { Color::Green } else { Color::Red },
+                            format!("{host}: master connection {word}"),
+                            color,
                             Instant::now(),
                         ));
                     }
@@ -719,13 +721,13 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
 
     // footer: one dot + label per host, then global keybinds
     let mut spans: Vec<Span> = Vec::new();
-    for (host, up) in &app.masters {
-        let dot = if *up {
-            Span::styled("●", Style::default().fg(Color::Green))
-        } else {
-            Span::styled("●", Style::default().fg(Color::Red))
+    for (host, health) in &app.masters {
+        let (dot, color) = match health {
+            Health::Up => ("●", Color::Green),
+            Health::Degraded => ("●", Color::Yellow),
+            Health::Down => ("●", Color::Red),
         };
-        spans.push(dot);
+        spans.push(Span::styled(dot, Style::default().fg(color)));
         let mut label = format!(" {host} ");
         if app.paused.get(host).copied().unwrap_or(false) {
             label = format!("{label}⏸ ");
