@@ -740,7 +740,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                     Span::styled("○ ", Style::default().fg(MUTED))
                 };
                 let target = h.hostname.clone().unwrap_or_else(|| "(no HostName)".into());
-                let user = h.user.clone().unwrap_or_else(|| whoami());
+                let user = h.user.clone().unwrap_or_else(whoami);
                 let mut spans = vec![
                     dot,
                     Span::styled(format!("{:<20} ", h.alias), Style::default().fg(ACCENT)),

@@ -180,6 +180,21 @@ fn diff_ports(registered: &[u16], errored: &[u16], observed: &[u16]) -> (Vec<u16
     (to_attempt, to_drop)
 }
 
+/// Everything a watcher needs beyond its channels: forward options, port
+/// filters, and runtime knobs. Built once in `main` (per host) and passed
+/// by value into `run`.
+pub struct Settings {
+    pub poll: Duration,
+    pub opts: FwdOptions,
+    /// only forward these ports (empty = all except excludes)
+    pub include: Vec<u16>,
+    pub exclude: Vec<u16>,
+    /// desktop notifications on forward add/drop
+    pub notify: bool,
+    // CLI --poll, if given; wins over any config reload
+    pub cli_poll: Option<u64>,
+}
+
 /// combined snapshot payload: wicket-owned local forwards first,
 /// then read-only reverse forwards
 fn snapshot(registry: &BTreeMap<u16, Forward>, rev: &BTreeMap<String, Forward>) -> Vec<Forward> {
@@ -190,22 +205,18 @@ fn snapshot(registry: &BTreeMap<u16, Forward>, rev: &BTreeMap<String, Forward>) 
         .collect()
 }
 
-pub fn run(
-    ssh: Ssh,
-    poll: Duration,
-    opts: FwdOptions,
-    include: Vec<u16>,
-    exclude: Vec<u16>,
-    notify: bool,
-    // CLI --poll, if given; wins over any config reload
-    cli_poll: Option<u64>,
-    tx: Sender<Event>,
-    rx: Receiver<Command>,
-) {
+/// mutable per-loop state threaded through command handling
+struct Loop {
+    paused: bool,
+    registry: BTreeMap<u16, Forward>,
+    /// reverse forwards seen on the master, keyed by raw spec; read-only
+    rev: BTreeMap<String, Forward>,
+    master_failures: u32,
+    next_master_attempt: Option<Instant>,
+}
+
+pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Command>) {
     let host = ssh.host.clone();
-    let mut poll = poll;
-    let mut include = include;
-    let mut exclude = exclude;
     // config hot-reload: track mtime, apply runtime-safe keys on change
     let cfg_path = crate::config::path();
     let mut cfg_mtime = std::fs::metadata(&cfg_path)
@@ -214,22 +225,23 @@ pub fn run(
     let mut last_view = None::<String>;
     let mut last_level = None::<String>;
     let mut warned_restart_keys = false;
-    let mut registry: BTreeMap<u16, Forward> = BTreeMap::new();
-    // reverse forwards seen on the master, keyed by raw spec; read-only
-    let mut rev: BTreeMap<String, Forward> = BTreeMap::new();
-    let mut paused = false;
+    let mut lp = Loop {
+        paused: false,
+        registry: BTreeMap::new(),
+        rev: BTreeMap::new(),
+        master_failures: 0,
+        next_master_attempt: None,
+    };
     let mut last_poll_error: Option<Instant> = None;
     let mut last_conn_poll: Option<Instant> = None;
-    let mut master_failures: u32 = 0;
-    let mut next_master_attempt: Option<Instant> = None;
 
     let _ = tx.send(Event::Log(
         host.clone(),
         Level::Info,
         format!(
-            "watching {} (poll {}s) — forwards survive Ctrl-C via ControlPersist",
+            "watching {} (settings.poll {}s) — forwards survive Ctrl-C via ControlPersist",
             ssh.host,
-            poll.as_secs()
+            settings.poll.as_secs()
         ),
     ));
 
@@ -293,12 +305,12 @@ pub fn run(
             master_role
         ),
     ));
-    let _ = tx.send(Event::Meta(host.clone(), poll.as_secs()));
+    let _ = tx.send(Event::Meta(host.clone(), settings.poll.as_secs()));
     let _ = tx.send(Event::Context(host.clone(), inbound, master_role));
 
     // reconcile stale state: OpenSSH offers no way to list a master's
     // forwards, so closing any existing master tears down ALL of them —
-    // including orphans from unclean exits. The poll loop below then
+    // including orphans from unclean exits. The settings.poll loop below then
     // re-forwards whatever is actually listening, from a clean slate.
     ssh.exit_master();
     let _ = tx.send(Event::Log(
@@ -309,35 +321,17 @@ pub fn run(
 
     loop {
         // wait for a command, or time out into a tick
-        match rx.recv_timeout(poll) {
-            Ok(cmd) => process_command(
-                &ssh,
-                &tx,
-                &mut paused,
-                &mut registry,
-                &mut rev,
-                &mut master_failures,
-                &mut next_master_attempt,
-                cmd,
-            ),
+        match rx.recv_timeout(settings.poll) {
+            Ok(cmd) => process_command(&ssh, &tx, &mut lp, cmd),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         // drain anything queued while we were busy
         while let Ok(cmd) = rx.try_recv() {
-            process_command(
-                &ssh,
-                &tx,
-                &mut paused,
-                &mut registry,
-                &mut rev,
-                &mut master_failures,
-                &mut next_master_attempt,
-                cmd,
-            );
+            process_command(&ssh, &tx, &mut lp, cmd);
         }
 
-        if paused {
+        if lp.paused {
             continue;
         }
 
@@ -348,23 +342,23 @@ pub fn run(
         if mtime != cfg_mtime {
             cfg_mtime = mtime;
             let cfg = crate::config::load();
-            // precedence: CLI --poll > per-host > global; keep current on None
-            if cli_poll.is_none() {
+            // precedence: CLI --settings.poll > per-host > global; keep current on None
+            if settings.cli_poll.is_none() {
                 if let Some(secs) = cfg.host_poll.get(&host).copied().or(cfg.poll_secs) {
-                    if secs > 0 && Duration::from_secs(secs) != poll {
-                        poll = Duration::from_secs(secs);
+                    if secs > 0 && Duration::from_secs(secs) != settings.poll {
+                        settings.poll = Duration::from_secs(secs);
                         let _ = tx.send(Event::Meta(host.clone(), secs));
                         let _ = tx.send(Event::Log(
                             host.clone(),
                             Level::Info,
-                            format!("config reloaded: poll is now {secs}s"),
+                            format!("config reloaded: settings.poll is now {secs}s"),
                         ));
                     }
                 }
             }
-            if cfg.include != include || cfg.exclude != exclude {
-                include = cfg.include.clone();
-                exclude = cfg.exclude.clone();
+            if cfg.include != settings.include || cfg.exclude != settings.exclude {
+                settings.include = cfg.include.clone();
+                settings.exclude = cfg.exclude.clone();
                 let _ = tx.send(Event::Log(
                     host.clone(),
                     Level::Info,
@@ -390,15 +384,18 @@ pub fn run(
         }
 
         // --- master ---
-        if next_master_attempt.is_some_and(|t| t > Instant::now()) {
+        if lp.next_master_attempt.is_some_and(|t| t > Instant::now()) {
             continue;
         }
         if !ssh.check_master() {
             let _ = tx.send(Event::Master(host.clone(), Health::Down));
-            registry.clear();
-            rev.clear();
-            let _ = tx.send(Event::Snapshot(host.clone(), snapshot(&registry, &rev)));
-            if master_failures == 0 {
+            lp.registry.clear();
+            lp.rev.clear();
+            let _ = tx.send(Event::Snapshot(
+                host.clone(),
+                snapshot(&lp.registry, &lp.rev),
+            ));
+            if lp.master_failures == 0 {
                 let _ = tx.send(Event::Log(
                     host.clone(),
                     Level::Warn,
@@ -407,14 +404,14 @@ pub fn run(
             }
             match ssh.start_master() {
                 Ok(()) => {
-                    master_failures = 0;
-                    next_master_attempt = None;
+                    lp.master_failures = 0;
+                    lp.next_master_attempt = None;
                     let _ = tx.send(Event::Master(host.clone(), Health::Up));
                 }
                 Err(e) => {
-                    master_failures += 1;
-                    let delay = master_backoff(master_failures);
-                    next_master_attempt = Some(Instant::now() + delay);
+                    lp.master_failures += 1;
+                    let delay = master_backoff(lp.master_failures);
+                    lp.next_master_attempt = Some(Instant::now() + delay);
                     let _ = tx.send(Event::Log(
                         host.clone(),
                         Level::Debug,
@@ -424,26 +421,27 @@ pub fn run(
                 }
             }
         } else {
-            master_failures = 0;
-            next_master_attempt = None;
+            lp.master_failures = 0;
+            lp.next_master_attempt = None;
         }
 
-        // --- poll listeners, diff, act ---
+        // --- settings.poll listeners, diff, act ---
         match ssh.remote_listeners() {
             Some(socks) => {
                 last_poll_error = None;
-                // health is Up only when the poll succeeds; a healthy master
-                // with a failing poll is Degraded (set in the None arm)
+                // health is Up only when the settings.poll succeeds; a healthy master
+                // with a failing settings.poll is Degraded (set in the None arm)
                 let _ = tx.send(Event::Master(host.clone(), Health::Up));
-                let ports = parse_ports(&socks, &include, &exclude);
+                let ports = parse_ports(&socks, &settings.include, &settings.exclude);
                 let _ = tx.send(Event::Log(
                     host.clone(),
                     Level::Debug,
-                    format!("poll ok — {} remote listener(s)", ports.len()),
+                    format!("settings.poll ok — {} remote listener(s)", ports.len()),
                 ));
 
-                let registered: Vec<u16> = registry.keys().copied().collect();
-                let errored: Vec<u16> = registry
+                let registered: Vec<u16> = lp.registry.keys().copied().collect();
+                let errored: Vec<u16> = lp
+                    .registry
                     .values()
                     .filter(|f| f.error.is_some())
                     .map(|f| f.port)
@@ -452,18 +450,18 @@ pub fn run(
                 let mut changed = false;
 
                 for p in candidates {
-                    let retry_due = registry.get(&p).map_or(true, |f| {
+                    let retry_due = lp.registry.get(&p).is_none_or(|f| {
                         f.error.is_some()
-                            && f.error_since.map_or(f.since, |t| t).elapsed() >= RETRY_AFTER
+                            && f.error_since.unwrap_or(f.since).elapsed() >= RETRY_AFTER
                     });
-                    if registry.contains_key(&p) && !retry_due {
+                    if lp.registry.contains_key(&p) && !retry_due {
                         continue;
                     }
-                    let prev = registry.get(&p);
+                    let prev = lp.registry.get(&p);
                     let fwd = Forward {
                         port: p,
-                        remote: opts.remote_for(p),
-                        bind: opts.bind.clone(),
+                        remote: settings.opts.remote_for(p),
+                        bind: settings.opts.bind.clone(),
                         // lifetime survives retries; only a true re-add
                         // (drop then rediscovery) starts a fresh clock
                         since: prev.map_or_else(Instant::now, |f| f.since),
@@ -485,14 +483,14 @@ pub fn run(
                                 fwd.bind, ssh.host, fwd.remote
                             ),
                         ));
-                        registry.insert(
+                        lp.registry.insert(
                             p,
                             Forward {
                                 last_error: recovered.or(fwd.last_error),
                                 ..fwd
                             },
                         );
-                        if notify {
+                        if settings.notify {
                             crate::ssh::notify(
                                 &format!("wicket: {host}"),
                                 &format!("port {p} forwarded (-> {}:{})", ssh.host, fwd.remote),
@@ -500,8 +498,8 @@ pub fn run(
                         }
                         changed = true;
                     } else {
-                        let first = !registry.contains_key(&p);
-                        registry.insert(
+                        let first = !lp.registry.contains_key(&p);
+                        lp.registry.insert(
                             p,
                             Forward {
                                 error: Some("add_forward failed".into()),
@@ -536,21 +534,22 @@ pub fn run(
                 for p in gone {
                     // a port with a recorded error may never have been
                     // forwarded, so remove it even if cancel fails
-                    let had_error = registry.get(&p).and_then(|f| f.error.as_ref()).is_some();
-                    // entry is always in the registry for `gone` ports; the
+                    let had_error = lp.registry.get(&p).and_then(|f| f.error.as_ref()).is_some();
+                    // entry is always in the lp.registry for `gone` ports; the
                     // fallback is a bare identity spec that simply won't match
-                    let spec = registry
+                    let spec = lp
+                        .registry
                         .get(&p)
                         .map(|f| f.spec())
                         .unwrap_or_else(|| format!("127.0.0.1:{p}:127.0.0.1:{p}"));
                     if ssh.cancel_forward(&spec) || had_error {
-                        registry.remove(&p);
+                        lp.registry.remove(&p);
                         let _ = tx.send(Event::Log(
                             host.clone(),
                             Level::Info,
                             format!("dropped     :{p}   (app no longer listening)"),
                         ));
-                        if notify {
+                        if settings.notify {
                             crate::ssh::notify(
                                 &format!("wicket: {host}"),
                                 &format!("port {p} dropped (app no longer listening)"),
@@ -561,16 +560,19 @@ pub fn run(
                 }
 
                 if changed {
-                    let _ = tx.send(Event::Snapshot(host.clone(), snapshot(&registry, &rev)));
+                    let _ = tx.send(Event::Snapshot(
+                        host.clone(),
+                        snapshot(&lp.registry, &lp.rev),
+                    ));
                 }
             }
             None => {
                 let _ = tx.send(Event::Master(host.clone(), Health::Degraded));
-                if last_poll_error.map_or(true, |t| t.elapsed() > Duration::from_secs(30)) {
+                if last_poll_error.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
                     let _ = tx.send(Event::Log(
                         host.clone(),
                         Level::Warn,
-                        "poll failed — is the host reachable? (retrying)".into(),
+                        "settings.poll failed — is the host reachable? (retrying)".into(),
                     ));
                     last_poll_error = Some(Instant::now());
                 }
@@ -611,7 +613,7 @@ pub fn run(
                 .collect();
             let mut changed = false;
             for (spec, fwd) in &observed {
-                if !rev.contains_key(spec) {
+                if !lp.rev.contains_key(spec) {
                     let _ = tx.send(Event::Log(
                         host.clone(),
                         Level::Info,
@@ -620,7 +622,7 @@ pub fn run(
                     changed = true;
                 }
             }
-            for spec in rev.keys().collect::<Vec<_>>() {
+            for spec in lp.rev.keys().collect::<Vec<_>>() {
                 if !observed.contains_key(spec) {
                     let _ = tx.send(Event::Log(
                         host.clone(),
@@ -630,18 +632,21 @@ pub fn run(
                     changed = true;
                 }
             }
-            if changed || rev.len() != observed.len() {
-                rev = observed;
-                let _ = tx.send(Event::Snapshot(host.clone(), snapshot(&registry, &rev)));
+            if changed || lp.rev.len() != observed.len() {
+                lp.rev = observed;
+                let _ = tx.send(Event::Snapshot(
+                    host.clone(),
+                    snapshot(&lp.registry, &lp.rev),
+                ));
             }
         }
 
         // --- connection counts per local forward (throttled: every 5s) ---
-        if last_conn_poll.map_or(true, |t| t.elapsed() >= Duration::from_secs(5)) {
+        if last_conn_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
             last_conn_poll = Some(Instant::now());
             if let Some(counts) = crate::ssh::local_conn_counts() {
                 let mut changed = false;
-                for fwd in registry.values_mut() {
+                for fwd in lp.registry.values_mut() {
                     let n = counts.get(&fwd.port).copied().unwrap_or(0);
                     if fwd.conns != Some(n) {
                         fwd.conns = Some(n);
@@ -649,35 +654,29 @@ pub fn run(
                     }
                 }
                 if changed {
-                    let _ = tx.send(Event::Snapshot(host.clone(), snapshot(&registry, &rev)));
+                    let _ = tx.send(Event::Snapshot(
+                        host.clone(),
+                        snapshot(&lp.registry, &lp.rev),
+                    ));
                 }
             }
         }
     }
 }
 
-fn process_command(
-    ssh: &Ssh,
-    tx: &Sender<Event>,
-    paused: &mut bool,
-    registry: &mut BTreeMap<u16, Forward>,
-    rev: &mut BTreeMap<String, Forward>,
-    master_failures: &mut u32,
-    next_master_attempt: &mut Option<Instant>,
-    cmd: Command,
-) {
+fn process_command(ssh: &Ssh, tx: &Sender<Event>, lp: &mut Loop, cmd: Command) {
     let host = &ssh.host;
     match cmd {
         Command::TogglePause(target) => {
             if target != *host {
                 return;
             }
-            *paused = !*paused;
+            lp.paused = !lp.paused;
             let _ = tx.send(Event::Log(
                 host.clone(),
                 Level::Info,
-                if *paused {
-                    "paused".into()
+                if lp.paused {
+                    "lp.paused".into()
                 } else {
                     "resumed".into()
                 },
@@ -688,17 +687,20 @@ fn process_command(
                 return;
             }
             // manual restarts reset the backoff so they take effect now
-            *master_failures = 0;
-            *next_master_attempt = None;
+            lp.master_failures = 0;
+            lp.next_master_attempt = None;
             let _ = tx.send(Event::Log(
                 host.clone(),
                 Level::Info,
                 "restarting master…".into(),
             ));
             ssh.exit_master();
-            registry.clear();
-            rev.clear();
-            let _ = tx.send(Event::Snapshot(host.clone(), snapshot(registry, rev)));
+            lp.registry.clear();
+            lp.rev.clear();
+            let _ = tx.send(Event::Snapshot(
+                host.clone(),
+                snapshot(&lp.registry, &lp.rev),
+            ));
             match ssh.start_master() {
                 Ok(()) => {
                     let _ = tx.send(Event::Master(host.clone(), Health::Up));
@@ -722,14 +724,18 @@ fn process_command(
             if target != *host {
                 return;
             }
-            let had_error = registry.get(&port).and_then(|f| f.error.as_ref()).is_some();
-            let spec = registry.get(&port).map(|f| f.spec());
+            let had_error = lp
+                .registry
+                .get(&port)
+                .and_then(|f| f.error.as_ref())
+                .is_some();
+            let spec = lp.registry.get(&port).map(|f| f.spec());
             let cancelled = spec
                 .as_deref()
                 .map(|s| ssh.cancel_forward(s))
                 .unwrap_or(false);
-            if registry.contains_key(&port) && (cancelled || had_error) {
-                registry.remove(&port);
+            if lp.registry.contains_key(&port) && (cancelled || had_error) {
+                lp.registry.remove(&port);
                 let _ = tx.send(Event::Log(
                     host.clone(),
                     Level::Info,
@@ -737,7 +743,7 @@ fn process_command(
                 ));
                 let _ = tx.send(Event::Snapshot(
                     host.clone(),
-                    registry.values().cloned().collect(),
+                    lp.registry.values().cloned().collect(),
                 ));
             }
         }
@@ -841,12 +847,14 @@ mod tests {
                 crate::ssh::Ssh {
                     host: "host-a".into(),
                 },
-                Duration::from_millis(50),
-                FwdOptions::default(),
-                Vec::new(),
-                Vec::new(),
-                false,
-                None,
+                Settings {
+                    poll: Duration::from_millis(50),
+                    opts: FwdOptions::default(),
+                    include: Vec::new(),
+                    exclude: Vec::new(),
+                    notify: false,
+                    cli_poll: None,
+                },
                 tx,
                 cmd_rx,
             )
@@ -866,7 +874,7 @@ mod tests {
         let mut saw_pause = false;
         while std::time::Instant::now() < deadline && !saw_pause {
             if let Ok(Event::Log(_, _, m)) = rx.recv_timeout(Duration::from_millis(100)) {
-                if m == "paused" {
+                if m == "lp.paused" {
                     saw_pause = true;
                 }
             }
@@ -939,12 +947,14 @@ exit 0
                 crate::ssh::Ssh {
                     host: "fake".into(),
                 },
-                Duration::from_millis(50),
-                FwdOptions::default(),
-                Vec::new(),
-                Vec::new(),
-                false,
-                None,
+                Settings {
+                    poll: Duration::from_millis(50),
+                    opts: FwdOptions::default(),
+                    include: Vec::new(),
+                    exclude: Vec::new(),
+                    notify: false,
+                    cli_poll: None,
+                },
                 tx,
                 cmd_rx,
             )
@@ -987,7 +997,7 @@ exit 0
             "watcher never restarted the master (check→-MNf loop broken)"
         );
 
-        // phase 3: no duplicate forwards in the recovered registry
+        // phase 3: no duplicate forwards in the recovered lp.registry
         let n = snap.iter().filter(|f| f.port == 8080).count();
         assert_eq!(n, 1, "duplicate forward state after recovery");
 

@@ -158,12 +158,14 @@ fn main() {
         thread::spawn(move || {
             watcher::run(
                 ssh::Ssh { host },
-                poll,
-                opts,
-                include,
-                exclude,
-                notify,
-                cli_poll,
+                watcher::Settings {
+                    poll,
+                    opts,
+                    include,
+                    exclude,
+                    notify,
+                    cli_poll,
+                },
                 ev_tx,
                 cmd_rx,
             )

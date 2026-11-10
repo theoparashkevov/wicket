@@ -33,11 +33,15 @@ watcher thread per host; the TUI routes commands by host).
 
 - Rust 2021 edition. Dependencies: `ratatui 0.29`, `crossterm 0.28`.
 - `cargo build --release` is the build; `cargo test` runs the std-only unit
-  tests (first suite: watcher diffing). No CI or formatter config yet — run
-  `cargo fmt` before committing.
+  tests. Quality gate (also the CI workflow): `cargo fmt --check`,
+  `cargo test --release`, `cargo clippy --all-targets -- -D warnings` —
+  all three must pass before merging.
 - Architecture rule: swapping the transport = rewrite `ssh.rs` only.
   Adding a feature = extend `watcher::Command`/`Event`, not new channels.
 - No async runtime; threads + `mpsc` + `recv_timeout` polling loop.
+- `watcher::run` takes a `watcher::Settings` (poll, opts, filters, notify,
+  cli_poll) instead of loose parameters; per-loop mutable state lives in
+  the private `Loop` struct.
 
 ## Branch flow
 
