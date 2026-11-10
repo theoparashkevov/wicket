@@ -20,12 +20,20 @@ pub struct Forward {
     pub since: Instant,
     /// set when the last add_forward attempt failed; row shows a warning
     pub error: Option<String>,
+    /// `-R` forward owned by someone else (seen via `ssh -O forward`);
+    /// wicket displays it but never adds/cancels it
+    pub reverse: bool,
+    /// raw spec as reported by `ssh -O forward` (reverse entries only)
+    pub raw_spec: Option<String>,
 }
 
 impl Forward {
-    /// the `-L` spec for ssh: `[bind:]local:remote-host:remote`
+    /// the `-L`/`-R` spec for ssh: `[bind:]local:remote-host:remote`
     pub fn spec(&self) -> String {
-        format!("{}:{}:127.0.0.1:{}", self.bind, self.port, self.remote)
+        match &self.raw_spec {
+            Some(s) => s.clone(),
+            None => format!("{}:{}:127.0.0.1:{}", self.bind, self.port, self.remote),
+        }
     }
 }
 
@@ -147,6 +155,16 @@ fn diff_ports(registered: &[u16], errored: &[u16], observed: &[u16]) -> (Vec<u16
     (to_attempt, to_drop)
 }
 
+/// combined snapshot payload: wicket-owned local forwards first,
+/// then read-only reverse forwards
+fn snapshot(registry: &BTreeMap<u16, Forward>, rev: &BTreeMap<String, Forward>) -> Vec<Forward> {
+    registry
+        .values()
+        .cloned()
+        .chain(rev.values().cloned())
+        .collect()
+}
+
 pub fn run(
     ssh: Ssh,
     poll: Duration,
@@ -158,6 +176,8 @@ pub fn run(
 ) {
     let host = ssh.host.clone();
     let mut registry: BTreeMap<u16, Forward> = BTreeMap::new();
+    // reverse forwards seen on the master, keyed by raw spec; read-only
+    let mut rev: BTreeMap<String, Forward> = BTreeMap::new();
     let mut paused = false;
     let mut last_poll_error: Option<Instant> = None;
     let mut master_failures: u32 = 0;
@@ -254,6 +274,7 @@ pub fn run(
                 &tx,
                 &mut paused,
                 &mut registry,
+                &mut rev,
                 &mut master_failures,
                 &mut next_master_attempt,
                 cmd,
@@ -268,6 +289,7 @@ pub fn run(
                 &tx,
                 &mut paused,
                 &mut registry,
+                &mut rev,
                 &mut master_failures,
                 &mut next_master_attempt,
                 cmd,
@@ -285,10 +307,8 @@ pub fn run(
         if !ssh.check_master() {
             let _ = tx.send(Event::Master(host.clone(), false));
             registry.clear();
-            let _ = tx.send(Event::Snapshot(
-                host.clone(),
-                registry.values().cloned().collect(),
-            ));
+            rev.clear();
+            let _ = tx.send(Event::Snapshot(host.clone(), snapshot(&registry, &rev)));
             if master_failures == 0 {
                 let _ = tx.send(Event::Log(
                     host.clone(),
@@ -353,6 +373,8 @@ pub fn run(
                         bind: opts.bind.clone(),
                         since: Instant::now(),
                         error: None,
+                        reverse: false,
+                        raw_spec: None,
                     };
                     if ssh.add_forward(&fwd.spec()) {
                         let _ = tx.send(Event::Log(
@@ -416,10 +438,7 @@ pub fn run(
                 }
 
                 if changed {
-                    let _ = tx.send(Event::Snapshot(
-                        host.clone(),
-                        registry.values().cloned().collect(),
-                    ));
+                    let _ = tx.send(Event::Snapshot(host.clone(), snapshot(&registry, &rev)));
                 }
             }
             None => {
@@ -433,6 +452,61 @@ pub fn run(
                 }
             }
         }
+
+        // --- reverse forwards: read-only view of `-R` entries on the master ---
+        // OpenSSH offers no uptime for these, and they may belong to other
+        // tools, so wicket never adds or cancels them — it only reports.
+        if let Some(listed) = ssh.list_forwards() {
+            let observed: BTreeMap<String, Forward> = listed
+                .into_iter()
+                .filter(|l| l.reverse)
+                .map(|l| {
+                    let target_port = l
+                        .target
+                        .rsplit(':')
+                        .next()
+                        .and_then(|p| p.parse::<u16>().ok())
+                        .unwrap_or(l.port);
+                    (
+                        l.spec.clone(),
+                        Forward {
+                            port: l.port,
+                            remote: target_port,
+                            bind: l.bind,
+                            since: Instant::now(),
+                            error: None,
+                            reverse: true,
+                            raw_spec: Some(l.spec),
+                        },
+                    )
+                })
+                .collect();
+            let mut changed = false;
+            for (spec, fwd) in &observed {
+                if !rev.contains_key(spec) {
+                    let _ = tx.send(Event::Log(
+                        host.clone(),
+                        Level::Info,
+                        format!("reverse fwd :{}   ({spec}) — external, read-only", fwd.port),
+                    ));
+                    changed = true;
+                }
+            }
+            for spec in rev.keys().collect::<Vec<_>>() {
+                if !observed.contains_key(spec) {
+                    let _ = tx.send(Event::Log(
+                        host.clone(),
+                        Level::Info,
+                        format!("reverse fwd gone ({spec})"),
+                    ));
+                    changed = true;
+                }
+            }
+            if changed || rev.len() != observed.len() {
+                rev = observed;
+                let _ = tx.send(Event::Snapshot(host.clone(), snapshot(&registry, &rev)));
+            }
+        }
     }
 }
 
@@ -441,6 +515,7 @@ fn process_command(
     tx: &Sender<Event>,
     paused: &mut bool,
     registry: &mut BTreeMap<u16, Forward>,
+    rev: &mut BTreeMap<String, Forward>,
     master_failures: &mut u32,
     next_master_attempt: &mut Option<Instant>,
     cmd: Command,
@@ -476,10 +551,8 @@ fn process_command(
             ));
             ssh.exit_master();
             registry.clear();
-            let _ = tx.send(Event::Snapshot(
-                host.clone(),
-                registry.values().cloned().collect(),
-            ));
+            rev.clear();
+            let _ = tx.send(Event::Snapshot(host.clone(), snapshot(registry, rev)));
             match ssh.start_master() {
                 Ok(()) => {
                     let _ = tx.send(Event::Master(host.clone(), true));
