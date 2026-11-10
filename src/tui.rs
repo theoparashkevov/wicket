@@ -237,6 +237,18 @@ pub fn run(
         ));
     }
 
+    // best-effort file logging: every log line is mirrored to the state dir
+    let mut log_file = crate::config::open_log_file();
+    if let Some(f) = log_file.as_mut() {
+        use std::io::Write;
+        let _ = writeln!(
+            f,
+            "[{}] [wicket] info: TUI started, logging to {}",
+            fmt_time(),
+            crate::config::log_path().display()
+        );
+    }
+
     // set on draw failure; the loop breaks and the error is returned AFTER
     // the terminal has been restored
     let mut fatal = None;
@@ -252,6 +264,10 @@ pub fn run(
             drained += 1;
             match ev {
                 Event::Log(_host, level, m) => {
+                    if let Some(f) = log_file.as_mut() {
+                        use std::io::Write;
+                        let _ = writeln!(f, "[{}] [{_host}] {}: {m}", fmt_time(), level.label());
+                    }
                     app.log.push((level, fmt_time(), m));
                     if app.log.len() > 500 {
                         app.log.remove(0);
@@ -850,7 +866,7 @@ fn whoami() -> String {
 }
 
 /// local time as HH:MM:SS for log prefixes
-fn fmt_time() -> String {
+pub(crate) fn fmt_time() -> String {
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();

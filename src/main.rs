@@ -216,12 +216,19 @@ fn main() {
 
     if headless {
         // no TUI: hold the command senders (dropping them would disconnect
-        // the watchers) and print log events to stdout until killed
+        // the watchers) and print log events to stdout until killed; lines
+        // are also mirrored to the state-dir log file
         let _keep = cmd_txs;
+        let mut log_file = config::open_log_file();
         loop {
             match ev_rx.recv() {
                 Ok(watcher::Event::Log(host, level, msg)) => {
-                    println!("[{host}] {level:?}: {msg}");
+                    let line = format!("[{}] [{host}] {}: {msg}", tui::fmt_time(), level.label());
+                    println!("{line}");
+                    if let Some(f) = log_file.as_mut() {
+                        use std::io::Write;
+                        let _ = writeln!(f, "{line}");
+                    }
                 }
                 Ok(_) => {}
                 Err(_) => return, // all watchers gone
