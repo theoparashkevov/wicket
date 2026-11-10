@@ -28,6 +28,34 @@ enum ViewMode {
     Detailed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortMode {
+    /// by host, then port (default)
+    Port,
+    /// by host, then age (oldest first)
+    Age,
+    /// by port across all hosts
+    PortGlobal,
+}
+
+impl SortMode {
+    fn next(self) -> Self {
+        match self {
+            SortMode::Port => SortMode::Age,
+            SortMode::Age => SortMode::PortGlobal,
+            SortMode::PortGlobal => SortMode::Port,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SortMode::Port => "host/port",
+            SortMode::Age => "age",
+            SortMode::PortGlobal => "port",
+        }
+    }
+}
+
 impl ViewMode {
     fn next(self) -> Self {
         match self {
@@ -100,6 +128,12 @@ struct App {
     ssh_hosts: Vec<crate::sshconfig::HostEntry>,
     /// terminal height at last layout, for mouse-drag resize math
     term_height: u16,
+    /// forward list sort order
+    sort: SortMode,
+    /// substring filter on host/port/remote; None = show all
+    filter: Option<String>,
+    /// in-progress filter text being typed at the prompt
+    filter_input: Option<String>,
 }
 
 pub fn run(
@@ -150,6 +184,9 @@ pub fn run(
         show_hosts: false,
         ssh_hosts: crate::sshconfig::parse(),
         term_height: 0,
+        sort: SortMode::Port,
+        filter: None,
+        filter_input: None,
     };
 
     'ui: loop {
@@ -204,7 +241,11 @@ pub fn run(
                             .then(a.fwd.reverse.cmp(&b.fwd.reverse))
                     });
 
-                    let n = app.entries.len();
+                    let n = if app.show_hosts {
+                        app.ssh_hosts.len()
+                    } else {
+                        app.visible().len()
+                    };
                     match app.list_state.selected() {
                         Some(i) if i >= n => {
                             app.list_state
@@ -265,6 +306,12 @@ pub fn run(
                     KeyCode::Char('q') => break 'ui,
                     KeyCode::Char('?') => app.show_help = true,
                     KeyCode::Char('s') => app.show_hosts = !app.show_hosts,
+                    KeyCode::Char('S') => app.sort = app.sort.next(),
+                    KeyCode::Char('/') if !app.show_hosts => app.filter_input = Some(String::new()),
+                    KeyCode::Char('f') if !app.show_hosts => {
+                        // quick re-open with the current filter for editing
+                        app.filter_input = Some(app.filter.clone().unwrap_or_default());
+                    }
                     KeyCode::Enter if app.show_hosts => {
                         if let Some(i) = app.list_state.selected() {
                             if let Some(h) = app.ssh_hosts.get(i) {
@@ -303,9 +350,14 @@ pub fn run(
                         }
                     }
                     KeyCode::Esc => {
-                        app.log_height_override = None;
-                        app.confirm_drop = None;
-                        app.show_help = false;
+                        if app.filter.is_some() || app.filter_input.is_some() {
+                            app.filter = None;
+                            app.filter_input = None;
+                        } else {
+                            app.log_height_override = None;
+                            app.confirm_drop = None;
+                            app.show_help = false;
+                        }
                     }
                     _ if app.confirm_drop.is_some() => {
                         if key.code == KeyCode::Char('y') {
@@ -318,6 +370,35 @@ pub fn run(
                             app.confirm_drop = None;
                         }
                     }
+                    // filter prompt swallows keys until Enter/Esc
+                    _ if app.filter_input.is_some() => match key.code {
+                        KeyCode::Enter => {
+                            app.filter = app
+                                .filter_input
+                                .take()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            app.list_state.select(if app.active_list_len() == 0 {
+                                None
+                            } else {
+                                Some(0)
+                            });
+                        }
+                        KeyCode::Esc => {
+                            app.filter_input = None;
+                        }
+                        KeyCode::Backspace => {
+                            if let Some(s) = app.filter_input.as_mut() {
+                                s.pop();
+                            }
+                        }
+                        KeyCode::Char(c) => {
+                            if let Some(s) = app.filter_input.as_mut() {
+                                s.push(c);
+                            }
+                        }
+                        _ => {}
+                    },
                     KeyCode::Down | KeyCode::Char('j') => {
                         let len = app.active_list_len();
                         if len > 0 {
@@ -336,8 +417,7 @@ pub fn run(
                         }
                     }
                     KeyCode::Char('d') => {
-                        if let Some(e) = app.list_state.selected().and_then(|i| app.entries.get(i))
-                        {
+                        if let Some(e) = app.selected_entry() {
                             if e.fwd.reverse {
                                 app.flash = Some((
                                     "reverse forwards are external — not owned by wicket".into(),
@@ -350,8 +430,7 @@ pub fn run(
                         }
                     }
                     KeyCode::Char('c') | KeyCode::Char('y') => {
-                        if let Some(e) = app.list_state.selected().and_then(|i| app.entries.get(i))
-                        {
+                        if let Some(e) = app.selected_entry() {
                             let flag = if e.fwd.reverse { "-R" } else { "-L" };
                             let cmd = format!("ssh {flag} {} {}", e.fwd.spec(), e.host);
                             match crate::ssh::copy_to_clipboard(&cmd) {
@@ -369,21 +448,17 @@ pub fn run(
                         }
                     }
                     KeyCode::Char('m') => {
-                        if let Some(e) = app.list_state.selected().and_then(|i| app.entries.get(i))
-                        {
+                        if let Some(e) = app.selected_entry() {
                             let _ = tx
                                 .get(&e.host)
                                 .map(|s| s.send(Command::RestartMaster(e.host.clone())));
                         }
                     }
                     KeyCode::Char('p') => {
-                        if let Some(e) = app.list_state.selected().and_then(|i| app.entries.get(i))
-                        {
-                            let paused = app.paused.entry(e.host.clone()).or_insert(false);
+                        if let Some(host) = app.selected_entry().map(|e| e.host.clone()) {
+                            let paused = app.paused.entry(host.clone()).or_insert(false);
                             *paused = !*paused;
-                            let _ = tx
-                                .get(&e.host)
-                                .map(|s| s.send(Command::TogglePause(e.host.clone())));
+                            let _ = tx.get(&host).map(|s| s.send(Command::TogglePause(host)));
                         }
                     }
                     KeyCode::Tab | KeyCode::Char('v') => {
@@ -446,13 +521,67 @@ fn effective_log_height(app: &App) -> u16 {
 }
 
 impl App {
+    /// indices into `entries` that pass the filter, in display order
+    fn visible(&self) -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..self.entries.len())
+            .filter(|&i| {
+                let e = &self.entries[i];
+                match &self.filter {
+                    None => true,
+                    Some(f) => {
+                        let f = f.to_lowercase();
+                        e.host.to_lowercase().contains(&f)
+                            || e.fwd
+                                .raw_spec
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_lowercase()
+                                .contains(&f)
+                            || e.fwd.port.to_string().contains(&f)
+                            || e.fwd.remote.to_string().contains(&f)
+                    }
+                }
+            })
+            .collect();
+        match self.sort {
+            SortMode::Port => idx.sort_by(|&a, &b| {
+                self.entries[a]
+                    .host
+                    .cmp(&self.entries[b].host)
+                    .then(self.entries[a].fwd.port.cmp(&self.entries[b].fwd.port))
+            }),
+            SortMode::Age => idx.sort_by(|&a, &b| {
+                self.entries[a]
+                    .host
+                    .cmp(&self.entries[b].host)
+                    .then(self.entries[a].fwd.since.cmp(&self.entries[b].fwd.since))
+            }),
+            SortMode::PortGlobal => {
+                idx.sort_by(|&a, &b| self.entries[a].fwd.port.cmp(&self.entries[b].fwd.port))
+            }
+        }
+        idx
+    }
+
     /// length of whichever list the main panel is showing
     fn active_list_len(&self) -> usize {
         if self.show_hosts {
             self.ssh_hosts.len()
         } else {
-            self.entries.len()
+            self.visible().len()
         }
+    }
+
+    /// the forward entry currently selected in the (possibly filtered) list
+    fn selected_entry(&self) -> Option<&Entry> {
+        if self.show_hosts {
+            return None;
+        }
+        let vis = self.visible();
+        self.list_state
+            .selected()
+            .and_then(|i| vis.get(i))
+            .map(|&i| &self.entries[i])
     }
 }
 
@@ -551,9 +680,10 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             })
             .collect()
     } else {
-        app.entries
-            .iter()
-            .map(|e| {
+        let vis = app.visible();
+        vis.iter()
+            .map(|&i| {
+                let e = &app.entries[i];
                 let host = &e.host;
                 let fwd = &e.fwd;
                 let warn = fwd
@@ -621,18 +751,23 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             " ssh hosts · {} in ~/.ssh/config · Enter watch · s back ",
             app.ssh_hosts.len()
         )
-    } else if app.entries.is_empty() {
-        format!(
-            " forwards · none yet — start an app on a remote [{}] ",
-            app.view.label()
-        )
     } else {
-        format!(
+        let mut title = format!(
             " forwards · {} active across {} host(s) [{}] ",
             app.entries.len(),
             app.masters.len(),
             app.view.label()
-        )
+        );
+        if app.sort != SortMode::Port {
+            title.push_str(&format!("sort:{} ", app.sort.label()));
+        }
+        if let Some(f) = &app.filter {
+            title.push_str(&format!("filter:\"{f}\" "));
+        }
+        if app.filter.is_some() || app.sort != SortMode::Port {
+            title.push_str("(Esc clear) ");
+        }
+        title
     };
 
     let list = List::new(items)
@@ -722,6 +857,21 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         return;
     }
 
+    if let Some(input) = &app.filter_input {
+        let prompt = Line::from(vec![
+            Span::styled(" filter ", Style::default().fg(Color::Black).bg(ACCENT)),
+            Span::raw(format!(" {input}")),
+            Span::styled("▏", Style::default().fg(ACCENT)),
+            Span::raw("  "),
+            Span::styled(" Enter ", Style::default().fg(ACCENT)),
+            Span::raw("apply · "),
+            Span::styled(" Esc ", Style::default().fg(ACCENT)),
+            Span::raw("cancel"),
+        ]);
+        f.render_widget(Paragraph::new(prompt), chunks[2]);
+        return;
+    }
+
     // footer: one dot + label per host, then global keybinds
     let mut spans: Vec<Span> = Vec::new();
     for (host, health) in &app.masters {
@@ -752,6 +902,10 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         Span::raw("pause · "),
         Span::styled(" v ", Style::default().fg(ACCENT)),
         Span::raw("view · "),
+        Span::styled(" / ", Style::default().fg(ACCENT)),
+        Span::raw("filter · "),
+        Span::styled(" S ", Style::default().fg(ACCENT)),
+        Span::raw("sort · "),
         Span::styled(" +/- ", Style::default().fg(ACCENT)),
         Span::raw("verbosity · "),
         Span::styled(" ? ", Style::default().fg(ACCENT)),
@@ -778,6 +932,9 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ("[ / ]", "shrink/grow the log panel"),
     ("drag (mouse)", "resize the log panel by its border"),
     ("s", "toggle the ~/.ssh/config host browser"),
+    ("S", "cycle sort order (host/port → age → port)"),
+    ("/ or f", "filter forwards (host/port/substring)"),
+    ("Esc (with filter)", "clear the active filter"),
     ("Enter (in browser)", "start watching the selected host"),
     ("Esc", "reset panel size, cancel prompts, close help"),
     ("?", "toggle this help"),
