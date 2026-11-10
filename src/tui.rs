@@ -1,7 +1,9 @@
 //! ratatui frontend: forwards list, log, footer status line.
 
 use crate::watcher::{Command, Event, Forward, Health, Level};
-use crossterm::event::{self, Event as TermEvent, KeyCode, KeyEventKind, MouseEventKind};
+use crossterm::event::{
+    self, Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -450,6 +452,9 @@ pub fn run(
                     // settings panel swallows keys until closed
                     _ if app.show_settings => match key.code {
                         KeyCode::F(2) | KeyCode::Esc => app.show_settings = false,
+                        KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            app.show_settings = false
+                        }
                         KeyCode::Up | KeyCode::Char('k') => {
                             app.settings_sel = app.settings_sel.saturating_sub(1)
                         }
@@ -477,6 +482,9 @@ pub fn run(
                         break 'ui;
                     }
                     KeyCode::F(2) => app.show_settings = true,
+                    KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        app.show_settings = true;
+                    }
                     KeyCode::Char('?') => app.show_help = true,
                     KeyCode::Char('s') => app.show_hosts = !app.show_hosts,
                     KeyCode::Char('S') => app.sort = app.sort.next(),
@@ -1259,7 +1267,7 @@ fn render_askpass(f: &mut ratatui::Frame, host: &str, prompt: &str, input: &str,
 const HELP_ROWS: &[(&str, &str)] = &[
     ("↑/↓ or j/k", "select a forward"),
     (
-        "F2",
+        "F2 / Ctrl-s",
         "settings panel (view, log level, notifications, pause all)",
     ),
     ("d", "drop selected forward (asks y/n)"),
@@ -1401,6 +1409,8 @@ fn render_settings(f: &mut ratatui::Frame, app: &App) {
         Span::styled(" ←→ ", Style::default().fg(ACCENT)),
         Span::raw("change · "),
         Span::styled(" F2 ", Style::default().fg(ACCENT)),
+        Span::raw("/"),
+        Span::styled(" Ctrl-s ", Style::default().fg(ACCENT)),
         Span::raw("close"),
     ]));
     let block = Block::default()
