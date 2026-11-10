@@ -98,9 +98,11 @@ watcher thread per host; the TUI routes commands by host).
   `host` in the config file (see README); with none of those, the TUI opens
   the host browser on startup (headless mode still requires a host).
 - Forwards survive quitting the TUI via ControlPersist.
-- Every log line is mirrored to a file: `$XDG_STATE_HOME/wicket/wicket.log`
-  (fallback `~/.local/state/wicket/wicket.log`), in both TUI and headless
-  mode. Best-effort: an unwritable location is silently skipped.
+- Every log line is mirrored to a per-run file:
+  `<log_dir>/wicket-YYYYMMDDHHMMSS.log` (log dir: `$XDG_STATE_HOME/wicket`,
+  fallback `~/.local/state/wicket`), in both TUI and headless mode.
+  Best-effort: an unwritable location is silently skipped. Files are never
+  rotated or cleaned up.
 - Password / key-passphrase prompts are answered in a TUI popup (SSH_ASKPASS
   bridge, requires OpenSSH ≥ 8.4 for `SSH_ASKPASS_REQUIRE=force`). Headless
   mode has no popup: prompts fail fast instead of hanging. The askpass bridge

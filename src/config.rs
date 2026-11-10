@@ -48,33 +48,62 @@ pub fn path() -> PathBuf {
     PathBuf::from("wicket/config.toml")
 }
 
-/// Default log file: `$XDG_STATE_HOME/wicket/wicket.log`, falling back to
-/// `~/.local/state/wicket/wicket.log` (macOS included — XDG-less but
-/// harmless). Both the TUI and headless mode append every log line here.
-pub fn log_path() -> PathBuf {
+/// Directory that holds the log files: `$XDG_STATE_HOME/wicket`, falling
+/// back to `~/.local/state/wicket` (macOS included — XDG-less but harmless).
+pub fn log_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
         if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("wicket/wicket.log");
+            return PathBuf::from(xdg).join("wicket");
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local/state/wicket/wicket.log");
+        return PathBuf::from(home).join(".local/state/wicket");
     }
-    PathBuf::from("wicket/wicket.log")
+    PathBuf::from("wicket")
 }
 
-/// Open the log file for appending, creating parent dirs. None (silent) when
-/// the location isn't writable — file logging is best-effort.
-pub fn open_log_file() -> Option<std::fs::File> {
+/// `YYYYMMDDHHMMSS` for the current time (UTC-independent, local time),
+/// computed by hand — no chrono dependency.
+fn timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86400);
+    let tod = secs.rem_euclid(86400);
+    let (h, m, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    // civil-from-days (Howard Hinnant's algorithm)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}{mo:02}{d:02}{h:02}{m:02}{s:02}")
+}
+
+/// Per-run log file: `<log_dir>/wicket-YYYYMMDDHHMMSS.log` — one file per
+/// start, so runs never interleave.
+pub fn log_path() -> PathBuf {
+    log_dir().join(format!("wicket-{}.log", timestamp()))
+}
+
+/// Create the per-run log file, returning its path (for display) and handle.
+/// None (silent) when the location isn't writable — file logging is
+/// best-effort.
+pub fn open_log_file() -> Option<(PathBuf, std::fs::File)> {
     let path = log_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok()?;
-    }
-    std::fs::OpenOptions::new()
+    std::fs::create_dir_all(log_dir()).ok()?;
+    let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)
-        .ok()
+        .open(&path)
+        .ok()?;
+    Some((path, file))
 }
 
 /// Load the config file; a missing file yields an empty Config.
@@ -242,13 +271,22 @@ mod tests {
     use super::{load_from_str, log_path, parse_port_list, parse_string_list};
 
     #[test]
-    fn log_path_honors_xdg_state_home() {
+    fn log_path_lives_under_xdg_state_home_with_timestamp() {
         let old = std::env::var("XDG_STATE_HOME").ok();
         std::env::set_var("XDG_STATE_HOME", "/tmp/wicket-test-state");
+        let path = log_path();
         assert_eq!(
-            log_path(),
-            std::path::PathBuf::from("/tmp/wicket-test-state/wicket/wicket.log")
+            path.parent().unwrap(),
+            std::path::Path::new("/tmp/wicket-test-state/wicket")
         );
+        let name = path.file_name().unwrap().to_string_lossy();
+        assert!(
+            name.starts_with("wicket-") && name.ends_with(".log"),
+            "unexpected log file name: {name}"
+        );
+        let stamp = &name["wicket-".len()..name.len() - ".log".len()];
+        assert_eq!(stamp.len(), 14, "YYYYMMDDHHMMSS expected: {name}");
+        assert!(stamp.chars().all(|c| c.is_ascii_digit()));
         match old {
             Some(v) => std::env::set_var("XDG_STATE_HOME", v),
             None => std::env::remove_var("XDG_STATE_HOME"),
