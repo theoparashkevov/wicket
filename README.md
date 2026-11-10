@@ -31,6 +31,12 @@ Same mechanism, owned locally:
   ControlPersist 30m
   ```
 
+Linux and macOS are supported: clipboard (`wl-copy`/`xclip`/`pbcopy`),
+notifications (`notify-send`/`osascript`), and connection counts
+(`ss`/`lsof`) each fall back per platform. The remote side needs `ss`
+for listener discovery (any normal Linux host; macOS remotes would need
+`ss` from macports/coreutils — a known gap).
+
 ## Build & run
 
 Download a packaged binary from the

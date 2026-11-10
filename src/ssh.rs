@@ -192,18 +192,59 @@ pub fn parse_ss_conn_counts(out: &str) -> std::collections::BTreeMap<u16, usize>
     counts
 }
 
-/// Established-connection counts per local port, from `ss`.
-/// None when `ss` is unavailable (e.g. non-Linux); callers degrade silently.
+/// Established-connection counts per local port. Linux: `ss`; macOS and
+/// other systems without `ss`: `lsof` fallback. None when neither exists;
+/// callers degrade silently.
 pub fn local_conn_counts() -> Option<std::collections::BTreeMap<u16, usize>> {
     let out = Command::new("ss")
         .args(["-tnH"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    match out {
+        Ok(out) if out.status.success() => {
+            return Some(parse_ss_conn_counts(&String::from_utf8_lossy(&out.stdout)));
+        }
+        // spawn error or failure — fall through to lsof (macOS has no ss)
+        _ => {}
+    }
+    let out = Command::new("lsof")
+        .args(["-iTCP", "-sTCP:ESTABLISHED", "-P", "-n"])
         .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    Some(parse_ss_conn_counts(&String::from_utf8_lossy(&out.stdout)))
+    Some(parse_lsof_conn_counts(&String::from_utf8_lossy(
+        &out.stdout,
+    )))
+}
+
+/// Parse `lsof -iTCP -sTCP:ESTABLISHED -P -n` output (macOS fallback) into
+/// per-local-port counts. The endpoint column looks like
+/// `TCP 127.0.0.1:8080->127.0.0.1:51000 (ESTABLISHED)` — only the local
+/// side (before `->`) is counted.
+pub fn parse_lsof_conn_counts(out: &str) -> std::collections::BTreeMap<u16, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for line in out.lines() {
+        // the endpoint column (`host:port->host:port`) is the last token
+        // before lsof's `(<state>)` suffix
+        let Some((before_state, _)) = line.split_once(" (") else {
+            continue;
+        };
+        let Some(endpoint) = before_state.split_whitespace().last() else {
+            continue;
+        };
+        let local = endpoint.split_once("->").map_or(endpoint, |(l, _)| l);
+        let Some((_, port)) = local.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(port) = port.parse::<u16>() else {
+            continue;
+        };
+        *counts.entry(port).or_insert(0) += 1;
+    }
+    counts
 }
 
 /// Send a desktop notification via the first available of `notify-send`
@@ -321,5 +362,21 @@ mod tests {
     #[test]
     fn ss_counts_empty_is_empty() {
         assert!(parse_ss_conn_counts("").is_empty());
+    }
+
+    #[test]
+    fn lsof_counts_parse_endpoints() {
+        let out = "COMMAND  PID USER   FD   TYPE DEVICE SIZE/OFF     NODE NAME\n\
+                   ssh     123 teo    12u  IPv4 0x1234      0t0      TCP 127.0.0.1:8080->127.0.0.1:51000 (ESTABLISHED)\n\
+                   ssh     123 teo    13u  IPv6 0x1235      0t0      TCP [::1]:8080->[::1]:51001 (ESTABLISHED)\n\
+                   ssh     123 teo    14u  IPv4 0x1236      0t0      TCP 127.0.0.1:9090->192.168.1.1:443 (ESTABLISHED)\n";
+        let counts = parse_lsof_conn_counts(out);
+        assert_eq!(counts.get(&8080), Some(&2));
+        assert_eq!(counts.get(&9090), Some(&1));
+    }
+
+    #[test]
+    fn lsof_counts_empty_is_empty() {
+        assert!(parse_lsof_conn_counts("").is_empty());
     }
 }
