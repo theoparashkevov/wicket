@@ -30,6 +30,15 @@ fn fail(msg: &str) -> ! {
     std::process::exit(2);
 }
 
+/// Aliases in ~/.ssh/config whose Host pattern matches the import glob.
+fn sshconfig_import_matches(pattern: &str) -> Vec<String> {
+    sshconfig::parse()
+        .into_iter()
+        .filter(|h| sshconfig::glob_match(pattern, &h.alias))
+        .map(|h| h.alias)
+        .collect()
+}
+
 fn print_usage() {
     println!(
         "{USAGE}\n\nConfig: {} (keys: host, hosts, poll, view, log_level, include, exclude, notify; CLI flags override)",
@@ -88,7 +97,7 @@ fn main() {
 
     // precedence: CLI flags > config file; at least one host is required
     let (cli_hosts, cli_poll) = parse_args();
-    let hosts = if !cli_hosts.is_empty() {
+    let mut hosts = if !cli_hosts.is_empty() {
         cli_hosts
     } else if !cfg.hosts.is_empty() {
         cfg.hosts.clone()
@@ -101,6 +110,16 @@ fn main() {
     let global_poll = Duration::from_secs(poll_secs);
     let default_view = cfg.view.clone();
     let default_level = cfg.log_level.clone();
+
+    // `import = "pattern"` pulls matching ~/.ssh/config aliases into the
+    // watched host set, on top of any explicitly given hosts
+    if let Some(pat) = &cfg.import {
+        for entry in sshconfig_import_matches(pat) {
+            if !hosts.contains(&entry) {
+                hosts.push(entry);
+            }
+        }
+    }
 
     let (ev_tx, ev_rx) = channel::<watcher::Event>();
     let mut cmd_txs: Vec<(String, Sender<watcher::Command>)> = Vec::new();

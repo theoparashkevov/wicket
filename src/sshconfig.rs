@@ -125,6 +125,34 @@ fn parse_file(path: &Path, depth: u8) -> Vec<HostEntry> {
     hosts
 }
 
+/// `*` matches any (possibly empty) run of characters, `?` one character.
+/// Iterative two-pointer matcher.
+pub fn glob_match(pattern: &str, s: &str) -> bool {
+    let (p, s): (Vec<char>, Vec<char>) = (pattern.chars().collect(), s.chars().collect());
+    let (mut pi, mut si) = (0, 0);
+    let (mut star_p, mut star_s) = (None, 0);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_s = si;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_s += 1;
+            si = star_s;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 /// First entry whose alias matches exactly (ssh takes the first match).
 pub fn lookup<'a>(hosts: &'a [HostEntry], alias: &str) -> Option<&'a HostEntry> {
     hosts.iter().find(|h| h.alias == alias)
@@ -222,5 +250,17 @@ mod tests {
             lookup(&hosts, "dup").unwrap().user.as_deref(),
             Some("first")
         );
+    }
+
+    #[test]
+    fn glob_star_and_question() {
+        assert!(glob_match("dev-*", "dev-teo"));
+        assert!(glob_match("dev-*", "dev-"));
+        assert!(!glob_match("dev-*", "prod-teo"));
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("?eo", "teo"));
+        assert!(!glob_match("?eo", "teoo"));
+        assert!(glob_match("a*b*c", "aXXbYYc"));
+        assert!(!glob_match("a*b*c", "aXXbYY"));
     }
 }

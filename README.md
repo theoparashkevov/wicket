@@ -52,6 +52,7 @@ Defaults can live in `$XDG_CONFIG_HOME/wicket/config.toml` (fallback
 ```toml
 host = "dev-teo"   # single host (ssh config alias)
 hosts = ["dev-teo", "prod"]  # or several; overrides `host`
+import = "dev-*"   # also watch every ~/.ssh/config alias matching the glob
 poll = 5           # seconds between listener scans
 dev-teo.poll = 2   # per-host poll override (alias must not contain dots)
 dev-teo.bind = "0.0.0.0"        # local bind address for forwards
