@@ -48,6 +48,35 @@ pub fn path() -> PathBuf {
     PathBuf::from("wicket/config.toml")
 }
 
+/// Default log file: `$XDG_STATE_HOME/wicket/wicket.log`, falling back to
+/// `~/.local/state/wicket/wicket.log` (macOS included — XDG-less but
+/// harmless). Both the TUI and headless mode append every log line here.
+pub fn log_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("wicket/wicket.log");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local/state/wicket/wicket.log");
+    }
+    PathBuf::from("wicket/wicket.log")
+}
+
+/// Open the log file for appending, creating parent dirs. None (silent) when
+/// the location isn't writable — file logging is best-effort.
+pub fn open_log_file() -> Option<std::fs::File> {
+    let path = log_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
 /// Load the config file; a missing file yields an empty Config.
 /// Parse problems are reported on stderr and skipped.
 pub fn load() -> Config {
@@ -210,7 +239,21 @@ fn parse_string_list(value: &str) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_from_str, parse_port_list, parse_string_list};
+    use super::{load_from_str, log_path, parse_port_list, parse_string_list};
+
+    #[test]
+    fn log_path_honors_xdg_state_home() {
+        let old = std::env::var("XDG_STATE_HOME").ok();
+        std::env::set_var("XDG_STATE_HOME", "/tmp/wicket-test-state");
+        assert_eq!(
+            log_path(),
+            std::path::PathBuf::from("/tmp/wicket-test-state/wicket/wicket.log")
+        );
+        match old {
+            Some(v) => std::env::set_var("XDG_STATE_HOME", v),
+            None => std::env::remove_var("XDG_STATE_HOME"),
+        }
+    }
 
     #[test]
     fn parses_bracketed_list() {
