@@ -92,12 +92,25 @@ pub fn log_path() -> PathBuf {
     log_dir().join(format!("wicket-{}.log", timestamp()))
 }
 
-/// Create the per-run log file, returning its path (for display) and handle.
-/// None (silent) when the location isn't writable — file logging is
-/// best-effort.
+/// Open the session log file, returning its path (for display) and handle.
+/// Session = calendar day: if a `wicket-*.log` from today already exists it
+/// is resumed (restarts continue the same session), otherwise a new
+/// timestamped file starts. None (silent) when the location isn't writable —
+/// file logging is best-effort.
 pub fn open_log_file() -> Option<(PathBuf, std::fs::File)> {
-    let path = log_path();
-    std::fs::create_dir_all(log_dir()).ok()?;
+    let dir = log_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let today_prefix = format!("wicket-{}", &timestamp()[..8]);
+    let todays = std::fs::read_dir(&dir).ok().map(|rd| {
+        rd.filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(&today_prefix) && n.ends_with(".log"))
+            .max()
+    });
+    let path = match todays {
+        Some(Some(name)) => dir.join(name),
+        _ => log_path(),
+    };
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -268,7 +281,7 @@ fn parse_string_list(value: &str) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_from_str, log_path, parse_port_list, parse_string_list};
+    use super::{load_from_str, log_path, open_log_file, parse_port_list, parse_string_list};
 
     #[test]
     fn log_path_lives_under_xdg_state_home_with_timestamp() {
@@ -291,6 +304,36 @@ mod tests {
             Some(v) => std::env::set_var("XDG_STATE_HOME", v),
             None => std::env::remove_var("XDG_STATE_HOME"),
         }
+    }
+
+    #[test]
+    fn open_log_file_resumes_todays_session() {
+        let old = std::env::var("XDG_STATE_HOME").ok();
+        let dir = std::env::temp_dir().join(format!("wicket-logtest-{}", std::process::id()));
+        std::env::set_var("XDG_STATE_HOME", &dir);
+        std::fs::create_dir_all(dir.join("wicket")).unwrap();
+
+        // no file yet → new session with full timestamp
+        let (p1, _f1) = open_log_file().unwrap();
+        let name1 = p1.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name1.starts_with("wicket-20") && name1.ends_with(".log"));
+
+        // second open resumes the same file (same day) instead of creating
+        // another one
+        let (p2, _f2) = open_log_file().unwrap();
+        assert_eq!(p1, p2);
+
+        // a file from another day is left alone; today's session wins
+        std::fs::write(dir.join("wicket/wicket-19990101000000.log"), b"old\n").unwrap();
+        let (p3, _f3) = open_log_file().unwrap();
+        assert_eq!(p3, p1);
+
+        if let Some(v) = old {
+            std::env::set_var("XDG_STATE_HOME", v);
+        } else {
+            std::env::remove_var("XDG_STATE_HOME");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
