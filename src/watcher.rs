@@ -80,10 +80,20 @@ pub enum Level {
     Warn,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Health {
+    /// master up and listener polling works
+    Up,
+    /// master up but the listener poll is failing
+    Degraded,
+    /// master connection down (restarting with backoff)
+    Down,
+}
+
 pub enum Event {
     Log(String, Level, String),
     Snapshot(String, Vec<Forward>),
-    Master(String, bool),
+    Master(String, Health),
     /// startup SSH context detection: host, inbound session description
     /// (Some when wicket runs inside SSH), master role string
     Context(String, Option<String>, String),
@@ -313,7 +323,7 @@ pub fn run(
             continue;
         }
         if !ssh.check_master() {
-            let _ = tx.send(Event::Master(host.clone(), false));
+            let _ = tx.send(Event::Master(host.clone(), Health::Down));
             registry.clear();
             rev.clear();
             let _ = tx.send(Event::Snapshot(host.clone(), snapshot(&registry, &rev)));
@@ -328,7 +338,7 @@ pub fn run(
                 Ok(()) => {
                     master_failures = 0;
                     next_master_attempt = None;
-                    let _ = tx.send(Event::Master(host.clone(), true));
+                    let _ = tx.send(Event::Master(host.clone(), Health::Up));
                 }
                 Err(e) => {
                     master_failures += 1;
@@ -345,13 +355,15 @@ pub fn run(
         } else {
             master_failures = 0;
             next_master_attempt = None;
-            let _ = tx.send(Event::Master(host.clone(), true));
         }
 
         // --- poll listeners, diff, act ---
         match ssh.remote_listeners() {
             Some(socks) => {
                 last_poll_error = None;
+                // health is Up only when the poll succeeds; a healthy master
+                // with a failing poll is Degraded (set in the None arm)
+                let _ = tx.send(Event::Master(host.clone(), Health::Up));
                 let ports = parse_ports(&socks, &include, &exclude);
                 let _ = tx.send(Event::Log(
                     host.clone(),
@@ -469,6 +481,7 @@ pub fn run(
                 }
             }
             None => {
+                let _ = tx.send(Event::Master(host.clone(), Health::Degraded));
                 if last_poll_error.map_or(true, |t| t.elapsed() > Duration::from_secs(30)) {
                     let _ = tx.send(Event::Log(
                         host.clone(),
@@ -585,7 +598,7 @@ fn process_command(
             let _ = tx.send(Event::Snapshot(host.clone(), snapshot(registry, rev)));
             match ssh.start_master() {
                 Ok(()) => {
-                    let _ = tx.send(Event::Master(host.clone(), true));
+                    let _ = tx.send(Event::Master(host.clone(), Health::Up));
                     let _ = tx.send(Event::Log(
                         host.clone(),
                         Level::Info,
@@ -593,7 +606,7 @@ fn process_command(
                     ));
                 }
                 Err(e) => {
-                    let _ = tx.send(Event::Master(host.clone(), false));
+                    let _ = tx.send(Event::Master(host.clone(), Health::Down));
                     let _ = tx.send(Event::Log(
                         host.clone(),
                         Level::Warn,
