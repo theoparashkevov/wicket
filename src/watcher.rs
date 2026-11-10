@@ -17,9 +17,17 @@ pub struct Forward {
     pub remote: u16,
     /// local bind address
     pub bind: String,
+    /// lifetime of the forward: set on first successful add, preserved
+    /// across retries and master restarts
     pub since: Instant,
     /// set when the last add_forward attempt failed; row shows a warning
     pub error: Option<String>,
+    /// total add attempts (1 = first try; >1 = retries after failures)
+    pub attempts: u32,
+    /// when the current error state began (None when healthy)
+    pub error_since: Option<Instant>,
+    /// how long the most recent cleared error lasted
+    pub last_error: Option<Duration>,
     /// `-R` forward owned by someone else (seen via `ssh -O forward`);
     /// wicket displays it but never adds/cancels it
     pub reverse: bool,
@@ -362,21 +370,29 @@ pub fn run(
 
                 for p in candidates {
                     let retry_due = registry.get(&p).map_or(true, |f| {
-                        f.error.is_some() && f.since.elapsed() >= RETRY_AFTER
+                        f.error.is_some()
+                            && f.error_since.map_or(f.since, |t| t).elapsed() >= RETRY_AFTER
                     });
                     if registry.contains_key(&p) && !retry_due {
                         continue;
                     }
+                    let prev = registry.get(&p);
                     let fwd = Forward {
                         port: p,
                         remote: opts.remote_for(p),
                         bind: opts.bind.clone(),
-                        since: Instant::now(),
+                        // lifetime survives retries; only a true re-add
+                        // (drop then rediscovery) starts a fresh clock
+                        since: prev.map_or_else(Instant::now, |f| f.since),
                         error: None,
+                        attempts: prev.map_or(1, |f| f.attempts + 1),
+                        error_since: None,
+                        last_error: prev.and_then(|f| f.last_error),
                         reverse: false,
                         raw_spec: None,
                     };
                     if ssh.add_forward(&fwd.spec()) {
+                        let recovered = prev.and_then(|f| f.error_since).map(|t| t.elapsed());
                         let _ = tx.send(Event::Log(
                             host.clone(),
                             Level::Info,
@@ -385,7 +401,13 @@ pub fn run(
                                 fwd.bind, ssh.host, fwd.remote
                             ),
                         ));
-                        registry.insert(p, fwd);
+                        registry.insert(
+                            p,
+                            Forward {
+                                last_error: recovered.or(fwd.last_error),
+                                ..fwd
+                            },
+                        );
                         changed = true;
                     } else {
                         let first = !registry.contains_key(&p);
@@ -393,6 +415,11 @@ pub fn run(
                             p,
                             Forward {
                                 error: Some("add_forward failed".into()),
+                                // keep the original error start across retries
+                                // so last_error measures the whole episode
+                                error_since: prev
+                                    .and_then(|f| f.error_since)
+                                    .or(Some(Instant::now())),
                                 ..fwd
                             },
                         );
@@ -475,6 +502,9 @@ pub fn run(
                             bind: l.bind,
                             since: Instant::now(),
                             error: None,
+                            attempts: 1,
+                            error_since: None,
+                            last_error: None,
                             reverse: true,
                             raw_spec: Some(l.spec),
                         },
