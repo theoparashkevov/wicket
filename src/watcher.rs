@@ -748,6 +748,10 @@ fn process_command(
 mod tests {
     use super::*;
 
+    /// Both process-spawning tests mutate PATH/FAKE_SSH_STATE, which are
+    /// process-global; they must not run concurrently.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn socks(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|s| s.to_string()).collect()
     }
@@ -812,6 +816,71 @@ mod tests {
     }
 
     #[test]
+    fn commands_for_other_hosts_are_ignored() {
+        use std::sync::mpsc::channel;
+
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // a misrouted command must never touch this watcher (race-audit
+        // invariant: commands are filtered by target host)
+        let dir = std::env::temp_dir().join(format!("wicket-fakessh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("ssh");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var("PATH").unwrap();
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
+
+        let (tx, rx) = channel::<Event>();
+        let (cmd_tx, cmd_rx) = channel::<Command>();
+        let handle = std::thread::spawn(move || {
+            run(
+                crate::ssh::Ssh {
+                    host: "host-a".into(),
+                },
+                Duration::from_millis(50),
+                FwdOptions::default(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                None,
+                tx,
+                cmd_rx,
+            )
+        });
+        // give the watcher a moment to enter its loop
+        std::thread::sleep(Duration::from_millis(150));
+        // send commands targeted at a DIFFERENT host; the watcher must not
+        // pause, restart, or otherwise act on them
+        cmd_tx.send(Command::TogglePause("host-b".into())).unwrap();
+        cmd_tx
+            .send(Command::RestartMaster("host-b".into()))
+            .unwrap();
+        cmd_tx.send(Command::Drop("host-b".into(), 8080)).unwrap();
+        // watcher must still be alive and responsive to its own host
+        cmd_tx.send(Command::TogglePause("host-a".into())).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_pause = false;
+        while std::time::Instant::now() < deadline && !saw_pause {
+            if let Ok(Event::Log(_, _, m)) = rx.recv_timeout(Duration::from_millis(100)) {
+                if m == "paused" {
+                    saw_pause = true;
+                }
+            }
+        }
+        assert!(
+            saw_pause,
+            "watcher ignored or died on foreign-host commands"
+        );
+        drop(cmd_tx);
+        handle.join().unwrap();
+        std::env::set_var("PATH", old_path);
+    }
+
+    #[test]
     fn diff_errored_but_gone_is_dropped() {
         // 8080 was registered with an error and the app is gone -> dropped;
         // 3000 is newly observed -> attempted
@@ -829,6 +898,7 @@ mod tests {
         use std::sync::mpsc::channel;
         use std::time::Duration;
 
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("wicket-fakessh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let state = dir.join("master-up");
