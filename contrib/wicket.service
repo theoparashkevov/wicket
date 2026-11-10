@@ -1,0 +1,26 @@
+# wicket systemd USER service — headless auto port-forwarding.
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/wicket.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now wicket
+#
+# Hosts come from wicket's own config (~/.config/wicket/config.toml:
+# host/hosts/import) or add them to the ExecStart line below.
+# Logs: journalctl --user -u wicket -f
+# Note: `notify = true` in wicket's config gives desktop notifications
+# even in headless mode (if notify-send is available in the session).
+
+[Unit]
+Description=wicket auto SSH port-forwarding
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/wicket --headless
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
