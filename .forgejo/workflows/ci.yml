@@ -1,0 +1,31 @@
+# fmt + test + clippy on every PR and push to development.
+# Requires a Forgejo Actions runner on the instance; until one is
+# available this workflow simply won't execute — run the same commands
+# locally: cargo fmt --check && cargo test --release && cargo clippy -- -D warnings
+name: ci
+
+on:
+  push:
+    branches: [development, main]
+  pull_request:
+    branches: [development, main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: fmt
+        run: cargo fmt --check
+
+      - name: test
+        run: cargo test --release
+
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
