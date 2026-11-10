@@ -689,8 +689,12 @@ fn level_color(level: Level) -> Color {
 
 fn ui(f: &mut ratatui::Frame, app: &mut App) {
     app.term_height = f.area().height;
-    let show_log = app.view != ViewMode::Compact;
-    let log_height = effective_log_height(app);
+    let area = f.area();
+    // small-terminal degradation: below ~80x24 drop to a minimal layout —
+    // full-width list, tiny log, no side-by-side anything
+    let small = area.width < 80 || area.height < 24;
+    let show_log = !small && app.view != ViewMode::Compact;
+    let log_height = if small { 3 } else { effective_log_height(app) };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -699,7 +703,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             Constraint::Length(log_height),
             Constraint::Length(1),
         ])
-        .split(f.area());
+        .split(area);
     app.list_area = chunks[0];
     app.log_area = if show_log {
         chunks[1]
@@ -738,6 +742,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             .collect()
     } else {
         let vis = app.visible();
+        let view = if small { ViewMode::Compact } else { app.view };
         vis.iter()
             .map(|&i| {
                 let e = &app.entries[i];
@@ -753,7 +758,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 let local = format!("{}:{}", fwd.bind, fwd.port);
                 let remote = format!("{host}:{}", fwd.remote);
                 let arrow = if fwd.reverse { "<-" } else { "->" };
-                let mut line = match app.view {
+                let mut line = match view {
                     ViewMode::Compact => Line::from(vec![
                         Span::styled(format!("{host} "), Style::default().fg(MUTED)),
                         Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
