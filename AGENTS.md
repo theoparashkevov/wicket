@@ -100,4 +100,10 @@ watcher thread per host; the TUI routes commands by host).
 - Forwards survive quitting the TUI via ControlPersist.
 - Password / key-passphrase prompts are answered in a TUI popup (SSH_ASKPASS
   bridge, requires OpenSSH ≥ 8.4 for `SSH_ASKPASS_REQUIRE=force`). Headless
-  mode has no popup: prompts fail fast instead of hanging.
+  mode has no popup: prompts fail fast instead of hanging. The askpass bridge
+  answers at most one prompt per host at a time (ssh retries collapse into a
+  single popup) and cancels excess prompts rather than stacking them.
+- Master connections use `StrictHostKeyChecking=accept-new`: unseen host
+  keys are auto-saved; changed keys fail with a logged error. ssh must never
+  prompt on /dev/tty — the TUI owns it, and an invisible prompt would eat
+  keystrokes and garble the screen.

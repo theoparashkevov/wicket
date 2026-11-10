@@ -237,8 +237,19 @@ pub fn run(
         ));
     }
 
+    // set on draw failure; the loop breaks and the error is returned AFTER
+    // the terminal has been restored
+    let mut fatal = None;
     'ui: loop {
-        while let Ok(ev) = rx.try_recv() {
+        // cap the drain: a logging storm must not starve keyboard/mouse
+        // processing — leftovers wait for the next tick (~8fps)
+        let mut drained = 0;
+        loop {
+            if drained >= 500 {
+                break; // leftovers wait for the next tick
+            }
+            let Ok(ev) = rx.try_recv() else { break };
+            drained += 1;
             match ev {
                 Event::Log(_host, level, m) => {
                     app.log.push((level, fmt_time(), m));
@@ -338,10 +349,14 @@ pub fn run(
                 }
                 Event::AskPass(host, prompt, reply) => {
                     let req = (host, prompt, String::new(), reply);
-                    if app.askpass.is_some() {
+                    if app.askpass.is_none() {
+                        app.askpass = Some(req);
+                    } else if app.askpass_queue.len() < 8 {
                         app.askpass_queue.push_back(req);
                     } else {
-                        app.askpass = Some(req);
+                        // queue full (unanswered storm) — fail this attempt
+                        // fast rather than stacking popups forever
+                        let _ = req.3.send(None);
                     }
                 }
             }
@@ -686,25 +701,34 @@ pub fn run(
         }
 
         if let Err(e) = terminal.draw(|f| ui(f, &mut app)) {
-            // cancel pending prompts so blocked ssh processes fail fast
+            // cancel pending prompts so blocked ssh processes fail fast;
+            // unwind via break so the terminal is ALWAYS restored — a raw
+            // alternate-screen shell looks exactly like a frozen app
             if let Some((_, _, _, reply)) = app.askpass.take() {
                 let _ = reply.send(None);
             }
             for (_, _, _, reply) in app.askpass_queue.drain(..) {
                 let _ = reply.send(None);
             }
-            return Err(e);
+            fatal = Some(e);
+            break 'ui;
         }
         std::thread::sleep(Duration::from_millis(120)); // ~8fps so elapsed timers tick
     }
 
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
+    // restore the terminal on every exit path (error included)
+    let restore = disable_raw_mode().and_then(|()| {
+        execute!(
+            terminal.backend_mut(),
+            LeaveAlternateScreen,
+            DisableMouseCapture
+        )
+    });
+    let _ = terminal.show_cursor();
+    restore?;
+    if let Some(e) = fatal {
+        return Err(e);
+    }
     Ok(())
 }
 

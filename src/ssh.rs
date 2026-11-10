@@ -100,7 +100,16 @@ impl Ssh {
     }
 
     pub fn start_master(&self) -> Result<(), String> {
-        match self.run(&["-MNf".into(), self.host.clone()]) {
+        // accept-new: brand-new host keys are auto-saved, CHANGED keys are
+        // rejected with a captured error. Without this, ssh asks its
+        // yes/no question on /dev/tty, which the TUI owns — the prompt is
+        // invisible, eats keystrokes, and paints over the screen.
+        match self.run(&[
+            "-MNf".into(),
+            "-o".into(),
+            "StrictHostKeyChecking=accept-new".into(),
+            self.host.clone(),
+        ]) {
             Some(o) if o.status.success() => Ok(()),
             Some(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
             None => Err("failed to spawn ssh".into()),
