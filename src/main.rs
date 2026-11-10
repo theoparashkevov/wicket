@@ -140,6 +140,7 @@ fn main() {
                 include,
                 exclude,
                 notify,
+                cli_poll,
                 ev_tx,
                 cmd_rx,
             )
