@@ -11,6 +11,59 @@
 
 use std::process::Command;
 
+/// One forward entry as reported by `ssh -O forward`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedForward {
+    /// true for `-R` (remote) forwards, false for `-L`
+    pub reverse: bool,
+    /// full spec usable with `ssh -O cancel -L/-R`
+    pub spec: String,
+    /// bind address of the listening side ("" when not shown)
+    pub bind: String,
+    /// listening-side port
+    pub port: u16,
+    /// target side as `host:port`
+    pub target: String,
+}
+
+/// Parse `ssh -O forward` output. Lines look like:
+/// `-L 127.0.0.1:8080 -> 127.0.0.1:8080`
+/// `-R 0.0.0.0:9090 -> 127.0.0.1:9090`
+/// Unparseable lines are skipped.
+pub fn parse_forward_listing(out: &str) -> Vec<ListedForward> {
+    let mut out_list = Vec::new();
+    for line in out.lines() {
+        let line = line.trim();
+        let (reverse, rest) = match line.strip_prefix("-R ") {
+            Some(r) => (true, r),
+            None => match line.strip_prefix("-L ") {
+                Some(r) => (false, r),
+                None => continue,
+            },
+        };
+        let Some((left, right)) = rest.split_once(" -> ") else {
+            continue;
+        };
+        let left = left.trim();
+        let right = right.trim();
+        let (bind, port) = match left.rsplit_once(':') {
+            Some((b, p)) => (b.to_string(), p),
+            None => (String::new(), left),
+        };
+        let Ok(port) = port.parse::<u16>() else {
+            continue;
+        };
+        out_list.push(ListedForward {
+            reverse,
+            spec: format!("{left}:{right}"),
+            bind,
+            port,
+            target: right.to_string(),
+        });
+    }
+    out_list
+}
+
 pub struct Ssh {
     pub host: String,
 }
@@ -81,6 +134,16 @@ impl Ssh {
         )
     }
 
+    /// All forwards registered on the master (`ssh -O forward`).
+    /// None when the master is unreachable.
+    pub fn list_forwards(&self) -> Option<Vec<ListedForward>> {
+        let out = self.run(&["-O".into(), "forward".into(), self.host.clone()])?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(parse_forward_listing(&String::from_utf8_lossy(&out.stdout)))
+    }
+
     pub fn add_forward(&self, spec: &str) -> bool {
         self.run(&[
             "-O".into(),
@@ -134,5 +197,48 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err("no clipboard tool found (tried wl-copy, xclip, pbcopy)".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mixed_listing() {
+        let out = "-L 127.0.0.1:8080 -> 127.0.0.1:8080\n\
+                   -R 0.0.0.0:9090 -> 127.0.0.1:9090\n";
+        let list = parse_forward_listing(out);
+        assert_eq!(list.len(), 2);
+        assert!(!list[0].reverse);
+        assert_eq!(list[0].bind, "127.0.0.1");
+        assert_eq!(list[0].port, 8080);
+        assert_eq!(list[0].target, "127.0.0.1:8080");
+        assert_eq!(list[0].spec, "127.0.0.1:8080:127.0.0.1:8080");
+        assert!(list[1].reverse);
+        assert_eq!(list[1].bind, "0.0.0.0");
+        assert_eq!(list[1].port, 9090);
+        assert_eq!(list[1].spec, "0.0.0.0:9090:127.0.0.1:9090");
+    }
+
+    #[test]
+    fn parse_handles_port_only_bind_and_junk() {
+        let out = "-R 9090 -> localhost:9090\n\
+                   garbage line\n\
+                   -R :abc -> x:1\n\
+                   -L\n\
+                   -R 127.0.0.1:70000 -> x:1\n";
+        let list = parse_forward_listing(out);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].reverse);
+        assert_eq!(list[0].bind, "");
+        assert_eq!(list[0].port, 9090);
+        assert_eq!(list[0].spec, "9090:localhost:9090");
+    }
+
+    #[test]
+    fn parse_empty_output_is_empty() {
+        assert!(parse_forward_listing("").is_empty());
+        assert!(parse_forward_listing("mux_client: error\n").is_empty());
     }
 }

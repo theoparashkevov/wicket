@@ -19,7 +19,8 @@ binary, and repo directory are all named `wicket`.
   Used by the watcher (startup warnings) and the TUI (host browser).
 - `src/watcher.rs` — the state machine that owns the master connection and
   the forward registry. Runs on its own thread; talks to the TUI only via
-  `Event`/`Command` channels (`watcher::Event`, `watcher::Command`).
+  `Event`/`Command` channels (`watcher::Event`, `watcher::Command`). Owns
+  `-L` forwards; `-R` forwards on the master are reported read-only.
 - `src/tui.rs` — ratatui/crossterm frontend. Renders `Event` state, sends
   `Command`s. Must not call `ssh` directly.
 
