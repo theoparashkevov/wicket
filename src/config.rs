@@ -66,7 +66,7 @@ pub fn load() -> Config {
         }
         let Some((key, value)) = line.split_once('=') else {
             eprintln!(
-                "wicket: {}:{}: expected `key = value`, skipping",
+                "wicket: {}:{}: expected `key = value`, got `{line}` — skipping",
                 path.display(),
                 lineno + 1
             );
@@ -100,7 +100,7 @@ pub fn load() -> Config {
                     }
                 },
                 other => eprintln!(
-                    "wicket: {}:{}: unknown per-host key `{other}`, skipping",
+                    "wicket: {}:{}: unknown per-host key `{other}` (expected poll, bind, or map) — skipping",
                     path.display(),
                     lineno + 1
                 ),
@@ -135,7 +135,7 @@ pub fn load() -> Config {
                 Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", path.display(), lineno + 1),
             },
             other => eprintln!(
-                "wicket: {}:{}: unknown key `{other}`, skipping",
+                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, notify) — skipping",
                 path.display(),
                 lineno + 1
             ),
