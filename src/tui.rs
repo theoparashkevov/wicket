@@ -108,6 +108,8 @@ struct App {
     prev_ports: BTreeMap<String, Vec<u16>>,
     /// per-host startup SSH context
     contexts: BTreeMap<String, (Option<String>, String)>,
+    /// per-host poll interval (from Event::Meta)
+    polls: BTreeMap<String, u64>,
     log: Vec<(Level, String, String)>,
     list_state: ListState,
     view: ViewMode,
@@ -170,6 +172,7 @@ pub fn run(
         paused: BTreeMap::new(),
         prev_ports: BTreeMap::new(),
         contexts: BTreeMap::new(),
+        polls: BTreeMap::new(),
         log: Vec::new(),
         list_state: ListState::default(),
         view: default_view
@@ -278,6 +281,9 @@ pub fn run(
                 }
                 Event::Context(host, inbound, role) => {
                     app.contexts.insert(host, (inbound, role));
+                }
+                Event::Meta(host, secs) => {
+                    app.polls.insert(host, secs);
                 }
             }
         }
@@ -934,7 +940,8 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         return;
     }
 
-    // footer: one dot + label per host, then global keybinds
+    // footer: one dot + label per host (with poll interval), then global state
+    // (view/verbosity/filter), then keybinds
     let mut spans: Vec<Span> = Vec::new();
     for (host, health) in &app.masters {
         let (dot, color) = match health {
@@ -943,13 +950,33 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             Health::Down => ("●", Color::Red),
         };
         spans.push(Span::styled(dot, Style::default().fg(color)));
-        let mut label = format!(" {host} ");
+        let poll = app
+            .polls
+            .get(host)
+            .map(|s| format!(" {s}s"))
+            .unwrap_or_default();
+        let mut label = format!(" {host}{poll} ");
         if app.paused.get(host).copied().unwrap_or(false) {
             label = format!("{label}⏸ ");
         }
         spans.push(Span::raw(label));
     }
     spans.extend([
+        Span::styled(" · ", Style::default().fg(MUTED)),
+        Span::raw(format!("[{}] ", app.view.label())),
+        Span::raw(format!(
+            "[{}]",
+            format!("{:?}", app.log_level).to_lowercase()
+        )),
+    ]);
+    if let Some(f) = &app.filter {
+        spans.extend([
+            Span::raw(" filter:"),
+            Span::styled(format!("\"{f}\""), Style::default().fg(ACCENT)),
+        ]);
+    }
+    spans.extend([
+        Span::raw(" · "),
         Span::styled(" q ", Style::default().fg(ACCENT)),
         Span::raw("quit · "),
         Span::styled("↑↓/jk", Style::default().fg(ACCENT)),

@@ -100,6 +100,8 @@ pub enum Event {
     /// startup SSH context detection: host, inbound session description
     /// (Some when wicket runs inside SSH), master role string
     Context(String, Option<String>, String),
+    /// watcher startup metadata: host, poll interval in seconds
+    Meta(String, u64),
 }
 
 pub enum Command {
@@ -276,6 +278,7 @@ pub fn run(
             master_role
         ),
     ));
+    let _ = tx.send(Event::Meta(host.clone(), poll.as_secs()));
     let _ = tx.send(Event::Context(host.clone(), inbound, master_role));
 
     // reconcile stale state: OpenSSH offers no way to list a master's
