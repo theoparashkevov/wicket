@@ -83,6 +83,32 @@ pub enum Level {
     Warn,
 }
 
+impl Level {
+    pub fn next(self) -> Self {
+        match self {
+            Level::Debug => Level::Info,
+            Level::Info => Level::Warn,
+            Level::Warn => Level::Debug,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Level::Debug => Level::Warn,
+            Level::Info => Level::Debug,
+            Level::Warn => Level::Info,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Level::Debug => "debug",
+            Level::Info => "info",
+            Level::Warn => "warn",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Health {
     /// master up and listener polling works
@@ -115,6 +141,9 @@ pub enum Command {
     RestartMaster(String),
     Drop(String, u16),
     TogglePause(String),
+    /// set desktop notifications on/off; no target — the TUI broadcasts to
+    /// every host's channel and each watcher applies its own copy
+    SetNotify(bool),
 }
 
 /// how long to wait before retrying a failed forward
@@ -326,13 +355,13 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
     loop {
         // wait for a command, or time out into a tick
         match rx.recv_timeout(settings.poll) {
-            Ok(cmd) => process_command(&ssh, &tx, &mut lp, cmd),
+            Ok(cmd) => process_command(&ssh, &mut settings, &tx, &mut lp, cmd),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         // drain anything queued while we were busy
         while let Ok(cmd) = rx.try_recv() {
-            process_command(&ssh, &tx, &mut lp, cmd);
+            process_command(&ssh, &mut settings, &tx, &mut lp, cmd);
         }
 
         if lp.paused {
@@ -668,9 +697,27 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
     }
 }
 
-fn process_command(ssh: &Ssh, tx: &Sender<Event>, lp: &mut Loop, cmd: Command) {
+fn process_command(
+    ssh: &Ssh,
+    settings: &mut Settings,
+    tx: &Sender<Event>,
+    lp: &mut Loop,
+    cmd: Command,
+) {
     let host = &ssh.host;
     match cmd {
+        Command::SetNotify(on) => {
+            settings.notify = on;
+            let _ = tx.send(Event::Log(
+                host.clone(),
+                Level::Info,
+                if on {
+                    "notifications on".into()
+                } else {
+                    "notifications off".into()
+                },
+            ));
+        }
         Command::TogglePause(target) => {
             if target != *host {
                 return;
@@ -887,6 +934,19 @@ mod tests {
             saw_pause,
             "watcher ignored or died on foreign-host commands"
         );
+        // SetNotify is untargeted (broadcast): the watcher applies it and
+        // confirms with a log line
+        cmd_tx.send(Command::SetNotify(true)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_notify = false;
+        while std::time::Instant::now() < deadline && !saw_notify {
+            if let Ok(Event::Log(_, _, m)) = rx.recv_timeout(Duration::from_millis(100)) {
+                if m == "notifications on" {
+                    saw_notify = true;
+                }
+            }
+        }
+        assert!(saw_notify, "watcher did not apply SetNotify broadcast");
         drop(cmd_tx);
         handle.join().unwrap();
         std::env::set_var("PATH", old_path);
