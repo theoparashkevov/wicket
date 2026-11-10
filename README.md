@@ -34,10 +34,13 @@ Same mechanism, owned locally:
 ## Build & run
 
 Download a packaged binary from the
-[releases page](http://forgejo.internal.binary-rise/teo.parashkevov/wicket/releases) or build from source:
+[releases page](http://forgejo.internal.binary-rise/teo.parashkevov/wicket/releases),
+build from source, or install with cargo:
 
 ```
-cargo build --release
+cargo install --path .                 # from a checkout
+cargo install --git <this repo's url>  # straight from git
+cargo build --release                  # or just build it
 ./target/release/wicket dev-teo            # watches the "dev-teo" ssh alias
 ./target/release/wicket prod-box           # or any other ssh config alias
 ./target/release/wicket dev prod --poll 3  # watch several hosts at once

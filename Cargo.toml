@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "Auto SSH port-forwarding TUI (VS Code Remote-style listener autodiscovery)"
 license = "MIT"
+repository = "http://forgejo.internal.binary-rise/teo.parashkevov/wicket"
+homepage = "http://forgejo.internal.binary-rise/teo.parashkevov/wicket"
+readme = "README.md"
+keywords = ["ssh", "port-forwarding", "tui", "ratatui", "controlmaster"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 ratatui = "0.29"
