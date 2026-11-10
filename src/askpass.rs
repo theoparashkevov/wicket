@@ -76,7 +76,13 @@ pub fn run_helper(prompt: &str) -> i32 {
     }
     match read_parts(&mut stream, 1) {
         Ok(parts) if parts.first().is_some_and(|s| !s.is_empty()) => {
-            println!("{}", parts[0]);
+            // write ignoring errors: ssh closes the pipe when auth already
+            // failed mid-exchange, and println! would panic on EPIPE
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(parts[0].as_bytes());
+            let _ = out.write_all(b"\n");
+            let _ = out.flush();
             0
         }
         _ => 1,
@@ -86,10 +92,19 @@ pub fn run_helper(prompt: &str) -> i32 {
 /// Accept askpass requests and forward them to the TUI as `Event::AskPass`.
 /// Runs on its own thread for the lifetime of the TUI; the process exit
 /// reaps it. Stale socket files from a previous run are removed first.
+///
+/// Storm control: at most one unanswered prompt per host (a failed password
+/// attempt makes ssh ask 2-3 times in a row) and at most 16 outstanding
+/// prompts overall — extras get an immediate cancel reply so ssh fails fast
+/// instead of stacking popups that swallow the TUI's keys.
 pub fn serve(listener: UnixListener, ev_tx: Sender<Event>) {
+    let pending = std::sync::Arc::new(std::sync::Mutex::new(
+        std::collections::BTreeSet::<String>::new(),
+    ));
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let ev_tx = ev_tx.clone();
+        let pending = pending.clone();
         std::thread::spawn(move || {
             let Ok(parts) = read_parts(&mut stream, 2) else {
                 return;
@@ -99,10 +114,30 @@ pub fn serve(listener: UnixListener, ev_tx: Sender<Event>) {
                 _ => return,
             };
             let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Option<String>>();
-            if ev_tx.send(Event::AskPass(host, prompt, reply_tx)).is_err() {
+            let duplicate = pending
+                .lock()
+                .map(|mut hosts| {
+                    if hosts.contains(&host) || hosts.len() >= 16 {
+                        true
+                    } else {
+                        hosts.insert(host.clone());
+                        false
+                    }
+                })
+                .unwrap_or(true);
+            if duplicate {
+                let _ = write_frame(&mut stream, &[""]); // cancel: one popup per host
+                return;
+            }
+            if ev_tx
+                .send(Event::AskPass(host.clone(), prompt, reply_tx))
+                .is_err()
+            {
+                let _ = pending.lock().map(|mut h| h.remove(&host));
                 return; // TUI gone
             }
             let reply = reply_rx.recv_timeout(REPLY_TIMEOUT).unwrap_or(None);
+            let _ = pending.lock().map(|mut h| h.remove(&host));
             let secret = reply.unwrap_or_default();
             let _ = write_frame(&mut stream, &[&secret]);
         });
@@ -167,6 +202,36 @@ mod tests {
         // the handler's event send fails, it closes the stream; the helper
         // side sees EOF instead of hanging
         assert!(read_parts(&mut client, 1).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn serve_cancels_duplicate_host_prompts() {
+        let path =
+            std::env::temp_dir().join(format!("wicket-askpass-test-{}-3.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let (ev_tx, ev_rx) = channel::<Event>();
+        std::thread::spawn(move || serve(listener, ev_tx));
+
+        let mut first = UnixStream::connect(&path).unwrap();
+        write_frame(&mut first, &["dev", "password:"]).unwrap();
+        let Event::AskPass(host, _, reply1) = ev_rx.recv().unwrap() else {
+            panic!("expected AskPass event");
+        };
+        assert_eq!(host, "dev");
+
+        // a second prompt for the SAME host while the first is unanswered
+        // must be cancelled immediately (ssh retry), not stacked
+        let mut second = UnixStream::connect(&path).unwrap();
+        write_frame(&mut second, &["dev", "Permission denied, try again:"]).unwrap();
+        let dup = read_parts(&mut second, 1).unwrap();
+        assert_eq!(dup, vec![""]);
+
+        // answering the first still works, and a new prompt is allowed after
+        reply1.send(Some("pw".into())).unwrap();
+        let ans = read_parts(&mut first, 1).unwrap();
+        assert_eq!(ans, vec!["pw"]);
         let _ = std::fs::remove_file(&path);
     }
 }
