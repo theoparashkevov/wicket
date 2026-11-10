@@ -285,6 +285,18 @@ pub fn run(
                 Event::Meta(host, secs) => {
                     app.polls.insert(host, secs);
                 }
+                Event::Config(view, level) => {
+                    if let Some(v) = view {
+                        if let Some(mode) = ViewMode::parse(&v) {
+                            app.view = mode;
+                        }
+                    }
+                    if let Some(l) = level {
+                        if let Some(level) = parse_level(&l) {
+                            app.log_level = level;
+                        }
+                    }
+                }
             }
         }
 

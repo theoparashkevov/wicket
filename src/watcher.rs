@@ -102,6 +102,8 @@ pub enum Event {
     Context(String, Option<String>, String),
     /// watcher startup metadata: host, poll interval in seconds
     Meta(String, u64),
+    /// hot config reload: view mode / log level (sent when they change)
+    Config(Option<String>, Option<String>),
 }
 
 pub enum Command {
@@ -195,10 +197,23 @@ pub fn run(
     include: Vec<u16>,
     exclude: Vec<u16>,
     notify: bool,
+    // CLI --poll, if given; wins over any config reload
+    cli_poll: Option<u64>,
     tx: Sender<Event>,
     rx: Receiver<Command>,
 ) {
     let host = ssh.host.clone();
+    let mut poll = poll;
+    let mut include = include;
+    let mut exclude = exclude;
+    // config hot-reload: track mtime, apply runtime-safe keys on change
+    let cfg_path = crate::config::path();
+    let mut cfg_mtime = std::fs::metadata(&cfg_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let mut last_view = None::<String>;
+    let mut last_level = None::<String>;
+    let mut warned_restart_keys = false;
     let mut registry: BTreeMap<u16, Forward> = BTreeMap::new();
     // reverse forwards seen on the master, keyed by raw spec; read-only
     let mut rev: BTreeMap<String, Forward> = BTreeMap::new();
@@ -324,6 +339,54 @@ pub fn run(
 
         if paused {
             continue;
+        }
+
+        // --- hot config reload (mtime-based) ---
+        let mtime = std::fs::metadata(&cfg_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        if mtime != cfg_mtime {
+            cfg_mtime = mtime;
+            let cfg = crate::config::load();
+            // precedence: CLI --poll > per-host > global; keep current on None
+            if cli_poll.is_none() {
+                if let Some(secs) = cfg.host_poll.get(&host).copied().or(cfg.poll_secs) {
+                    if secs > 0 && Duration::from_secs(secs) != poll {
+                        poll = Duration::from_secs(secs);
+                        let _ = tx.send(Event::Meta(host.clone(), secs));
+                        let _ = tx.send(Event::Log(
+                            host.clone(),
+                            Level::Info,
+                            format!("config reloaded: poll is now {secs}s"),
+                        ));
+                    }
+                }
+            }
+            if cfg.include != include || cfg.exclude != exclude {
+                include = cfg.include.clone();
+                exclude = cfg.exclude.clone();
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    "config reloaded: port filters updated".into(),
+                ));
+            }
+            if cfg.view.is_some() && cfg.view != last_view {
+                last_view = cfg.view.clone();
+                let _ = tx.send(Event::Config(cfg.view.clone(), None));
+            }
+            if cfg.log_level.is_some() && cfg.log_level != last_level {
+                last_level = cfg.log_level.clone();
+                let _ = tx.send(Event::Config(None, cfg.log_level.clone()));
+            }
+            if !warned_restart_keys {
+                warned_restart_keys = true;
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    "config reload note: host/hosts/bind/map changes need a restart".into(),
+                ));
+            }
         }
 
         // --- master ---
