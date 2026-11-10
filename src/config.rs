@@ -29,6 +29,8 @@ pub struct Config {
     pub include: Vec<u16>,
     /// never forward these ports (defaults to [22] when include is empty)
     pub exclude: Vec<u16>,
+    /// send desktop notifications on forward add/drop (default false)
+    pub notify: bool,
 }
 
 pub fn path() -> PathBuf {
@@ -121,6 +123,7 @@ pub fn load() -> Config {
             },
             "view" => cfg.view = Some(value.to_string()),
             "log_level" => cfg.log_level = Some(value.to_string()),
+            "notify" => cfg.notify = matches!(value, "true" | "yes" | "1" | "on"),
             "include" | "exclude" => match parse_port_list(value) {
                 Ok(ports) => {
                     if key == "include" {

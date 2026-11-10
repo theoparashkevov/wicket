@@ -206,6 +206,30 @@ pub fn local_conn_counts() -> Option<std::collections::BTreeMap<u16, usize>> {
     Some(parse_ss_conn_counts(&String::from_utf8_lossy(&out.stdout)))
 }
 
+/// Send a desktop notification via the first available of `notify-send`
+/// (Linux) or `osascript` (macOS). Silently does nothing when no tool
+/// exists or the spawn fails — notifications are best-effort.
+pub fn notify(title: &str, body: &str) {
+    let ok = Command::new("notify-send")
+        .args([title, body])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        return;
+    }
+    let script = format!("display notification {:?} with title {:?}", body, title);
+    let _ = Command::new("osascript")
+        .args(["-e", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// Copy `text` to the system clipboard using the first available of
 /// `wl-copy`, `xclip`, or `pbcopy`.
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {

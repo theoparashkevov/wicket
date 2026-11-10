@@ -32,7 +32,7 @@ fn fail(msg: &str) -> ! {
 
 fn print_usage() {
     println!(
-        "{USAGE}\n\nConfig: {} (keys: host, hosts, poll, view, log_level; CLI flags override)",
+        "{USAGE}\n\nConfig: {} (keys: host, hosts, poll, view, log_level, include, exclude, notify; CLI flags override)",
         config::path().display()
     );
 }
@@ -131,6 +131,7 @@ fn main() {
         let ev_tx = spawn_ev_tx.clone();
         let include = cfg.include.clone();
         let exclude = cfg.exclude.clone();
+        let notify = cfg.notify;
         thread::spawn(move || {
             watcher::run(
                 ssh::Ssh { host },
@@ -138,6 +139,7 @@ fn main() {
                 opts,
                 include,
                 exclude,
+                notify,
                 ev_tx,
                 cmd_rx,
             )

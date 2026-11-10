@@ -192,6 +192,7 @@ pub fn run(
     opts: FwdOptions,
     include: Vec<u16>,
     exclude: Vec<u16>,
+    notify: bool,
     tx: Sender<Event>,
     rx: Receiver<Command>,
 ) {
@@ -425,6 +426,12 @@ pub fn run(
                                 ..fwd
                             },
                         );
+                        if notify {
+                            crate::ssh::notify(
+                                &format!("wicket: {host}"),
+                                &format!("port {p} forwarded (-> {}:{})", ssh.host, fwd.remote),
+                            );
+                        }
                         changed = true;
                     } else {
                         let first = !registry.contains_key(&p);
@@ -477,6 +484,12 @@ pub fn run(
                             Level::Info,
                             format!("dropped     :{p}   (app no longer listening)"),
                         ));
+                        if notify {
+                            crate::ssh::notify(
+                                &format!("wicket: {host}"),
+                                &format!("port {p} dropped (app no longer listening)"),
+                            );
+                        }
                         changed = true;
                     }
                 }
