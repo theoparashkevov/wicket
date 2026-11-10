@@ -128,6 +128,10 @@ struct App {
     ssh_hosts: Vec<crate::sshconfig::HostEntry>,
     /// terminal height at last layout, for mouse-drag resize math
     term_height: u16,
+    /// main list panel geometry at last render (for mouse hit-testing)
+    list_area: ratatui::layout::Rect,
+    /// log panel geometry at last render (for mouse hit-testing)
+    log_area: ratatui::layout::Rect,
     /// forward list sort order
     sort: SortMode,
     /// substring filter on host/port/remote; None = show all
@@ -184,6 +188,8 @@ pub fn run(
         show_hosts: false,
         ssh_hosts: crate::sshconfig::parse(),
         term_height: 0,
+        list_area: ratatui::layout::Rect::default(),
+        log_area: ratatui::layout::Rect::default(),
         sort: SortMode::Port,
         filter: None,
         filter_input: None,
@@ -279,16 +285,61 @@ pub fn run(
         while event::poll(Duration::from_millis(0)).unwrap_or(false) {
             let term_ev = event::read();
             if let Ok(TermEvent::Mouse(m)) = term_ev {
-                // drag on the border between list and log resizes the log;
-                // only when the log panel is visible
-                if app.view != ViewMode::Compact && matches!(m.kind, MouseEventKind::Drag(_)) {
-                    let log_bottom = app.term_height.saturating_sub(1); // footer row
-                    let cur = effective_log_height(&app);
-                    let border_row = log_bottom.saturating_sub(cur);
-                    // grab zone: the border row itself ±1
-                    if m.row.abs_diff(border_row) <= 1 && m.row + 1 < log_bottom {
-                        app.log_height_override = Some(log_bottom - m.row - 1);
+                use crossterm::event::MouseButton;
+                // popups swallow clicks: help closes, drop confirms
+                if app.show_help {
+                    if matches!(m.kind, MouseEventKind::Down(_)) {
+                        app.show_help = false;
                     }
+                    continue;
+                }
+                if app.confirm_drop.is_some() {
+                    if matches!(m.kind, MouseEventKind::Down(_)) {
+                        app.confirm_drop = None;
+                    }
+                    continue;
+                }
+                let in_rect = |r: ratatui::layout::Rect| m.row >= r.y && m.row < r.y + r.height;
+                match m.kind {
+                    // click to select in whichever list is showing
+                    MouseEventKind::Down(MouseButton::Left) if in_rect(app.list_area) => {
+                        let row = (m.row - app.list_area.y - 1) as usize; // border row
+                        let len = app.active_list_len();
+                        if row < len {
+                            app.list_state.select(Some(row));
+                        }
+                    }
+                    MouseEventKind::ScrollUp if in_rect(app.log_area) => {
+                        app.log_scroll = app.log_scroll.saturating_add(3);
+                    }
+                    MouseEventKind::ScrollDown if in_rect(app.log_area) => {
+                        app.log_scroll = app.log_scroll.saturating_sub(3);
+                    }
+                    MouseEventKind::ScrollUp if in_rect(app.list_area) => {
+                        let i = app.list_state.selected().unwrap_or(0).saturating_sub(1);
+                        app.list_state.select(Some(i));
+                    }
+                    MouseEventKind::ScrollDown if in_rect(app.list_area) => {
+                        let len = app.active_list_len();
+                        if len > 0 {
+                            let i = (app.list_state.selected().unwrap_or(0) + 1).min(len - 1);
+                            app.list_state.select(Some(i));
+                        }
+                    }
+                    // drag on the border between list and log resizes the log;
+                    // only when the log panel is visible
+                    MouseEventKind::Drag(_)
+                        if app.view != ViewMode::Compact && in_rect(app.log_area) =>
+                    {
+                        let log_bottom = app.term_height.saturating_sub(1); // footer row
+                        let cur = effective_log_height(&app);
+                        let border_row = log_bottom.saturating_sub(cur);
+                        // grab zone: the border row itself ±1
+                        if m.row.abs_diff(border_row) <= 1 && m.row + 1 < log_bottom {
+                            app.log_height_override = Some(log_bottom - m.row - 1);
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
@@ -649,6 +700,12 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             Constraint::Length(1),
         ])
         .split(f.area());
+    app.list_area = chunks[0];
+    app.log_area = if show_log {
+        chunks[1]
+    } else {
+        Default::default()
+    };
 
     let items: Vec<ListItem> = if app.show_hosts {
         app.ssh_hosts
@@ -931,6 +988,7 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ("g / G", "jump to oldest/newest log line"),
     ("[ / ]", "shrink/grow the log panel"),
     ("drag (mouse)", "resize the log panel by its border"),
+    ("click / wheel", "select + scroll the list and log"),
     ("s", "toggle the ~/.ssh/config host browser"),
     ("S", "cycle sort order (host/port → age → port)"),
     ("/ or f", "filter forwards (host/port/substring)"),
