@@ -130,6 +130,10 @@ struct App {
     ssh_hosts: Vec<crate::sshconfig::HostEntry>,
     /// terminal height at last layout, for mouse-drag resize math
     term_height: u16,
+    /// last known mouse position (column, row), for hover feedback
+    mouse: Option<(u16, u16)>,
+    /// true while the log-border resize drag is active
+    resize_drag: bool,
     /// main list panel geometry at last render (for mouse hit-testing)
     list_area: ratatui::layout::Rect,
     /// log panel geometry at last render (for mouse hit-testing)
@@ -191,6 +195,8 @@ pub fn run(
         show_hosts: false,
         ssh_hosts: crate::sshconfig::parse(),
         term_height: 0,
+        mouse: None,
+        resize_drag: false,
         list_area: ratatui::layout::Rect::default(),
         log_area: ratatui::layout::Rect::default(),
         sort: SortMode::Port,
@@ -318,6 +324,10 @@ pub fn run(
                     continue;
                 }
                 let in_rect = |r: ratatui::layout::Rect| m.row >= r.y && m.row < r.y + r.height;
+                app.mouse = Some((m.column, m.row));
+                if matches!(m.kind, MouseEventKind::Up(_)) {
+                    app.resize_drag = false;
+                }
                 match m.kind {
                     // click to select in whichever list is showing
                     MouseEventKind::Down(MouseButton::Left) if in_rect(app.list_area) => {
@@ -344,16 +354,16 @@ pub fn run(
                             app.list_state.select(Some(i));
                         }
                     }
-                    // drag on the border between list and log resizes the log;
-                    // only when the log panel is visible
-                    MouseEventKind::Drag(_)
-                        if app.view != ViewMode::Compact && in_rect(app.log_area) =>
+                    // drag (or click) on the border between list and log resizes
+                    // the log; only when the log panel is visible
+                    MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(_)
+                        if app.view != ViewMode::Compact
+                            && in_rect(app.log_area)
+                            && in_resize_grab_zone(&app, m.row) =>
                     {
+                        app.resize_drag = true;
                         let log_bottom = app.term_height.saturating_sub(1); // footer row
-                        let cur = effective_log_height(&app);
-                        let border_row = log_bottom.saturating_sub(cur);
-                        // grab zone: the border row itself ±1
-                        if m.row.abs_diff(border_row) <= 1 && m.row + 1 < log_bottom {
+                        if m.row + 1 < log_bottom {
                             app.log_height_override = Some(log_bottom - m.row - 1);
                         }
                     }
@@ -589,6 +599,35 @@ fn effective_log_height(app: &App) -> u16 {
     })
 }
 
+/// row of the draggable border between list and log panels, if any
+fn resize_border_row(app: &App) -> Option<u16> {
+    if app.log_area.is_empty() {
+        return None;
+    }
+    let log_bottom = app.term_height.saturating_sub(1); // footer row
+    Some(log_bottom.saturating_sub(effective_log_height(app)))
+}
+
+/// is `row` within the ±1 grab zone of the resize border?
+fn in_resize_grab_zone(app: &App, row: u16) -> bool {
+    resize_border_row(app).is_some_and(|r| row.abs_diff(r) <= 1)
+}
+
+/// mouse is hovering the resize grab zone (and not currently dragging)
+fn resize_hover(app: &App) -> bool {
+    if app.resize_drag {
+        return false;
+    }
+    match (app.mouse, resize_border_row(app)) {
+        (Some((col, row)), Some(border)) => {
+            row.abs_diff(border) <= 1
+                && col >= app.log_area.x
+                && col < app.log_area.x + app.log_area.width
+        }
+        _ => false,
+    }
+}
+
 impl App {
     /// indices into `entries` that pass the filter, in display order
     fn visible(&self) -> Vec<usize> {
@@ -797,13 +836,16 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                             Span::raw(format!("{local} ")),
                             Span::styled(arrow, Style::default().fg(MUTED)),
                             Span::raw(format!(" {remote}  ")),
-                            Span::raw(format!("up {}  ", fmt_elapsed(fwd.since.elapsed()))),
+                            Span::styled(
+                                format!("⏱ {}  ", fmt_elapsed(fwd.since.elapsed())),
+                                Style::default().fg(MUTED),
+                            ),
                         ];
                         if fwd.attempts > 1 {
-                            spans.push(Span::raw(format!("{} attempts  ", fwd.attempts)));
+                            spans.push(Span::raw(format!("↻ {} attempts  ", fwd.attempts)));
                         }
                         if let Some(n) = fwd.conns {
-                            spans.push(Span::raw(format!("{n} conn  ")));
+                            spans.push(Span::raw(format!("⧉ {n} conn  ")));
                         }
                         if let Some(d) = fwd.last_error {
                             spans.push(Span::styled(
@@ -839,10 +881,10 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             app.view.label()
         );
         if app.sort != SortMode::Port {
-            title.push_str(&format!("sort:{} ", app.sort.label()));
+            title.push_str(&format!("⇅:{} ", app.sort.label()));
         }
         if let Some(f) = &app.filter {
-            title.push_str(&format!("filter:\"{f}\" "));
+            title.push_str(&format!("⌕\"{f}\" "));
         }
         if app.filter.is_some() || app.sort != SortMode::Port {
             title.push_str("(Esc clear) ");
@@ -905,17 +947,26 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         let max_scroll = visible.len().saturating_sub(inner_height) as u16;
         app.log_scroll = app.log_scroll.min(max_scroll);
         let scrolled = app.log_scroll > 0;
-        let title = format!(
+        let mut title = format!(
             " log [{}]{} ",
             format!("{:?}", app.log_level).to_lowercase(),
             if scrolled { " · scrolled" } else { "" }
         );
+        let border_color = if app.resize_drag {
+            title.push_str("⇕ resize ");
+            Color::Green
+        } else if resize_hover(app) {
+            title.push_str("⇕ drag ");
+            Color::Yellow
+        } else {
+            MUTED
+        };
         let log = Paragraph::new(visible)
             .block(
                 Block::default()
                     .title(title)
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(MUTED)),
+                    .border_style(Style::default().fg(border_color)),
             )
             .scroll((max_scroll - app.log_scroll, 0));
         f.render_widget(log, chunks[1]);
@@ -1031,7 +1082,10 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ("PgUp/PgDown", "scroll the log"),
     ("g / G", "jump to oldest/newest log line"),
     ("[ / ]", "shrink/grow the log panel"),
-    ("drag (mouse)", "resize the log panel by its border"),
+    (
+        "drag (mouse)",
+        "resize the log panel (border glows yellow, green while dragging)",
+    ),
     ("click / wheel", "select + scroll the list and log"),
     ("s", "toggle the ~/.ssh/config host browser"),
     ("S", "cycle sort order (host/port → age → port)"),
