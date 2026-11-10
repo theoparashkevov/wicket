@@ -23,6 +23,23 @@ use crate::watcher::Event;
 pub const SOCK_ENV: &str = "WICKET_ASKPASS_SOCK";
 /// env var `ssh.rs` sets per-spawn so the popup can name the host
 pub const HOST_ENV: &str = "WICKET_ASKPASS_HOST";
+/// env var set by main pointing at the installed askpass wrapper script
+pub const HELPER_ENV: &str = "WICKET_ASKPASS_HELPER";
+
+/// ssh execs `SSH_ASKPASS <prompt>` — with NO flag of its own — so the
+/// program it points at cannot be wicket directly (argv would be the
+/// prompt, and a full TUI would start with the prompt as its host). Write
+/// a tiny wrapper next to the socket that injects the hidden `--askpass`
+/// flag, and return its path. None → askpass stays disabled.
+pub fn install_helper() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let path = socket_path().with_file_name("askpass.sh");
+    let script = format!("#!/bin/sh\nexec {} --askpass \"$@\"\n", exe.display());
+    std::fs::write(&path, script).ok()?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).ok()?;
+    Some(path)
+}
 
 /// how long `serve` waits for the TUI to answer before cancelling a request
 const REPLY_TIMEOUT: Duration = Duration::from_secs(600);
@@ -203,6 +220,25 @@ mod tests {
         // side sees EOF instead of hanging
         assert!(read_parts(&mut client, 1).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn install_helper_writes_executable_wrapper() {
+        let Some(path) = install_helper() else {
+            panic!("install_helper failed");
+        };
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("#!/bin/sh\n"), "missing shebang: {text}");
+        assert!(
+            text.contains(" --askpass "),
+            "wrapper must inject --askpass: {text}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert!(mode & 0o111 != 0, "wrapper not executable: {mode:o}");
+        }
     }
 
     #[test]
