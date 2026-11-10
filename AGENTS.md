@@ -13,6 +13,11 @@ binary, and repo directory are all named `wicket`.
   the OpenSSH CLI; transport must stay OpenSSH (ControlMaster etc.).
   Also hosts the clipboard helper (`copy_to_clipboard`), which has nothing
   to do with SSH but needs to spawn tools (`wl-copy`/`xclip`/`pbcopy`).
+  Spawns every ssh with `SSH_ASKPASS=<wicket itself>` +
+  `SSH_ASKPASS_REQUIRE=force` when the askpass socket env is set.
+- `src/askpass.rs` — the SSH_ASKPASS bridge (pure socket/IPC, no processes):
+  `wicket --askpass` re-exec helper, per-user Unix socket, and the acceptor
+  thread that turns prompts into `Event::AskPass` for the TUI popup.
 - `src/sshconfig.rs` — hand-rolled parser for `~/.ssh/config` (pure file
   reading, no processes): host aliases, HostName/User/Port, and the
   ControlMaster/ControlPath/ControlPersist settings wicket validates.
@@ -90,3 +95,6 @@ watcher thread per host; the TUI routes commands by host).
   `host` in the config file (see README); with none of those, the TUI opens
   the host browser on startup (headless mode still requires a host).
 - Forwards survive quitting the TUI via ControlPersist.
+- Password / key-passphrase prompts are answered in a TUI popup (SSH_ASKPASS
+  bridge, requires OpenSSH ≥ 8.4 for `SSH_ASKPASS_REQUIRE=force`). Headless
+  mode has no popup: prompts fail fast instead of hanging.
