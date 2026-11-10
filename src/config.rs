@@ -31,6 +31,9 @@ pub struct Config {
     pub exclude: Vec<u16>,
     /// send desktop notifications on forward add/drop (default false)
     pub notify: bool,
+    /// glob of ~/.ssh/config Host aliases to also watch at startup
+    /// (e.g. "dev-*"); composable with explicit hosts
+    pub import: Option<String>,
 }
 
 pub fn path() -> PathBuf {
@@ -124,6 +127,7 @@ pub fn load() -> Config {
             "view" => cfg.view = Some(value.to_string()),
             "log_level" => cfg.log_level = Some(value.to_string()),
             "notify" => cfg.notify = matches!(value, "true" | "yes" | "1" | "on"),
+            "import" => cfg.import = Some(value.to_string()),
             "include" | "exclude" => match parse_port_list(value) {
                 Ok(ports) => {
                     if key == "include" {
