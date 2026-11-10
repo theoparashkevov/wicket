@@ -578,15 +578,27 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                         Span::raw(format!(" {remote}  ")),
                         Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
                     ]),
-                    ViewMode::Detailed => Line::from(vec![
-                        Span::styled(format!("{host} "), Style::default().fg(MUTED)),
-                        Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
-                        Span::raw(format!("{local} ")),
-                        Span::styled(arrow, Style::default().fg(MUTED)),
-                        Span::raw(format!(" {remote}  ")),
-                        Span::raw(format!("up {}  ", fmt_elapsed(fwd.since.elapsed()))),
-                        Span::styled(fwd.spec(), Style::default().fg(MUTED)),
-                    ]),
+                    ViewMode::Detailed => {
+                        let mut spans = vec![
+                            Span::styled(format!("{host} "), Style::default().fg(MUTED)),
+                            Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                            Span::raw(format!("{local} ")),
+                            Span::styled(arrow, Style::default().fg(MUTED)),
+                            Span::raw(format!(" {remote}  ")),
+                            Span::raw(format!("up {}  ", fmt_elapsed(fwd.since.elapsed()))),
+                        ];
+                        if fwd.attempts > 1 {
+                            spans.push(Span::raw(format!("{} attempts  ", fwd.attempts)));
+                        }
+                        if let Some(d) = fwd.last_error {
+                            spans.push(Span::styled(
+                                format!("last error {}  ", fmt_elapsed(d)),
+                                Style::default().fg(Color::Yellow),
+                            ));
+                        }
+                        spans.push(Span::styled(fwd.spec(), Style::default().fg(MUTED)));
+                        Line::from(spans)
+                    }
                 };
                 if let Some(w) = warn {
                     line.spans.insert(0, w);
