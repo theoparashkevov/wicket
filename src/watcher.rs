@@ -31,6 +31,9 @@ pub struct Forward {
     /// `-R` forward owned by someone else (seen via `ssh -O forward`);
     /// wicket displays it but never adds/cancels it
     pub reverse: bool,
+    /// established connections to this forward's local port (local
+    /// forwards only; polled via `ss`, None when unavailable)
+    pub conns: Option<usize>,
     /// raw spec as reported by `ssh -O forward` (reverse entries only)
     pub raw_spec: Option<String>,
 }
@@ -198,6 +201,7 @@ pub fn run(
     let mut rev: BTreeMap<String, Forward> = BTreeMap::new();
     let mut paused = false;
     let mut last_poll_error: Option<Instant> = None;
+    let mut last_conn_poll: Option<Instant> = None;
     let mut master_failures: u32 = 0;
     let mut next_master_attempt: Option<Instant> = None;
 
@@ -402,6 +406,7 @@ pub fn run(
                         last_error: prev.and_then(|f| f.last_error),
                         reverse: false,
                         raw_spec: None,
+                        conns: None,
                     };
                     if ssh.add_forward(&fwd.spec()) {
                         let recovered = prev.and_then(|f| f.error_since).map(|t| t.elapsed());
@@ -520,6 +525,7 @@ pub fn run(
                             last_error: None,
                             reverse: true,
                             raw_spec: Some(l.spec),
+                            conns: None,
                         },
                     )
                 })
@@ -548,6 +554,24 @@ pub fn run(
             if changed || rev.len() != observed.len() {
                 rev = observed;
                 let _ = tx.send(Event::Snapshot(host.clone(), snapshot(&registry, &rev)));
+            }
+        }
+
+        // --- connection counts per local forward (throttled: every 5s) ---
+        if last_conn_poll.map_or(true, |t| t.elapsed() >= Duration::from_secs(5)) {
+            last_conn_poll = Some(Instant::now());
+            if let Some(counts) = crate::ssh::local_conn_counts() {
+                let mut changed = false;
+                for fwd in registry.values_mut() {
+                    let n = counts.get(&fwd.port).copied().unwrap_or(0);
+                    if fwd.conns != Some(n) {
+                        fwd.conns = Some(n);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = tx.send(Event::Snapshot(host.clone(), snapshot(&registry, &rev)));
+                }
             }
         }
     }

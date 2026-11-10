@@ -169,6 +169,43 @@ impl Ssh {
     }
 }
 
+/// Parse `ss -tnH` output into per-local-port counts of established
+/// connections (LISTEN sockets are skipped, so a forwarded port with no
+/// active users counts 0).
+pub fn parse_ss_conn_counts(out: &str) -> std::collections::BTreeMap<u16, usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for line in out.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(state) = cols.next() else { continue };
+        if state == "LISTEN" || state == "UNCONN" {
+            continue;
+        }
+        let Some(local) = cols.nth(2) else { continue };
+        let Some((_, port)) = local.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(port) = port.parse::<u16>() else {
+            continue;
+        };
+        *counts.entry(port).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Established-connection counts per local port, from `ss`.
+/// None when `ss` is unavailable (e.g. non-Linux); callers degrade silently.
+pub fn local_conn_counts() -> Option<std::collections::BTreeMap<u16, usize>> {
+    let out = Command::new("ss")
+        .args(["-tnH"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_ss_conn_counts(&String::from_utf8_lossy(&out.stdout)))
+}
+
 /// Copy `text` to the system clipboard using the first available of
 /// `wl-copy`, `xclip`, or `pbcopy`.
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
@@ -240,5 +277,25 @@ mod tests {
     fn parse_empty_output_is_empty() {
         assert!(parse_forward_listing("").is_empty());
         assert!(parse_forward_listing("mux_client: error\n").is_empty());
+    }
+
+    #[test]
+    fn ss_counts_skip_listen_and_group_by_port() {
+        let out = "LISTEN 0 100 127.0.0.1:8080 0.0.0.0:*\n\
+                   ESTAB 0 0 127.0.0.1:8080 127.0.0.1:51000\n\
+                   ESTAB 0 0 127.0.0.1:8080 127.0.0.1:51001\n\
+                   ESTAB 0 0 [::1]:9090 [::1]:52000\n\
+                   UNCONN 0 0 127.0.0.1:5353 0.0.0.0:*\n\
+                   junk\n";
+        let counts = parse_ss_conn_counts(out);
+        assert_eq!(counts.get(&8080), Some(&2));
+        assert_eq!(counts.get(&9090), Some(&1));
+        assert_eq!(counts.get(&5353), None);
+        assert_eq!(counts.get(&8080), Some(&2));
+    }
+
+    #[test]
+    fn ss_counts_empty_is_empty() {
+        assert!(parse_ss_conn_counts("").is_empty());
     }
 }

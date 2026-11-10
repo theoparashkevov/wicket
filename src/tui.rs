@@ -592,6 +592,9 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                         if fwd.attempts > 1 {
                             spans.push(Span::raw(format!("{} attempts  ", fwd.attempts)));
                         }
+                        if let Some(n) = fwd.conns {
+                            spans.push(Span::raw(format!("{n} conn  ")));
+                        }
                         if let Some(d) = fwd.last_error {
                             spans.push(Span::styled(
                                 format!("last error {}  ", fmt_elapsed(d)),
