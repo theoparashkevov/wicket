@@ -819,4 +819,124 @@ mod tests {
         assert_eq!(add, vec![3000]);
         assert_eq!(drop, vec![8080]);
     }
+
+    /// Reconnection stress test (backlog item 26): drives the REAL watcher
+    /// loop against a fake `ssh` on PATH whose master state is just a file,
+    /// kills the master underneath the watcher, and asserts it recovers and
+    /// re-registers the forward without duplicate state.
+    #[test]
+    fn watcher_recovers_from_master_death() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("wicket-fakessh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("master-up");
+        let _ = std::fs::remove_file(&state);
+        let bin = dir.join("ssh");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+# fake ssh: master liveness == existence of $FAKE_SSH_STATE file
+case "$1" in
+  -O)
+    case "$2" in
+      check) [ -f "$FAKE_SSH_STATE" ]; exit $? ;;
+      forward|cancel) exit 0 ;;
+      exit) rm -f "$FAKE_SSH_STATE"; exit 0 ;;
+    esac ;;
+  -MNf) touch "$FAKE_SSH_STATE"; exit 0 ;;
+  -G) echo "controlpath $FAKE_SSH_STATE" ;;
+  -o) echo "127.0.0.1:8080" ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::env::set_var("FAKE_SSH_STATE", &state);
+        let old_path = std::env::var("PATH").unwrap();
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
+
+        let (tx, rx) = channel::<Event>();
+        let (cmd_tx, cmd_rx) = channel::<Command>();
+        let handle = std::thread::spawn(move || {
+            run(
+                crate::ssh::Ssh {
+                    host: "fake".into(),
+                },
+                Duration::from_millis(50),
+                FwdOptions::default(),
+                Vec::new(),
+                Vec::new(),
+                false,
+                None,
+                tx,
+                cmd_rx,
+            )
+        });
+
+        // phase 1: initial forward comes up (snapshots before the master is
+        // ready are legitimately empty — wait for the port to appear)
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut seen = false;
+        while std::time::Instant::now() < deadline && !seen {
+            let snap = wait_for_snapshot(&rx, Duration::from_secs(1));
+            if snap.iter().any(|f| f.port == 8080) {
+                seen = true;
+            }
+        }
+        assert!(seen, "initial forward of :8080 never appeared");
+
+        // phase 2: kill the master (stale socket, no live ssh) — watcher
+        // must notice, tear down, restart, and re-forward exactly once
+        std::fs::remove_file(&state).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_down = false;
+        let mut recovered: Option<Vec<Forward>> = None;
+        while std::time::Instant::now() < deadline && recovered.is_none() {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Event::Master(_, Health::Down)) => saw_down = true,
+                Ok(Event::Snapshot(_, fs)) => {
+                    if saw_down && fs.iter().any(|f| f.port == 8080) {
+                        recovered = Some(fs);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_down, "watcher never reported the master down");
+        let snap = recovered.expect("watcher did not re-forward after recovery");
+        assert!(
+            state.exists(),
+            "watcher never restarted the master (check→-MNf loop broken)"
+        );
+
+        // phase 3: no duplicate forwards in the recovered registry
+        let n = snap.iter().filter(|f| f.port == 8080).count();
+        assert_eq!(n, 1, "duplicate forward state after recovery");
+
+        drop(cmd_tx); // disconnect -> watcher loop returns
+        handle.join().unwrap();
+
+        std::env::set_var("PATH", old_path);
+        std::env::remove_var("FAKE_SSH_STATE");
+    }
+
+    fn wait_for_snapshot(rx: &std::sync::mpsc::Receiver<Event>, wait: Duration) -> Vec<Forward> {
+        let deadline = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Event::Snapshot(_, fs)) => return fs,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        panic!("no snapshot within {wait:?}");
+    }
 }
