@@ -428,6 +428,13 @@ pub(super) fn handle_key(
                 }
             }
         }
+        KeyCode::Char('x') => {
+            if let Some(host) = app.selected_entry().map(|e| e.host.clone()) {
+                if tx.contains_key(&host) {
+                    app.confirm_stop = Some(host);
+                }
+            }
+        }
         KeyCode::Char('m') => {
             if let Some(e) = app.selected_entry() {
                 let _ = tx
@@ -1090,6 +1097,25 @@ mod tests {
             control_path: None,
             control_persist: None,
         }
+    }
+
+    #[test]
+    fn x_disconnects_the_selected_forwards_host_from_the_main_screen() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 8080)];
+        app.masters.insert("a".into(), Health::Up);
+        app.list_state.select(Some(0));
+        let (_, sent) = key(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.confirm_stop.as_deref(), Some("a"));
+        assert!(sent.is_empty()); // prompt first, nothing sent yet
+        let (_, sent) = key(&mut app, KeyCode::Char('n'));
+        assert!(matches!(sent.as_slice(), [Command::Stop(h, false)] if h == "a"));
+        // unknown host (no watcher) → no prompt
+        let mut app = test_app();
+        app.entries = vec![test_entry("ghost", 80)];
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Char('x'));
+        assert!(app.confirm_stop.is_none());
     }
 
     #[test]
