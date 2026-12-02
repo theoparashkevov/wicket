@@ -267,6 +267,58 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     } else {
         ACCENT
     };
+    // designed empty states instead of a blank panel
+    let empty_hint: Option<Vec<Line>> = if items.is_empty() {
+        let lines = if app.show_hosts {
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  no Host entries found in ~/.ssh/config",
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(Span::styled(
+                    "  add one, or pass a host on the command line",
+                    Style::default().fg(MUTED),
+                )),
+            ]
+        } else if app.filter.is_some() {
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  no forwards match the filter",
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(Span::styled("  Esc clears it", Style::default().fg(MUTED))),
+            ]
+        } else if app.masters.is_empty() && app.polls.is_empty() {
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  nothing watched yet",
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(Span::styled(
+                    "  press s to pick a host from ~/.ssh/config",
+                    Style::default().fg(ACCENT),
+                )),
+            ]
+        } else {
+            vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  no forwards yet",
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(Span::styled(
+                    "  start a listener on the remote host and it appears here",
+                    Style::default().fg(MUTED),
+                )),
+            ]
+        };
+        Some(lines)
+    } else {
+        None
+    };
     let grid = app.compact_cols > 0;
     let list = List::new(items)
         .block(
@@ -289,6 +341,15 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         f.render_stateful_widget(list, list_chunk, &mut row_state);
     } else {
         f.render_stateful_widget(list, list_chunk, &mut app.list_state);
+    }
+    if let Some(lines) = empty_hint {
+        let inner = ratatui::layout::Rect {
+            x: list_chunk.x + 1,
+            y: list_chunk.y + 1,
+            width: list_chunk.width.saturating_sub(2),
+            height: list_chunk.height.saturating_sub(2),
+        };
+        f.render_widget(Paragraph::new(lines), inner);
     }
     if let Some(card) = card_chunk {
         render_detail_card(f, card, app);
@@ -386,6 +447,14 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             ACCENT
         } else {
             MUTED
+        };
+        let visible = if visible.is_empty() {
+            vec![Line::from(Span::styled(
+                " log is empty",
+                Style::default().fg(MUTED),
+            ))]
+        } else {
+            visible
         };
         let log = Paragraph::new(visible)
             .block(
@@ -1408,6 +1477,30 @@ mod tests {
         assert!(s.contains("next view mode"));
         assert!(s.contains("previous view mode"));
         assert!(!s.contains("disconnect host")); // filtered out
+    }
+
+    #[test]
+    fn empty_states_guide_the_user() {
+        // nothing watched: point at the host browser
+        let mut app = test_app();
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("nothing watched yet"));
+        assert!(s.contains("press s to pick a host"));
+        // watching but no listeners: explain what appears here
+        let mut app = test_app();
+        app.masters.insert("dev-a".into(), Health::Up);
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("no forwards yet"));
+        // filter with no matches: point at Esc
+        let mut app = test_app();
+        app.masters.insert("dev-a".into(), Health::Up);
+        app.filter = Some("nope".into());
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("no forwards match the filter"));
+        // empty log
+        let mut app = test_app();
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("log is empty"));
     }
 
     #[test]
