@@ -15,6 +15,17 @@ fn whoami() -> String {
     std::env::var("USER").unwrap_or_else(|_| "?".into())
 }
 
+/// animated spinner frame for in-flight states (connecting / restarting);
+/// advances with wall-clock time, repaints driven by the fast heartbeat
+fn spinner_frame() -> &'static str {
+    const FRAMES: [&str; 4] = ["◐", "◓", "◑", "◒"];
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    FRAMES[(ms / 120) as usize % FRAMES.len()]
+}
+
 /// shorten `s` to at most `max` display chars, ending with … when cut
 fn ellipsize(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -439,14 +450,25 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     // footer: one dot + label per host (with poll interval), then global state
     // (view/verbosity/filter), then keybinds
     let mut spans: Vec<Span> = Vec::new();
+    // hosts that reported metadata but no health yet are still connecting
+    for host in app.polls.keys() {
+        if !app.masters.contains_key(host) {
+            spans.push(Span::styled(
+                spinner_frame(),
+                Style::default().fg(Color::Yellow),
+            ));
+            spans.push(Span::raw(format!(" {host} connecting ")));
+        }
+    }
     for (host, health) in &app.masters {
         let (dot, color) = if app.pending_master.contains(host) {
-            ("◌", Color::Yellow) // restart in flight until Master event lands
+            (spinner_frame(), Color::Yellow) // restart in flight
         } else {
             match health {
                 Health::Up => ("●", Color::Green),
                 Health::Degraded => ("●", Color::Yellow),
-                Health::Down => ("●", Color::Red),
+                // down = master restart loop with backoff: show activity
+                Health::Down => (spinner_frame(), Color::Red),
             }
         };
         spans.push(Span::styled(dot, Style::default().fg(color)));
@@ -1237,7 +1259,24 @@ mod tests {
         app.pending_master.insert("dev-a".into());
         let s = draw(&mut app, 100, 30);
         assert!(s.contains('⏳'));
-        assert!(s.contains('◌'));
+        // the restarting master's dot is now an animated spinner frame
+        assert!(s.chars().any(|c| "◐◓◑◒".contains(c)));
+    }
+
+    #[test]
+    fn connecting_and_restarting_hosts_show_spinners() {
+        // metadata seen, no health yet → "connecting" with a spinner
+        let mut app = test_app();
+        app.polls.insert("dev-a".into(), 5);
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("dev-a connecting"));
+        // a down host spins instead of a static red dot
+        let mut app = test_app();
+        app.masters.insert("dev-a".into(), Health::Down);
+        app.polls.insert("dev-a".into(), 5);
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("dev-a 5s"));
+        assert!(!s.contains("dev-a connecting"));
     }
 
     #[test]
