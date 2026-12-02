@@ -37,6 +37,138 @@ pub(super) enum Focus {
     Log,
 }
 
+/// command palette entries (Ctrl-K / `:`); executed by re-dispatching
+/// the equivalent key so every guard and prompt behaves identically
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PaletteId {
+    Quit,
+    HostBrowser,
+    DropForward,
+    DisconnectHost,
+    RetryAlt,
+    RestartMaster,
+    PauseHost,
+    CopyCommand,
+    NextView,
+    PrevView,
+    ToggleFocus,
+    FilterForwards,
+    FilterLog,
+    SortNext,
+    VerbosityUp,
+    VerbosityDown,
+    Help,
+    Settings,
+}
+
+pub(super) struct PaletteCmd {
+    pub(super) name: &'static str,
+    pub(super) key: &'static str,
+    pub(super) id: PaletteId,
+}
+
+pub(super) const PALETTE_COMMANDS: &[PaletteCmd] = &[
+    PaletteCmd {
+        name: "quit",
+        key: "q",
+        id: PaletteId::Quit,
+    },
+    PaletteCmd {
+        name: "host browser (connect/disconnect)",
+        key: "s",
+        id: PaletteId::HostBrowser,
+    },
+    PaletteCmd {
+        name: "drop selected forward",
+        key: "d",
+        id: PaletteId::DropForward,
+    },
+    PaletteCmd {
+        name: "disconnect host",
+        key: "x",
+        id: PaletteId::DisconnectHost,
+    },
+    PaletteCmd {
+        name: "retry conflicted forward on free port",
+        key: "a",
+        id: PaletteId::RetryAlt,
+    },
+    PaletteCmd {
+        name: "restart master connection",
+        key: "m",
+        id: PaletteId::RestartMaster,
+    },
+    PaletteCmd {
+        name: "pause / resume host",
+        key: "p",
+        id: PaletteId::PauseHost,
+    },
+    PaletteCmd {
+        name: "copy ssh command / log line",
+        key: "c",
+        id: PaletteId::CopyCommand,
+    },
+    PaletteCmd {
+        name: "next view mode",
+        key: "v",
+        id: PaletteId::NextView,
+    },
+    PaletteCmd {
+        name: "previous view mode",
+        key: "V",
+        id: PaletteId::PrevView,
+    },
+    PaletteCmd {
+        name: "switch focus list/log",
+        key: "Tab",
+        id: PaletteId::ToggleFocus,
+    },
+    PaletteCmd {
+        name: "filter forwards",
+        key: "/",
+        id: PaletteId::FilterForwards,
+    },
+    PaletteCmd {
+        name: "filter log messages",
+        key: "/ (log)",
+        id: PaletteId::FilterLog,
+    },
+    PaletteCmd {
+        name: "cycle sort order",
+        key: "S",
+        id: PaletteId::SortNext,
+    },
+    PaletteCmd {
+        name: "raise log verbosity",
+        key: "+",
+        id: PaletteId::VerbosityUp,
+    },
+    PaletteCmd {
+        name: "lower log verbosity",
+        key: "-",
+        id: PaletteId::VerbosityDown,
+    },
+    PaletteCmd {
+        name: "keybind help",
+        key: "?",
+        id: PaletteId::Help,
+    },
+    PaletteCmd {
+        name: "settings panel",
+        key: "F2",
+        id: PaletteId::Settings,
+    },
+];
+
+/// indices into PALETTE_COMMANDS matching the input (case-insensitive
+/// substring), in table order
+pub(super) fn palette_matches(input: &str) -> Vec<usize> {
+    let needle = input.to_lowercase();
+    (0..PALETTE_COMMANDS.len())
+        .filter(|&i| PALETTE_COMMANDS[i].name.to_lowercase().contains(&needle))
+        .collect()
+}
+
 /// which list the filter prompt (`/` / `f`) applies to
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FilterTarget {
@@ -176,6 +308,8 @@ pub(super) struct App {
     pub(super) log_cursor: Option<usize>,
     /// full-text overlay for the selected log line
     pub(super) show_log_detail: bool,
+    /// command palette: (typed input, selected match); None = closed
+    pub(super) palette: Option<(String, usize)>,
     /// terminal width at last layout (with term_height, gates focus)
     pub(super) term_width: u16,
     /// compact-grid geometry at last render: columns (>1 = grid active)
@@ -577,6 +711,7 @@ pub(super) fn test_app() -> App {
         focus: Focus::Forwards,
         log_cursor: None,
         show_log_detail: false,
+        palette: None,
         askpass: None,
         askpass_queue: VecDeque::new(),
         askpass_max: crate::config::ASKPASS_MAX_DEFAULT,
