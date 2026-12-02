@@ -296,9 +296,13 @@ pub(super) fn handle_key(
         _ if app.confirm_drop.is_some() => {
             if key.code == KeyCode::Char('y') {
                 if let Some((host, port)) = app.confirm_drop.take() {
-                    let _ = tx
+                    if tx
                         .get(&host)
-                        .map(|s| s.send(Command::Drop(host.clone(), port)));
+                        .map(|s| s.send(Command::Drop(host.clone(), port)).is_ok())
+                        .unwrap_or(false)
+                    {
+                        app.pending.insert((host, port));
+                    }
                 }
             } else {
                 app.confirm_drop = None;
@@ -416,9 +420,14 @@ pub(super) fn handle_key(
         KeyCode::Char('a') => {
             if let Some(e) = app.selected_entry() {
                 if e.fwd.conflict {
-                    let _ = tx
-                        .get(&e.host)
-                        .map(|s| s.send(Command::RetryAlt(e.host.clone(), e.fwd.port)));
+                    let (host, port) = (e.host.clone(), e.fwd.port);
+                    if tx
+                        .get(&host)
+                        .map(|s| s.send(Command::RetryAlt(host.clone(), port)).is_ok())
+                        .unwrap_or(false)
+                    {
+                        app.pending.insert((host, port));
+                    }
                 } else {
                     app.flash = Some((
                         "no port conflict on the selected forward".into(),
@@ -436,10 +445,14 @@ pub(super) fn handle_key(
             }
         }
         KeyCode::Char('m') => {
-            if let Some(e) = app.selected_entry() {
-                let _ = tx
-                    .get(&e.host)
-                    .map(|s| s.send(Command::RestartMaster(e.host.clone())));
+            if let Some(host) = app.selected_entry().map(|e| e.host.clone()) {
+                if tx
+                    .get(&host)
+                    .map(|s| s.send(Command::RestartMaster(host.clone())).is_ok())
+                    .unwrap_or(false)
+                {
+                    app.pending_master.insert(host);
+                }
             }
         }
         KeyCode::Char('p') => {
@@ -529,6 +542,8 @@ fn stop_host(app: &mut App, tx: &mut BTreeMap<String, Sender<Command>>, drop_for
     app.prev_ports.remove(&host);
     app.contexts.remove(&host);
     app.entries.retain(|e| e.host != host);
+    app.pending.retain(|(h, _)| h != &host);
+    app.pending_master.remove(&host);
     let n = app.active_list_len();
     match app.list_state.selected() {
         Some(i) if i >= n => app
@@ -857,6 +872,32 @@ mod tests {
         let (_, sent) = key(&mut app, KeyCode::Char('a'));
         assert!(sent.is_empty());
         assert!(app.flash.is_some());
+    }
+
+    #[test]
+    fn drop_and_restart_mark_pending_until_confirmed() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 8080)];
+        app.masters.insert("a".into(), Health::Up);
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Char('d'));
+        key(&mut app, KeyCode::Char('y'));
+        assert!(app.pending.contains(&("a".to_string(), 8080)));
+        key(&mut app, KeyCode::Char('m'));
+        assert!(app.pending_master.contains("a"));
+        // confirmations arrive as events and clear the pending state
+        super::super::app::handle_event(
+            &mut app,
+            crate::watcher::Event::Snapshot("a".into(), vec![]),
+            &mut None,
+        );
+        assert!(app.pending.is_empty());
+        super::super::app::handle_event(
+            &mut app,
+            crate::watcher::Event::Master("a".into(), Health::Up),
+            &mut None,
+        );
+        assert!(app.pending_master.is_empty());
     }
 
     #[test]

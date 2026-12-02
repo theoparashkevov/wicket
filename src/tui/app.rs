@@ -182,6 +182,12 @@ pub(super) struct App {
     /// and cell width; mouse hit-testing maps clicks to cells
     pub(super) compact_cols: usize,
     pub(super) compact_col_w: usize,
+    /// (host, port) pairs with an in-flight drop/retry command; rows show
+    /// ⏳ until the host's next snapshot confirms the change
+    pub(super) pending: std::collections::BTreeSet<(String, u16)>,
+    /// hosts with an in-flight master restart; the footer dot shows a
+    /// pending marker until the next Master event arrives
+    pub(super) pending_master: std::collections::BTreeSet<String>,
     /// active ssh password/passphrase popup (swallows keys until answered)
     pub(super) askpass: Option<AskPassReq>,
     /// further prompts queued behind the active one
@@ -328,6 +334,8 @@ impl App {
     /// the UI loop repaints faster while this holds
     pub(super) fn needs_animation(&self) -> bool {
         self.flash.is_some()
+            || !self.pending.is_empty()
+            || !self.pending_master.is_empty()
             || self.masters.values().any(|h| *h == Health::Down)
             // a watched host with no health state yet is still connecting
             || self.masters.is_empty() && !self.entries.is_empty()
@@ -445,8 +453,11 @@ pub(super) fn handle_event(
                 None if n > 0 => app.list_state.select(Some(0)),
                 _ => {}
             }
+            // a snapshot is the confirmation for drop/retry commands
+            app.pending.retain(|(h, _)| h != &host);
         }
         Event::Master(host, health) => {
+            app.pending_master.remove(&host);
             let prev = app.masters.insert(host.clone(), health);
             if prev != Some(health) {
                 let (word, color) = match health {
@@ -551,6 +562,8 @@ pub(super) fn test_app() -> App {
         term_width: 0,
         compact_cols: 0,
         compact_col_w: 0,
+        pending: std::collections::BTreeSet::new(),
+        pending_master: std::collections::BTreeSet::new(),
         mouse: None,
         resize_drag: false,
         last_click: None,
