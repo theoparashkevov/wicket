@@ -323,6 +323,15 @@ impl App {
     pub(super) fn log_visible(&self) -> bool {
         self.term_width >= 80 && self.term_height >= 24 && effective_log_height(self) > 0
     }
+
+    /// does anything on screen animate or expire (spinner, flash banner)?
+    /// the UI loop repaints faster while this holds
+    pub(super) fn needs_animation(&self) -> bool {
+        self.flash.is_some()
+            || self.masters.values().any(|h| *h == Health::Down)
+            // a watched host with no health state yet is still connecting
+            || self.masters.is_empty() && !self.entries.is_empty()
+    }
 }
 
 /// local time as HH:MM:SS for log prefixes
