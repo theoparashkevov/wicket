@@ -41,7 +41,18 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             Constraint::Length(1),
         ])
         .split(area);
-    app.list_area = chunks[0];
+    // detailed view is a dashboard: the list shares its row with a detail
+    // card for the selected forward (except in the host browser)
+    let (list_chunk, card_chunk) = if app.view == ViewMode::Detailed && !small && !app.show_hosts {
+        let horiz = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(30), Constraint::Length(46)])
+            .split(chunks[0]);
+        (horiz[0], Some(horiz[1]))
+    } else {
+        (chunks[0], None)
+    };
+    app.list_area = list_chunk;
     app.log_area = if show_log {
         chunks[1]
     } else {
@@ -115,7 +126,9 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                         Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
                         Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
                     ]),
-                    ViewMode::Normal => Line::from(vec![
+                    // detailed view keeps rows scannable; the selected
+                    // forward's full detail lives in the card beside the list
+                    ViewMode::Normal | ViewMode::Detailed => Line::from(vec![
                         Span::styled(format!("{host} "), Style::default().fg(MUTED)),
                         Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
                         Span::raw(format!("{local} ")),
@@ -123,39 +136,6 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                         Span::raw(format!(" {remote}  ")),
                         Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
                     ]),
-                    ViewMode::Detailed => {
-                        let mut spans = vec![
-                            Span::styled(format!("{host} "), Style::default().fg(MUTED)),
-                            Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
-                            Span::raw(format!("{local} ")),
-                            Span::styled(arrow, Style::default().fg(MUTED)),
-                            Span::raw(format!(" {remote}  ")),
-                            Span::styled(
-                                format!("⏱ {}  ", fmt_elapsed(fwd.since.elapsed())),
-                                Style::default().fg(MUTED),
-                            ),
-                        ];
-                        if fwd.attempts > 1 {
-                            spans.push(Span::raw(format!("↻ {} attempts  ", fwd.attempts)));
-                        }
-                        if let Some(n) = fwd.conns {
-                            spans.push(Span::raw(format!("⧉ {n} conn  ")));
-                        }
-                        if let Some(d) = fwd.last_error {
-                            spans.push(Span::styled(
-                                format!("last error {}  ", fmt_elapsed(d)),
-                                Style::default().fg(Color::Yellow),
-                            ));
-                        }
-                        if fwd.conflict {
-                            spans.push(Span::styled(
-                                "port in use — a: retry on free port  ",
-                                Style::default().fg(Color::Red),
-                            ));
-                        }
-                        spans.push(Span::styled(fwd.spec(), Style::default().fg(MUTED)));
-                        Line::from(spans)
-                    }
                 };
                 if let Some(w) = warn {
                     line.spans.insert(0, w);
@@ -206,7 +186,10 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         )
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("  ");
-    f.render_stateful_widget(list, chunks[0], &mut app.list_state);
+    f.render_stateful_widget(list, list_chunk, &mut app.list_state);
+    if let Some(card) = card_chunk {
+        render_detail_card(f, card, app);
+    }
 
     // transient event banner; auto-clears after 3s
     if let Some((msg, color, since)) = &app.flash {
@@ -450,6 +433,102 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// labeled detail card for the selected forward (detailed view)
+fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App) {
+    use ratatui::widgets::Wrap;
+
+    fn field(name: &str, spans: Vec<Span<'static>>) -> Line<'static> {
+        let mut v = vec![Span::styled(
+            format!(" {name:<9}"),
+            Style::default().fg(MUTED),
+        )];
+        v.extend(spans);
+        Line::from(v)
+    }
+    let lines: Vec<Line> = match app.selected_entry() {
+        None => vec![
+            Line::from(""),
+            Line::from(Span::styled(
+                "  no forward selected",
+                Style::default().fg(MUTED),
+            )),
+        ],
+        Some(e) => {
+            let fwd = &e.fwd;
+            let flag = if fwd.reverse { "-R" } else { "-L" };
+            let mut lines = vec![
+                field(
+                    "host",
+                    vec![Span::styled(e.host.clone(), Style::default().fg(ACCENT))],
+                ),
+                field(
+                    "status",
+                    vec![if fwd.conflict {
+                        Span::styled("✖ port conflict", Style::default().fg(Color::Red))
+                    } else if fwd.error.is_some() {
+                        Span::styled("⚠ error", Style::default().fg(Color::Yellow))
+                    } else if fwd.reverse {
+                        Span::styled(
+                            "⇤R reverse (external)",
+                            Style::default().fg(Color::LightBlue),
+                        )
+                    } else {
+                        Span::styled("● healthy", Style::default().fg(Color::Green))
+                    }],
+                ),
+                field(
+                    "local",
+                    vec![Span::raw(format!("{}:{}", fwd.bind, fwd.local_port()))],
+                ),
+                field(
+                    "remote",
+                    vec![Span::raw(format!("{}:{}", e.host, fwd.remote))],
+                ),
+                field(
+                    "command",
+                    vec![Span::styled(
+                        format!("ssh {flag} {} {}", fwd.spec(), e.host),
+                        Style::default().fg(MUTED),
+                    )],
+                ),
+                field("uptime", vec![Span::raw(fmt_elapsed(fwd.since.elapsed()))]),
+            ];
+            if fwd.attempts > 1 {
+                lines.push(field("attempts", vec![Span::raw(fwd.attempts.to_string())]));
+            }
+            if let Some(n) = fwd.conns {
+                lines.push(field("conns", vec![Span::raw(n.to_string())]));
+            }
+            if let Some(d) = fwd.last_error {
+                lines.push(field(
+                    "last error",
+                    vec![Span::styled(
+                        format!("lasted {}", fmt_elapsed(d)),
+                        Style::default().fg(Color::Yellow),
+                    )],
+                ));
+            }
+            if fwd.conflict {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    " press a to retry on a free local port",
+                    Style::default().fg(Color::Red),
+                )));
+            }
+            lines
+        }
+    };
+    let card = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .title(" detail ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(MUTED)),
+        )
+        .wrap(Wrap { trim: false });
+    f.render_widget(card, area);
+}
+
 /// full-text view of one log line: timestamp, level, wrapped message
 fn render_log_detail(f: &mut ratatui::Frame, level: Level, time: &str, msg: &str) {
     use ratatui::layout::{Alignment, Rect};
@@ -768,9 +847,41 @@ mod tests {
         e.fwd.conflict = true;
         e.fwd.error = Some("local port already in use".into());
         app.entries = vec![e];
+        app.list_state.select(Some(0));
         let s = draw(&mut app, 120, 30);
         assert!(s.contains('✖'));
-        assert!(s.contains("port in use — a: retry on free port"));
+        assert!(s.contains("✖ port conflict"));
+        assert!(s.contains("press a to retry on a free local port"));
+    }
+
+    #[test]
+    fn detailed_view_shows_the_detail_card_for_the_selection() {
+        let mut app = test_app();
+        app.view = ViewMode::Detailed;
+        app.entries = vec![test_entry("dev-a", 8080)];
+        app.list_state.select(Some(0));
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains(" detail "));
+        assert!(s.contains("● healthy"));
+        assert!(s.contains("127.0.0.1:8080"));
+        assert!(s.contains("dev-a:8080"));
+        // the command wraps inside the card at word boundaries
+        assert!(s.contains("ssh -L"));
+        assert!(s.contains("127.0.0.1:8080:127.0.0.1:8080 dev-a"));
+        assert!(s.contains("uptime"));
+        // no selection → placeholder instead of stale fields
+        app.list_state.select(None);
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains("no forward selected"));
+    }
+
+    #[test]
+    fn normal_view_has_no_detail_card() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("dev-a", 8080)];
+        app.list_state.select(Some(0));
+        let s = draw(&mut app, 120, 30);
+        assert!(!s.contains(" detail "));
     }
 
     #[test]
