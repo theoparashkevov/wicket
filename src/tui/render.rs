@@ -95,14 +95,17 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 let e = &app.entries[i];
                 let host = &e.host;
                 let fwd = &e.fwd;
-                let warn = fwd
-                    .error
-                    .as_ref()
-                    .map(|_| Span::styled("⚠ ", Style::default().fg(Color::Yellow)));
+                let warn = fwd.error.as_ref().map(|_| {
+                    if fwd.conflict {
+                        Span::styled("✖ ", Style::default().fg(Color::Red))
+                    } else {
+                        Span::styled("⚠ ", Style::default().fg(Color::Yellow))
+                    }
+                });
                 let rev = fwd
                     .reverse
                     .then(|| Span::styled("⇤R ", Style::default().fg(Color::LightBlue)));
-                let local = format!("{}:{}", fwd.bind, fwd.port);
+                let local = format!("{}:{}", fwd.bind, fwd.local_port());
                 let remote = format!("{host}:{}", fwd.remote);
                 let arrow = if fwd.reverse { "<-" } else { "->" };
                 let mut line = match view {
@@ -141,6 +144,12 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                             spans.push(Span::styled(
                                 format!("last error {}  ", fmt_elapsed(d)),
                                 Style::default().fg(Color::Yellow),
+                            ));
+                        }
+                        if fwd.conflict {
+                            spans.push(Span::styled(
+                                "port in use — a: retry on free port  ",
+                                Style::default().fg(Color::Red),
                             ));
                         }
                         spans.push(Span::styled(fwd.spec(), Style::default().fg(MUTED)));
@@ -422,6 +431,7 @@ const HELP_ROWS: &[(&str, &str)] = &[
         "settings panel (view, log level, notifications, pause all)",
     ),
     ("d", "drop selected forward (asks y/n)"),
+    ("a", "retry a port-conflicted forward on a free local port"),
     ("c or y", "copy selected forward's ssh -L/-R command"),
     ("m", "restart selected host's master connection"),
     ("p", "pause/resume polling the selected host"),

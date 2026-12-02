@@ -299,6 +299,21 @@ pub(super) fn handle_key(
                 }
             }
         }
+        KeyCode::Char('a') => {
+            if let Some(e) = app.selected_entry() {
+                if e.fwd.conflict {
+                    let _ = tx
+                        .get(&e.host)
+                        .map(|s| s.send(Command::RetryAlt(e.host.clone(), e.fwd.port)));
+                } else {
+                    app.flash = Some((
+                        "no port conflict on the selected forward".into(),
+                        MUTED,
+                        Instant::now(),
+                    ));
+                }
+            }
+        }
         KeyCode::Char('m') => {
             if let Some(e) = app.selected_entry() {
                 let _ = tx
@@ -563,6 +578,28 @@ mod tests {
         assert!(matches!(sent.as_slice(), [Command::TogglePause(h)] if h == "a"));
         let (_, _) = key(&mut app, KeyCode::Char('p'));
         assert_eq!(app.paused.get("a"), Some(&false));
+    }
+
+    #[test]
+    fn a_retries_conflicted_forward_on_alt_port() {
+        let mut app = test_app();
+        let mut e = test_entry("a", 8080);
+        e.fwd.conflict = true;
+        e.fwd.error = Some("local port already in use".into());
+        app.entries = vec![e];
+        app.list_state.select(Some(0));
+        let (_, sent) = key(&mut app, KeyCode::Char('a'));
+        assert!(matches!(sent.as_slice(), [Command::RetryAlt(h, 8080)] if h == "a"));
+    }
+
+    #[test]
+    fn a_without_conflict_flashes_and_sends_nothing() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 80)];
+        app.list_state.select(Some(0));
+        let (_, sent) = key(&mut app, KeyCode::Char('a'));
+        assert!(sent.is_empty());
+        assert!(app.flash.is_some());
     }
 
     #[test]

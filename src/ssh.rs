@@ -171,16 +171,20 @@ impl Ssh {
         Some(parse_forward_listing(&String::from_utf8_lossy(&out.stdout)))
     }
 
-    pub fn add_forward(&self, spec: &str) -> bool {
-        self.run(&[
+    /// Err carries ssh's stderr so callers can tell e.g. a local port
+    /// conflict ("Address already in use") apart from other failures.
+    pub fn add_forward(&self, spec: &str) -> Result<(), String> {
+        match self.run(&[
             "-O".into(),
             "forward".into(),
             "-L".into(),
             spec.to_string(),
             self.host.clone(),
-        ])
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        ]) {
+            Some(o) if o.status.success() => Ok(()),
+            Some(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+            None => Err("failed to spawn ssh".into()),
+        }
     }
 
     pub fn cancel_forward(&self, spec: &str) -> bool {
