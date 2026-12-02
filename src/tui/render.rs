@@ -500,9 +500,27 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             ),
         ]);
     }
-    // keybind hints in priority order; on narrow terminals the tail is
+    // keybind hints for the CURRENT context (browser / log focus /
+    // forwards list), in priority order; on narrow terminals the tail is
     // dropped (never clipped mid-word) and the help hint closes the line
-    const HINTS: &[(&str, &str)] = &[
+    const HINTS_BROWSER: &[(&str, &str)] = &[
+        ("Enter ", "connect/disconnect"),
+        (" s ", "back"),
+        ("↑↓/jk", "select"),
+        (" ? ", "help"),
+        (" q ", "quit"),
+    ];
+    const HINTS_LOG: &[(&str, &str)] = &[
+        ("j/k ", "line"),
+        ("Enter ", "open"),
+        (" y ", "copy"),
+        (" / ", "filter"),
+        (" G ", "follow"),
+        (" Tab ", "focus"),
+        (" ? ", "help"),
+        (" q ", "quit"),
+    ];
+    const HINTS_FORWARDS: &[(&str, &str)] = &[
         (" q ", "quit"),
         (" s ", "hosts"),
         ("↑↓/jk", "select"),
@@ -518,13 +536,20 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         (" +/- ", "verbosity"),
         (" ? ", "help"),
     ];
+    let hints = if app.show_hosts {
+        HINTS_BROWSER
+    } else if app.focus == Focus::Log && show_log {
+        HINTS_LOG
+    } else {
+        HINTS_FORWARDS
+    };
     spans.push(Span::raw(" · "));
     let mut used: usize = spans.iter().map(|s| s.width()).sum();
     let width = f.area().width as usize;
     // reserve room for the closing "… · ? help" fallback
     let reserve = 11;
     let mut shown = 0;
-    for (key, desc) in HINTS {
+    for (key, desc) in hints {
         // display width, not byte length (↑↓ are multibyte)
         let w = Span::raw(*key).width() + desc.len() + 3; // "key desc · "
         if used + w + reserve > width {
@@ -535,7 +560,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         used += w;
         shown += 1;
     }
-    if shown < HINTS.len() {
+    if shown < hints.len() {
         spans.push(Span::styled("… · ", Style::default().fg(MUTED)));
         spans.push(Span::styled(" ? ", Style::default().fg(ACCENT)));
         spans.push(Span::raw("help"));
@@ -1277,6 +1302,34 @@ mod tests {
         let s = draw(&mut app, 100, 30);
         assert!(s.contains("dev-a 5s"));
         assert!(!s.contains("dev-a connecting"));
+    }
+
+    #[test]
+    fn footer_hints_follow_the_focused_context() {
+        // host browser: connect/disconnect front and center
+        let mut app = test_app();
+        app.show_hosts = true;
+        app.ssh_hosts = vec![crate::sshconfig::HostEntry {
+            alias: "dev-a".into(),
+            hostname: None,
+            user: None,
+            port: None,
+            control_master: None,
+            control_path: None,
+            control_persist: None,
+        }];
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains("Enter connect/disconnect"));
+        assert!(!s.contains("verbosity"));
+        // log focused: line-level actions
+        let mut app = test_app();
+        app.term_width = 120;
+        app.term_height = 30;
+        app.focus = super::super::app::Focus::Log;
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains("Enter open"));
+        assert!(s.contains("G follow"));
+        assert!(!s.contains("disconnect"));
     }
 
     #[test]
