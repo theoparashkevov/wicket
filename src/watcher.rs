@@ -1314,6 +1314,150 @@ exit 0
     }
 
     #[test]
+    fn master_backoff_grows_and_caps() {
+        // base per failure count: 10, 20, 40, 80, 160, 300(cap) — jitter ±10%
+        for (failures, base) in [(1, 10), (2, 20), (3, 40), (4, 80), (5, 160), (6, 300)] {
+            for _ in 0..20 {
+                let d = master_backoff(failures).as_secs();
+                let lo = base - base / 10;
+                let hi = base + base / 10;
+                assert!(
+                    (lo..=hi).contains(&d),
+                    "backoff({failures}) = {d}, want {lo}..={hi}"
+                );
+            }
+        }
+        // far beyond the clamp the cap still holds
+        for _ in 0..20 {
+            let d = master_backoff(50).as_secs();
+            assert!((270..=330).contains(&d), "backoff(50) = {d}");
+        }
+    }
+
+    #[test]
+    fn retry_alt_rebinds_conflicted_forward_on_free_port() {
+        use std::sync::mpsc::channel;
+
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wicket-fakessh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("ssh");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var("PATH").unwrap();
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
+
+        let ssh = crate::ssh::Ssh {
+            host: "host-a".into(),
+        };
+        let mut settings = Settings {
+            poll: Duration::from_millis(50),
+            opts: FwdOptions::default(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            notify: false,
+            cli_poll: None,
+        };
+        let (tx, rx) = channel::<Event>();
+        let mut lp = Loop {
+            paused: false,
+            registry: BTreeMap::new(),
+            rev: BTreeMap::new(),
+            master_failures: 0,
+            next_master_attempt: None,
+        };
+        lp.registry.insert(
+            8080,
+            Forward {
+                port: 8080,
+                remote: 8080,
+                bind: "127.0.0.1".into(),
+                since: Instant::now(),
+                error: Some("local port already in use".into()),
+                conflict: true,
+                alt_local: None,
+                attempts: 1,
+                error_since: Some(Instant::now()),
+                last_error: None,
+                reverse: false,
+                conns: None,
+                raw_spec: None,
+            },
+        );
+
+        // foreign host: ignored, registry untouched
+        let stop = process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::RetryAlt("host-b".into(), 8080),
+        );
+        assert!(!stop);
+        assert!(lp.registry[&8080].conflict);
+
+        // own host: rebound on an alternate port, error cleared
+        let stop = process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::RetryAlt("host-a".into(), 8080),
+        );
+        assert!(!stop);
+        let f = &lp.registry[&8080];
+        assert!(!f.conflict);
+        assert!(f.error.is_none());
+        let alt = f.alt_local.expect("alt port assigned");
+        assert!(alt > 8080);
+        assert_eq!(f.spec(), format!("127.0.0.1:{alt}:127.0.0.1:8080"));
+        // a snapshot with the recovered forward went out
+        let saw_snapshot = std::iter::from_fn(|| rx.try_recv().ok()).any(|ev| {
+            matches!(ev, Event::Snapshot(_, fs) if fs.iter().any(|f| f.alt_local == Some(alt)))
+        });
+        assert!(saw_snapshot, "no snapshot with the recovered forward");
+
+        std::env::set_var("PATH", old_path);
+    }
+
+    #[test]
+    fn retry_alt_without_conflict_is_a_noop() {
+        use std::sync::mpsc::channel;
+        let ssh = crate::ssh::Ssh {
+            host: "host-a".into(),
+        };
+        let mut settings = Settings {
+            poll: Duration::from_millis(50),
+            opts: FwdOptions::default(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            notify: false,
+            cli_poll: None,
+        };
+        let (tx, rx) = channel::<Event>();
+        let mut lp = Loop {
+            paused: false,
+            registry: BTreeMap::new(),
+            rev: BTreeMap::new(),
+            master_failures: 0,
+            next_master_attempt: None,
+        };
+        // unknown port and non-conflicted port: nothing happens, no events
+        assert!(!process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::RetryAlt("host-a".into(), 9999),
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn port_conflict_detection() {
         assert!(is_port_conflict(
             "bind [127.0.0.1]:8080: Address already in use"

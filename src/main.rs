@@ -51,52 +51,58 @@ fn print_usage() {
     );
 }
 
-fn parse_args() -> (Vec<String>, Option<u64>, bool) {
+/// parse CLI args (without argv[0]); Err carries the message for `fail`
+fn parse_args_from(args: &[String]) -> Result<(Vec<String>, Option<u64>, bool), String> {
     let mut hosts: Vec<String> = Vec::new();
     let mut poll_secs: Option<u64> = None;
     let mut headless = false;
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--headless" => headless = true,
             "--host" => {
                 i += 1;
-                hosts.push(
-                    args.get(i)
-                        .map(String::as_str)
-                        .filter(|v| !v.starts_with('-'))
-                        .unwrap_or_else(|| fail("--host requires a value"))
-                        .to_string(),
-                );
+                let v = args
+                    .get(i)
+                    .map(String::as_str)
+                    .filter(|v| !v.starts_with('-'))
+                    .ok_or("--host requires a value")?;
+                hosts.push(v.to_string());
             }
             "--poll" => {
                 i += 1;
+                let v = args.get(i).ok_or("--poll requires a value")?;
                 poll_secs = Some(
-                    args.get(i)
-                        .map(String::as_str)
-                        .unwrap_or_else(|| fail("--poll requires a value"))
-                        .parse()
-                        .unwrap_or_else(|_| fail("--poll must be a positive integer")),
+                    v.parse()
+                        .map_err(|_| "--poll must be a positive integer".to_string())?,
                 );
             }
-            "-h" | "--help" => {
-                print_usage();
-                std::process::exit(0);
-            }
-            "--version" => {
-                println!("wicket {}", env!("CARGO_PKG_VERSION"));
-                std::process::exit(0);
-            }
-            other if other.starts_with('-') => fail(&format!("unknown flag `{other}`")),
+            other if other.starts_with('-') => return Err(format!("unknown flag `{other}`")),
             other => hosts.push(other.to_string()),
         }
         i += 1;
     }
 
     hosts.dedup();
-    (hosts, poll_secs, headless)
+    Ok((hosts, poll_secs, headless))
+}
+
+fn parse_args() -> (Vec<String>, Option<u64>, bool) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // help/version exit before validation, same as before
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        std::process::exit(0);
+    }
+    if args.iter().any(|a| a == "--version") {
+        println!("wicket {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
+    match parse_args_from(&args) {
+        Ok(parsed) => parsed,
+        Err(msg) => fail(&msg),
+    }
 }
 
 fn main() {
@@ -252,5 +258,73 @@ fn main() {
     ) {
         eprintln!("wicket: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args_from;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn positional_hosts_and_defaults() {
+        let (hosts, poll, headless) = parse_args_from(&args(&["dev-a", "dev-b"])).unwrap();
+        assert_eq!(hosts, vec!["dev-a", "dev-b"]);
+        assert_eq!(poll, None);
+        assert!(!headless);
+    }
+
+    #[test]
+    fn host_flag_is_repeatable_and_mixes_with_positionals() {
+        let (hosts, _, _) =
+            parse_args_from(&args(&["dev-a", "--host", "dev-b", "--host", "dev-c"])).unwrap();
+        assert_eq!(hosts, vec!["dev-a", "dev-b", "dev-c"]);
+    }
+
+    #[test]
+    fn duplicate_hosts_are_deduped() {
+        let (hosts, _, _) = parse_args_from(&args(&["dev-a", "--host", "dev-a", "dev-a"])).unwrap();
+        assert_eq!(hosts, vec!["dev-a"]);
+    }
+
+    #[test]
+    fn poll_parses_and_rejects_garbage() {
+        let (_, poll, _) = parse_args_from(&args(&["h", "--poll", "10"])).unwrap();
+        assert_eq!(poll, Some(10));
+        assert!(parse_args_from(&args(&["h", "--poll", "abc"])).is_err());
+        assert!(parse_args_from(&args(&["h", "--poll", "-5"])).is_err());
+        assert!(parse_args_from(&args(&["h", "--poll"])).is_err());
+    }
+
+    #[test]
+    fn host_flag_requires_a_value_and_rejects_flags_as_values() {
+        assert!(parse_args_from(&args(&["--host"])).is_err());
+        assert!(parse_args_from(&args(&["--host", "--poll"])).is_err());
+    }
+
+    #[test]
+    fn unknown_flags_are_rejected() {
+        let err = parse_args_from(&args(&["--bogus"])).unwrap_err();
+        assert!(err.contains("unknown flag `--bogus`"));
+    }
+
+    #[test]
+    fn headless_flag_parses_anywhere() {
+        let (_, _, headless) = parse_args_from(&args(&["--headless", "h"])).unwrap();
+        assert!(headless);
+        let (hosts, _, headless) = parse_args_from(&args(&["h", "--headless"])).unwrap();
+        assert!(headless);
+        assert_eq!(hosts, vec!["h"]);
+    }
+
+    #[test]
+    fn empty_args_mean_no_hosts() {
+        let (hosts, poll, headless) = parse_args_from(&[]).unwrap();
+        assert!(hosts.is_empty());
+        assert_eq!(poll, None);
+        assert!(!headless);
     }
 }

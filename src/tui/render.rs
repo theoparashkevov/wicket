@@ -612,3 +612,204 @@ fn render_help(f: &mut ratatui::Frame) {
     f.render_widget(Clear, area);
     f.render_widget(para, area);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::app::{test_app, test_entry, App, ViewMode};
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    /// render the whole UI at `w`x`h` and return the screen as text
+    fn draw(app: &mut App, w: u16, h: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| ui(f, app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn normal_view_lists_forwards_and_footer() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("dev-a", 8080), test_entry("dev-b", 3000)];
+        app.masters.insert("dev-a".into(), Health::Up);
+        app.masters.insert("dev-b".into(), Health::Degraded);
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("forwards · 2 active across 2 host(s) [normal]"));
+        assert!(s.contains("dev-a"));
+        assert!(s.contains(":8080"));
+        assert!(s.contains("->"));
+        assert!(s.contains(" q quit"));
+        assert!(s.contains("log [info]"));
+    }
+
+    #[test]
+    fn compact_view_hides_log_panel() {
+        let mut app = test_app();
+        app.view = ViewMode::Compact;
+        app.entries = vec![test_entry("dev-a", 8080)];
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("[compact]"));
+        assert!(!s.contains("log [info]"));
+    }
+
+    #[test]
+    fn conflicted_forward_shows_marker_and_hint_in_detailed_view() {
+        let mut app = test_app();
+        app.view = ViewMode::Detailed;
+        let mut e = test_entry("dev-a", 8080);
+        e.fwd.conflict = true;
+        e.fwd.error = Some("local port already in use".into());
+        app.entries = vec![e];
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains('✖'));
+        assert!(s.contains("port in use — a: retry on free port"));
+    }
+
+    #[test]
+    fn reverse_forward_is_tagged() {
+        let mut app = test_app();
+        let mut e = test_entry("dev-a", 9090);
+        e.fwd.reverse = true;
+        app.entries = vec![e];
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("⇤R"));
+        assert!(s.contains("<-"));
+    }
+
+    #[test]
+    fn drop_confirmation_replaces_footer() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("dev-a", 8080)];
+        app.confirm_drop = Some(("dev-a".into(), 8080));
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("drop"));
+        assert!(s.contains("dev-a:8080 ?"));
+        assert!(s.contains("confirm"));
+        assert!(!s.contains(" q quit")); // footer swapped for the prompt
+    }
+
+    #[test]
+    fn disconnect_prompt_shows_forward_count() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("dev-a", 80), test_entry("dev-a", 443)];
+        app.confirm_stop = Some("dev-a".into());
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("disconnect"));
+        assert!(s.contains("drop 2 forward(s)"));
+        assert!(s.contains("keep them"));
+    }
+
+    #[test]
+    fn filter_prompt_shows_typed_text() {
+        let mut app = test_app();
+        app.filter_input = Some("we".into());
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("filter"));
+        assert!(s.contains(" we"));
+    }
+
+    #[test]
+    fn askpass_popup_masks_input_and_shows_attempt() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.askpass = Some(("dev-a".into(), "Password:".into(), "secret".into(), tx, 2));
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("ssh — password / passphrase"));
+        assert!(s.contains("attempt 2/3"));
+        assert!(s.contains("●●●●●●"));
+        assert!(!s.contains("secret"));
+    }
+
+    #[test]
+    fn help_popup_lists_keybinds() {
+        let mut app = test_app();
+        app.show_help = true;
+        let s = draw(&mut app, 100, 40);
+        assert!(s.contains("keybinds — ? or Esc to close"));
+        assert!(s.contains("drop selected forward"));
+    }
+
+    #[test]
+    fn settings_panel_shows_rows_and_values() {
+        let mut app = test_app();
+        app.show_settings = true;
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("settings"));
+        assert!(s.contains("‹ normal ›"));
+        assert!(s.contains("‹ info ›"));
+        assert!(s.contains("notifications"));
+    }
+
+    #[test]
+    fn host_browser_lists_aliases_and_mux_state() {
+        let mut app = test_app();
+        app.show_hosts = true;
+        app.ssh_hosts = vec![crate::sshconfig::HostEntry {
+            alias: "dev-a".into(),
+            hostname: Some("10.0.0.5".into()),
+            user: Some("teo".into()),
+            port: Some(2222),
+            control_master: Some("auto".into()),
+            control_path: Some("/tmp/cm-%r@%h:%p".into()),
+            control_persist: Some("10m".into()),
+        }];
+        app.masters.insert("dev-a".into(), Health::Up);
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("ssh hosts · 1 in ~/.ssh/config · Enter connect/disconnect"));
+        assert!(s.contains("dev-a"));
+        assert!(s.contains("teo@10.0.0.5"));
+        assert!(s.contains(":2222"));
+        assert!(s.contains('⚡')); // multiplexed
+        assert!(s.contains("∞ 10m"));
+    }
+
+    #[test]
+    fn small_terminal_degrades_to_minimal_layout() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("dev-a", 8080)];
+        let s = draw(&mut app, 60, 20);
+        // compact rows only, no log panel even in normal view
+        assert!(s.contains("dev-a"));
+        assert!(!s.contains("log [info]"));
+    }
+
+    #[test]
+    fn flash_banner_renders_over_the_list() {
+        let mut app = test_app();
+        app.flash = Some((
+            "+ dev-a:8080 forwarded".into(),
+            ratatui::style::Color::Green,
+            std::time::Instant::now(),
+        ));
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("+ dev-a:8080 forwarded"));
+        // an expired flash is cleared instead of drawn
+        let mut app = test_app();
+        app.flash = Some((
+            "old news".into(),
+            ratatui::style::Color::Green,
+            std::time::Instant::now() - Duration::from_secs(10),
+        ));
+        let s = draw(&mut app, 100, 30);
+        assert!(!s.contains("old news"));
+        assert!(app.flash.is_none());
+    }
+
+    #[test]
+    fn footer_marks_paused_hosts() {
+        let mut app = test_app();
+        app.masters.insert("dev-a".into(), Health::Up);
+        app.paused.insert("dev-a".into(), true);
+        app.polls.insert("dev-a".into(), 5);
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("dev-a 5s ⏸"));
+    }
+}
