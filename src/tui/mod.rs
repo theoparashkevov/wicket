@@ -70,6 +70,7 @@ pub fn run(
             .unwrap_or(Level::Info),
         log_scroll: 0,
         confirm_drop: None,
+        confirm_stop: None,
         flash: None,
         log_height_override: None,
         show_help: false,

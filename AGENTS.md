@@ -94,10 +94,12 @@ watcher thread per host; the TUI routes commands by host).
 - `F2`/`Ctrl-s` opens the settings panel: view mode, log level,
   notifications (broadcast `Command::SetNotify` to all watchers),
   pause/resume all hosts
-- `s` toggles the `~/.ssh/config` host browser; `Enter` on a host starts
-  watching it live (spawns a watcher via the closure `main` passes to
-  `tui::run` — thread spawning stays in `main`). With no host given anywhere
-  (args/config), the TUI starts in the browser instead of exiting.
+- `s` toggles the `~/.ssh/config` host browser; `Enter` on a host connects
+  (spawns a watcher via the closure `main` passes to `tui::run` — thread
+  spawning stays in `main`) or, when already watched, disconnects after a
+  prompt (`y` also drops the host's forwards, `n` keeps them via
+  ControlPersist; the watcher exits on `Command::Stop`). With no host given
+  anywhere (args/config), the TUI starts in the browser instead of exiting.
 
 ## Operational notes
 
