@@ -51,6 +51,7 @@ pub fn run(
         }
     }
 
+    let cfg = crate::config::load();
     let mut app = App {
         entries: Vec::new(),
         masters: BTreeMap::new(),
@@ -76,7 +77,9 @@ pub fn run(
         show_help: false,
         show_settings: false,
         settings_sel: 0,
-        notify: crate::config::load().notify,
+        notify: cfg.notify,
+        askpass_max: crate::config::askpass_max(&cfg),
+        askpass_counts: BTreeMap::new(),
         show_hosts: start_in_browser,
         ssh_hosts: crate::sshconfig::parse(),
         term_height: 0,
@@ -147,10 +150,10 @@ pub fn run(
             // cancel pending prompts so blocked ssh processes fail fast;
             // unwind via break so the terminal is ALWAYS restored — a raw
             // alternate-screen shell looks exactly like a frozen app
-            if let Some((_, _, _, reply)) = app.askpass.take() {
+            if let Some((_, _, _, reply, _)) = app.askpass.take() {
                 let _ = reply.send(None);
             }
-            for (_, _, _, reply) in app.askpass_queue.drain(..) {
+            for (_, _, _, reply, _) in app.askpass_queue.drain(..) {
                 let _ = reply.send(None);
             }
             fatal = Some(e);

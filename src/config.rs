@@ -34,6 +34,21 @@ pub struct Config {
     /// glob of ~/.ssh/config Host aliases to also watch at startup
     /// (e.g. "dev-*"); composable with explicit hosts
     pub import: Option<String>,
+    /// max password/passphrase popup attempts per host before further
+    /// prompts are auto-cancelled (default 3, clamped to 1..=10)
+    pub askpass_max: Option<u32>,
+}
+
+/// default popup attempt limit when the config doesn't set one
+pub const ASKPASS_MAX_DEFAULT: u32 = 3;
+/// hard ceiling for the popup attempt limit
+pub const ASKPASS_MAX_CEILING: u32 = 10;
+
+/// effective popup attempt limit: config value clamped to 1..=10
+pub fn askpass_max(cfg: &Config) -> u32 {
+    cfg.askpass_max
+        .unwrap_or(ASKPASS_MAX_DEFAULT)
+        .clamp(1, ASKPASS_MAX_CEILING)
 }
 
 pub fn path() -> PathBuf {
@@ -219,6 +234,14 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
             "log_level" => cfg.log_level = Some(value.to_string()),
             "notify" => cfg.notify = matches!(value, "true" | "yes" | "1" | "on"),
             "import" => cfg.import = Some(value.to_string()),
+            "askpass_max" => match value.parse::<u32>() {
+                Ok(n) => cfg.askpass_max = Some(n),
+                Err(_) => eprintln!(
+                    "wicket: {}:{}: askpass_max expects a number, got `{value}` — skipping",
+                    src,
+                    lineno + 1
+                ),
+            },
             "include" | "exclude" => match parse_port_list(value) {
                 Ok(ports) => {
                     if key == "include" {
@@ -230,7 +253,7 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
                 Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1),
             },
             other => eprintln!(
-                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, notify) — skipping",
+                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, notify, import, askpass_max) — skipping",
                 src,
                 lineno + 1
             ),
@@ -298,6 +321,18 @@ fn parse_string_list(value: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{load_from_str, log_path, open_log_file, parse_port_list, parse_string_list};
+
+    #[test]
+    fn askpass_max_parses_defaults_and_clamps() {
+        let cfg = load_from_str("askpass_max = 5\n", "test");
+        assert_eq!(super::askpass_max(&cfg), 5);
+        let cfg = load_from_str("askpass_max = 99\n", "test");
+        assert_eq!(super::askpass_max(&cfg), 10); // ceiling
+        let cfg = load_from_str("askpass_max = 0\n", "test");
+        assert_eq!(super::askpass_max(&cfg), 1); // floor
+        let cfg = load_from_str("", "test");
+        assert_eq!(super::askpass_max(&cfg), 3); // default
+    }
 
     #[test]
     fn timestamp_is_local_time_not_utc() {

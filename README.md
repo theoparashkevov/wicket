@@ -71,6 +71,8 @@ log_level = "info" # debug | info | warn
 include = [3000, 8080]  # if set, forward ONLY these ports
 exclude = [5432]        # otherwise forward all except these (and sshd :22)
 notify = true           # desktop notification on forward add/drop (default off)
+askpass_max = 3         # password/passphrase popup attempts per host before
+                        # auto-cancelling (1-10, default 3)
 ```
 
 Unknown keys or malformed lines are skipped with a stderr warning.

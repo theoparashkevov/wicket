@@ -121,7 +121,10 @@ watcher thread per host; the TUI routes commands by host).
   bridge, requires OpenSSH ≥ 8.4 for `SSH_ASKPASS_REQUIRE=force`). Headless
   mode has no popup: prompts fail fast instead of hanging. The askpass bridge
   answers at most one prompt per host at a time (ssh retries collapse into a
-  single popup) and cancels excess prompts rather than stacking them.
+  single popup) and cancels excess prompts rather than stacking them. Prompts
+  are capped per host at `askpass_max` attempts (config, default 3, clamped
+  1–10; counted with a 2-minute quiet-spell reset) — the popup shows
+  "attempt N/max" and further prompts are auto-cancelled with a warn log.
 - Master connections use `StrictHostKeyChecking=accept-new`: unseen host
   keys are auto-saved; changed keys fail with a logged error. ssh must never
   prompt on /dev/tty — the TUI owns it, and an invisible prompt would eat
