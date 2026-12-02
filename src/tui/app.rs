@@ -30,6 +30,20 @@ pub(super) enum SortMode {
     PortGlobal,
 }
 
+/// which panel owns j/k and friends
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Focus {
+    Forwards,
+    Log,
+}
+
+/// which list the filter prompt (`/` / `f`) applies to
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FilterTarget {
+    Forwards,
+    Log,
+}
+
 impl SortMode {
     pub(super) fn next(self) -> Self {
         match self {
@@ -151,6 +165,19 @@ pub(super) struct App {
     pub(super) filter: Option<String>,
     /// in-progress filter text being typed at the prompt
     pub(super) filter_input: Option<String>,
+    /// which list the filter prompt applies to
+    pub(super) filter_target: FilterTarget,
+    /// substring filter on log messages; None = show all
+    pub(super) log_filter: Option<String>,
+    /// which panel owns j/k: the forwards list or the log
+    pub(super) focus: Focus,
+    /// selected line in the (filtered) log while the log is focused;
+    /// None = follow the tail
+    pub(super) log_cursor: Option<usize>,
+    /// full-text overlay for the selected log line
+    pub(super) show_log_detail: bool,
+    /// terminal width at last layout (with term_height, gates focus)
+    pub(super) term_width: u16,
     /// active ssh password/passphrase popup (swallows keys until answered)
     pub(super) askpass: Option<AskPassReq>,
     /// further prompts queued behind the active one
@@ -272,6 +299,25 @@ impl App {
             .selected()
             .and_then(|i| vis.get(i))
             .map(|&i| &self.entries[i])
+    }
+
+    /// indices into `log` passing the level and log filters, oldest first
+    pub(super) fn visible_log(&self) -> Vec<usize> {
+        (0..self.log.len())
+            .filter(|&i| {
+                let (l, _, m) = &self.log[i];
+                *l >= self.log_level
+                    && match &self.log_filter {
+                        None => true,
+                        Some(f) => m.to_lowercase().contains(&f.to_lowercase()),
+                    }
+            })
+            .collect()
+    }
+
+    /// is the log panel on screen (and therefore focusable)?
+    pub(super) fn log_visible(&self) -> bool {
+        self.term_width >= 80 && self.term_height >= 24 && effective_log_height(self) > 0
     }
 }
 
@@ -489,6 +535,7 @@ pub(super) fn test_app() -> App {
         show_hosts: false,
         ssh_hosts: Vec::new(),
         term_height: 0,
+        term_width: 0,
         mouse: None,
         resize_drag: false,
         last_click: None,
@@ -497,6 +544,11 @@ pub(super) fn test_app() -> App {
         sort: SortMode::Port,
         filter: None,
         filter_input: None,
+        filter_target: FilterTarget::Forwards,
+        log_filter: None,
+        focus: Focus::Forwards,
+        log_cursor: None,
+        show_log_detail: false,
         askpass: None,
         askpass_queue: VecDeque::new(),
         askpass_max: crate::config::ASKPASS_MAX_DEFAULT,
@@ -737,6 +789,23 @@ mod tests {
         handle_event(&mut app, Event::Snapshot("a".into(), vec![]), &mut None);
         handle_event(&mut app, Event::Snapshot("b".into(), vec![]), &mut None);
         assert_eq!(app.list_state.selected(), None);
+    }
+
+    #[test]
+    fn visible_log_filters_by_level_and_substring() {
+        let mut app = test_app();
+        app.log = vec![
+            (Level::Info, "t".into(), "forwarded :8080".into()),
+            (Level::Debug, "t".into(), "poll ok".into()),
+            (Level::Warn, "t".into(), "forward failed".into()),
+        ];
+        assert_eq!(app.visible_log(), vec![0, 2]); // debug hidden at info level
+        app.log_level = Level::Debug;
+        assert_eq!(app.visible_log(), vec![0, 1, 2]);
+        app.log_filter = Some("FORWARD".into()); // case-insensitive
+        assert_eq!(app.visible_log(), vec![0, 2]);
+        app.log_level = Level::Info;
+        assert_eq!(app.visible_log(), vec![0, 2]);
     }
 
     #[test]
