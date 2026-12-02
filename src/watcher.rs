@@ -22,6 +22,11 @@ pub struct Forward {
     pub since: Instant,
     /// set when the last add_forward attempt failed; row shows a warning
     pub error: Option<String>,
+    /// the failure was a local port conflict ("Address already in use");
+    /// not auto-retried — the user resolves it ('a' = alternate local port)
+    pub conflict: bool,
+    /// alternate local port chosen after a conflict (None = same as `port`)
+    pub alt_local: Option<u16>,
     /// total add attempts (1 = first try; >1 = retries after failures)
     pub attempts: u32,
     /// when the current error state began (None when healthy)
@@ -39,11 +44,21 @@ pub struct Forward {
 }
 
 impl Forward {
+    /// the local port actually bound (alternate after a conflict)
+    pub fn local_port(&self) -> u16 {
+        self.alt_local.unwrap_or(self.port)
+    }
+
     /// the `-L`/`-R` spec for ssh: `[bind:]local:remote-host:remote`
     pub fn spec(&self) -> String {
         match &self.raw_spec {
             Some(s) => s.clone(),
-            None => format!("{}:{}:127.0.0.1:{}", self.bind, self.port, self.remote),
+            None => format!(
+                "{}:{}:127.0.0.1:{}",
+                self.bind,
+                self.local_port(),
+                self.remote
+            ),
         }
     }
 }
@@ -141,6 +156,8 @@ pub enum Command {
     RestartMaster(String),
     Drop(String, u16),
     TogglePause(String),
+    /// retry a port-conflicted forward on a free alternate local port
+    RetryAlt(String, u16),
     /// set desktop notifications on/off; no target — the TUI broadcasts to
     /// every host's channel and each watcher applies its own copy
     SetNotify(bool),
@@ -148,6 +165,19 @@ pub enum Command {
 
 /// how long to wait before retrying a failed forward
 const RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// does this ssh stderr mean the local port is already bound?
+fn is_port_conflict(stderr: &str) -> bool {
+    stderr.to_lowercase().contains("already in use")
+}
+
+/// first locally bindable port in `remote_port+1..=remote_port+99`
+/// (best-effort probe; ssh does the real bind)
+fn pick_free_port(bind: &str, remote_port: u16) -> Option<u16> {
+    (1..100u16)
+        .filter_map(|off| remote_port.checked_add(off))
+        .find(|p| std::net::TcpListener::bind((bind, *p)).is_ok())
+}
 
 /// initial delay between failed master restarts; doubles per failure
 const MASTER_RETRY_MIN: Duration = Duration::from_secs(5);
@@ -491,10 +521,11 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 ));
 
                 let registered: Vec<u16> = lp.registry.keys().copied().collect();
+                // conflicted ports wait for the user instead of hot-retrying
                 let errored: Vec<u16> = lp
                     .registry
                     .values()
-                    .filter(|f| f.error.is_some())
+                    .filter(|f| f.error.is_some() && !f.conflict)
                     .map(|f| f.port)
                     .collect();
                 let (candidates, gone) = diff_ports(&registered, &errored, &ports);
@@ -517,6 +548,8 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         // (drop then rediscovery) starts a fresh clock
                         since: prev.map_or_else(Instant::now, |f| f.since),
                         error: None,
+                        conflict: false,
+                        alt_local: prev.and_then(|f| f.alt_local),
                         attempts: prev.map_or(1, |f| f.attempts + 1),
                         error_since: None,
                         last_error: prev.and_then(|f| f.last_error),
@@ -524,61 +557,84 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         raw_spec: None,
                         conns: None,
                     };
-                    if ssh.add_forward(&fwd.spec()) {
-                        let recovered = prev.and_then(|f| f.error_since).map(|t| t.elapsed());
-                        let _ = tx.send(Event::Log(
-                            host.clone(),
-                            Level::Info,
-                            format!(
-                                "forwarded   :{p}   ({}:{p} -> {}:{})",
-                                fwd.bind, ssh.host, fwd.remote
-                            ),
-                        ));
-                        lp.registry.insert(
-                            p,
-                            Forward {
-                                last_error: recovered.or(fwd.last_error),
-                                ..fwd
-                            },
-                        );
-                        if settings.notify {
-                            crate::ssh::notify(
-                                &format!("wicket: {host}"),
-                                &format!("port {p} forwarded (-> {}:{})", ssh.host, fwd.remote),
-                            );
-                        }
-                        changed = true;
-                    } else {
-                        let first = !lp.registry.contains_key(&p);
-                        lp.registry.insert(
-                            p,
-                            Forward {
-                                error: Some("add_forward failed".into()),
-                                // keep the original error start across retries
-                                // so last_error measures the whole episode
-                                error_since: prev
-                                    .and_then(|f| f.error_since)
-                                    .or(Some(Instant::now())),
-                                ..fwd
-                            },
-                        );
-                        if first {
+                    match ssh.add_forward(&fwd.spec()) {
+                        Ok(()) => {
+                            let recovered = prev.and_then(|f| f.error_since).map(|t| t.elapsed());
                             let _ = tx.send(Event::Log(
                                 host.clone(),
-                                Level::Warn,
+                                Level::Info,
                                 format!(
-                                    "⚠ :{p}   forward failed — retrying every {}s",
-                                    RETRY_AFTER.as_secs()
+                                    "forwarded   :{p}   ({}:{} -> {}:{})",
+                                    fwd.bind,
+                                    fwd.local_port(),
+                                    ssh.host,
+                                    fwd.remote
                                 ),
                             ));
-                        } else {
-                            let _ = tx.send(Event::Log(
-                                host.clone(),
-                                Level::Debug,
-                                format!("⚠ :{p}   forward retry failed"),
-                            ));
+                            lp.registry.insert(
+                                p,
+                                Forward {
+                                    last_error: recovered.or(fwd.last_error),
+                                    ..fwd
+                                },
+                            );
+                            if settings.notify {
+                                crate::ssh::notify(
+                                    &format!("wicket: {host}"),
+                                    &format!("port {p} forwarded (-> {}:{})", ssh.host, fwd.remote),
+                                );
+                            }
+                            changed = true;
                         }
-                        changed = true;
+                        Err(err) => {
+                            let conflict = is_port_conflict(&err);
+                            let newly_conflicted = conflict && !prev.is_some_and(|f| f.conflict);
+                            let first = !lp.registry.contains_key(&p);
+                            lp.registry.insert(
+                                p,
+                                Forward {
+                                    error: Some(if conflict {
+                                        "local port already in use".into()
+                                    } else {
+                                        "add_forward failed".into()
+                                    }),
+                                    conflict,
+                                    // keep the original error start across retries
+                                    // so last_error measures the whole episode
+                                    error_since: prev
+                                        .and_then(|f| f.error_since)
+                                        .or(Some(Instant::now())),
+                                    ..fwd
+                                },
+                            );
+                            if newly_conflicted {
+                                let _ = tx.send(Event::Log(
+                                    host.clone(),
+                                    Level::Warn,
+                                    format!(
+                                        "⚠ :{p}   local port already in use — 'a' retries on a free port, 'd' drops"
+                                    ),
+                                ));
+                            } else if conflict {
+                                // already reported; stay quiet
+                            } else if first {
+                                let _ = tx.send(Event::Log(
+                                    host.clone(),
+                                    Level::Warn,
+                                    format!(
+                                        "⚠ :{p}   forward failed — retrying every {}s",
+                                        RETRY_AFTER.as_secs()
+                                    ),
+                                ));
+                            } else {
+                                let _ = tx.send(Event::Log(
+                                    host.clone(),
+                                    Level::Debug,
+                                    format!("⚠ :{p}   forward retry failed"),
+                                ));
+                            }
+                            changed = true;
+                        }
                     }
                 }
 
@@ -652,6 +708,8 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             bind: l.bind,
                             since: Instant::now(),
                             error: None,
+                            conflict: false,
+                            alt_local: None,
                             attempts: 1,
                             error_since: None,
                             last_error: None,
@@ -698,7 +756,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
             if let Some(counts) = crate::ssh::local_conn_counts() {
                 let mut changed = false;
                 for fwd in lp.registry.values_mut() {
-                    let n = counts.get(&fwd.port).copied().unwrap_or(0);
+                    let n = counts.get(&fwd.local_port()).copied().unwrap_or(0);
                     if fwd.conns != Some(n) {
                         fwd.conns = Some(n);
                         changed = true;
@@ -788,6 +846,66 @@ fn process_command(
                     ));
                 }
             }
+        }
+        Command::RetryAlt(target, port) => {
+            if target != *host {
+                return;
+            }
+            let Some(prev) = lp.registry.get(&port) else {
+                return;
+            };
+            if !prev.conflict {
+                return;
+            }
+            let Some(alt) = pick_free_port(&prev.bind, port) else {
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Warn,
+                    format!("⚠ :{port}   no free local port found near :{port}"),
+                ));
+                return;
+            };
+            let mut fwd = prev.clone();
+            fwd.alt_local = Some(alt);
+            fwd.attempts += 1;
+            match ssh.add_forward(&fwd.spec()) {
+                Ok(()) => {
+                    let recovered = fwd.error_since.map(|t| t.elapsed());
+                    fwd.error = None;
+                    fwd.conflict = false;
+                    fwd.error_since = None;
+                    fwd.last_error = recovered.or(fwd.last_error);
+                    let _ = tx.send(Event::Log(
+                        host.clone(),
+                        Level::Info,
+                        format!("forwarded   :{port}   (on alternate local port {alt})"),
+                    ));
+                    if settings.notify {
+                        crate::ssh::notify(
+                            &format!("wicket: {host}"),
+                            &format!("port {port} forwarded on local port {alt}"),
+                        );
+                    }
+                }
+                Err(err) => {
+                    fwd.conflict = is_port_conflict(&err);
+                    fwd.error = Some(if fwd.conflict {
+                        format!("local port {alt} also in use")
+                    } else {
+                        "add_forward failed".into()
+                    });
+                    let _ = tx.send(Event::Log(
+                        host.clone(),
+                        Level::Warn,
+                        format!("⚠ :{port}   alternate port {alt} failed: {err}"),
+                    ));
+                }
+            }
+            lp.registry.insert(port, fwd);
+            let _ = tx.send(Event::Snapshot(
+                host.clone(),
+                snapshot(&lp.registry, &lp.rev),
+            ));
         }
         Command::Drop(target, port) => {
             if target != *host {
@@ -1149,6 +1267,49 @@ exit 0
 
         std::env::set_var("PATH", old_path);
         std::env::remove_var("FAKE_SSH_STATE");
+    }
+
+    #[test]
+    fn port_conflict_detection() {
+        assert!(is_port_conflict(
+            "bind [127.0.0.1]:8080: Address already in use"
+        ));
+        assert!(is_port_conflict("ADDRESS ALREADY IN USE"));
+        assert!(!is_port_conflict("Connection refused"));
+        assert!(!is_port_conflict(""));
+    }
+
+    #[test]
+    fn pick_free_port_skips_bound_ports() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let p = held.local_addr().unwrap().port();
+        let alt = pick_free_port("127.0.0.1", p).expect("a free port nearby");
+        assert_ne!(alt, p);
+        assert!(alt > p && alt < p.saturating_add(100));
+        drop(held);
+    }
+
+    #[test]
+    fn spec_uses_alternate_local_port() {
+        let mut f = Forward {
+            port: 8080,
+            remote: 8080,
+            bind: "127.0.0.1".into(),
+            since: Instant::now(),
+            error: Some("local port already in use".into()),
+            conflict: true,
+            alt_local: None,
+            attempts: 1,
+            error_since: None,
+            last_error: None,
+            reverse: false,
+            conns: None,
+            raw_spec: None,
+        };
+        assert_eq!(f.spec(), "127.0.0.1:8080:127.0.0.1:8080");
+        f.alt_local = Some(8081);
+        assert_eq!(f.local_port(), 8081);
+        assert_eq!(f.spec(), "127.0.0.1:8081:127.0.0.1:8080");
     }
 
     fn wait_for_snapshot(rx: &std::sync::mpsc::Receiver<Event>, wait: Duration) -> Vec<Forward> {

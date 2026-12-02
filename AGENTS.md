@@ -78,9 +78,10 @@ watcher thread per host; the TUI routes commands by host).
 
 ## TUI keybinds
 
-- `q` quit · `↑↓`/`jk` select · `d` drop forward · `m` restart selected
-  host's master · `p` pause selected host · `c`/`y` copy selected forward's
-  `ssh -L` command to clipboard
+- `q` quit · `↑↓`/`jk` select · `d` drop forward · `a` retry a
+  port-conflicted forward on a free alternate local port · `m` restart
+  selected host's master · `p` pause selected host · `c`/`y` copy selected
+  forward's `ssh -L` command to clipboard
 - `v`/`Tab` next view mode, `V`/`Shift-Tab` previous (compact / normal /
   detailed — detailed enlarges the log and hides nothing; compact hides it)
 - `+`/`-` raise/lower log verbosity (debug / info / warn)

@@ -472,6 +472,8 @@ pub(super) fn test_entry(host: &str, port: u16) -> Entry {
             bind: "127.0.0.1".to_string(),
             since: Instant::now(),
             error: None,
+            conflict: false,
+            alt_local: None,
             attempts: 1,
             error_since: None,
             last_error: None,
