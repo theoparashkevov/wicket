@@ -136,6 +136,8 @@ pub(super) struct App {
     pub(super) mouse: Option<(u16, u16)>,
     /// true while the log-border resize drag is active
     pub(super) resize_drag: bool,
+    /// last left-click on a list row (index, when) — double-click drops
+    pub(super) last_click: Option<(usize, Instant)>,
     /// main list panel geometry at last render (for mouse hit-testing)
     pub(super) list_area: ratatui::layout::Rect,
     /// log panel geometry at last render (for mouse hit-testing)
@@ -452,6 +454,7 @@ pub(super) fn test_app() -> App {
         term_height: 0,
         mouse: None,
         resize_drag: false,
+        last_click: None,
         list_area: ratatui::layout::Rect::default(),
         log_area: ratatui::layout::Rect::default(),
         sort: SortMode::Port,

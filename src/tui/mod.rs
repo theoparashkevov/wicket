@@ -81,6 +81,7 @@ pub fn run(
         term_height: 0,
         mouse: None,
         resize_drag: false,
+        last_click: None,
         list_area: ratatui::layout::Rect::default(),
         log_area: ratatui::layout::Rect::default(),
         sort: SortMode::Port,

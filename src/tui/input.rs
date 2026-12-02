@@ -10,7 +10,26 @@ use crossterm::event::{
 use ratatui::style::Color;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// max delay between two clicks on the same row to count as a double-click
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// shared by the 'd' key and mouse double-click: ask to drop the selected
+/// forward (reverse forwards are external and only get a flash)
+fn request_drop(app: &mut App) {
+    if let Some(e) = app.selected_entry() {
+        if e.fwd.reverse {
+            app.flash = Some((
+                "reverse forwards are external — not owned by wicket".into(),
+                Color::Yellow,
+                Instant::now(),
+            ));
+        } else {
+            app.confirm_drop = Some((e.host.clone(), e.fwd.port));
+        }
+    }
+}
 
 pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) {
     // askpass popup swallows all clicks
@@ -40,12 +59,24 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) {
         app.resize_drag = false;
     }
     match m.kind {
-        // click to select in whichever list is showing
+        // click to select in whichever list is showing; a double-click on
+        // the same row asks to drop the forward (same flow as 'd')
         MouseEventKind::Down(MouseButton::Left) if in_rect(app.list_area) => {
             let row = (m.row - app.list_area.y - 1) as usize; // border row
             let len = app.active_list_len();
             if row < len {
                 app.list_state.select(Some(row));
+                let now = Instant::now();
+                let double = !app.show_hosts
+                    && app
+                        .last_click
+                        .is_some_and(|(r, t)| r == row && now.duration_since(t) < DOUBLE_CLICK);
+                // a recognized double-click resets the timer so a third
+                // click doesn't chain into another drop prompt
+                app.last_click = if double { None } else { Some((row, now)) };
+                if double {
+                    request_drop(app);
+                }
             }
         }
         MouseEventKind::ScrollUp if in_rect(app.log_area) => {
@@ -268,19 +299,7 @@ pub(super) fn handle_key(
                 app.list_state.select(Some(i));
             }
         }
-        KeyCode::Char('d') => {
-            if let Some(e) = app.selected_entry() {
-                if e.fwd.reverse {
-                    app.flash = Some((
-                        "reverse forwards are external — not owned by wicket".into(),
-                        Color::Yellow,
-                        Instant::now(),
-                    ));
-                } else {
-                    app.confirm_drop = Some((e.host.clone(), e.fwd.port));
-                }
-            }
-        }
+        KeyCode::Char('d') => request_drop(app),
         KeyCode::Char('c') | KeyCode::Char('y') => {
             if let Some(e) = app.selected_entry() {
                 let flag = if e.fwd.reverse { "-R" } else { "-L" };
@@ -754,6 +773,80 @@ mod tests {
         assert_eq!(app.list_state.selected(), None);
         handle_mouse(&mut app, click(2)); // index 1
         assert_eq!(app.list_state.selected(), Some(1));
+    }
+
+    #[test]
+    fn double_click_on_row_asks_to_drop() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 80), test_entry("a", 443)];
+        app.list_area = ratatui::layout::Rect::new(0, 0, 80, 10);
+        let click = |app: &mut App, row| {
+            handle_mouse(
+                app,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+        };
+        click(&mut app, 2); // single click: select only
+        assert_eq!(app.list_state.selected(), Some(1));
+        assert!(app.confirm_drop.is_none());
+        click(&mut app, 2); // quick second click on the same row
+        assert_eq!(app.confirm_drop, Some(("a".into(), 443)));
+        // a third click must not chain into another prompt
+        app.confirm_drop = None;
+        click(&mut app, 2);
+        assert!(app.confirm_drop.is_none());
+    }
+
+    #[test]
+    fn slow_second_click_is_not_a_double_click() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 80)];
+        app.list_area = ratatui::layout::Rect::new(0, 0, 80, 10);
+        app.last_click = Some((0, Instant::now() - DOUBLE_CLICK * 2));
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(app.confirm_drop.is_none());
+        assert!(app.last_click.is_some()); // re-armed as a fresh single click
+    }
+
+    #[test]
+    fn double_click_in_host_browser_does_not_drop() {
+        let mut app = test_app();
+        app.show_hosts = true;
+        app.ssh_hosts = vec![crate::sshconfig::HostEntry {
+            alias: "dev".into(),
+            hostname: None,
+            user: None,
+            port: None,
+            control_master: None,
+            control_path: None,
+            control_persist: None,
+        }];
+        app.list_area = ratatui::layout::Rect::new(0, 0, 80, 10);
+        for _ in 0..2 {
+            handle_mouse(
+                &mut app,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+        }
+        assert!(app.confirm_drop.is_none());
     }
 
     #[test]
