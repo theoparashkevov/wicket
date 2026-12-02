@@ -27,7 +27,11 @@ sed -i "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
 cargo build --release
 cargo test --release
 git add Cargo.toml Cargo.lock
-git commit -m "chore: release $TAG"
+# first release: Cargo.toml may already carry the target version — only
+# commit when the bump actually changed something
+if ! git diff --cached --quiet; then
+    git commit -m "chore: release $TAG"
+fi
 git push origin main
 
 git tag -a "$TAG" -m "wicket $TAG"
