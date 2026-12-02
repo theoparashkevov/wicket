@@ -337,8 +337,8 @@ impl App {
             || !self.pending.is_empty()
             || !self.pending_master.is_empty()
             || self.masters.values().any(|h| *h == Health::Down)
-            // a watched host with no health state yet is still connecting
-            || self.masters.is_empty() && !self.entries.is_empty()
+            // a host with metadata but no health state yet is connecting
+            || self.polls.keys().any(|h| !self.masters.contains_key(h))
     }
 }
 
