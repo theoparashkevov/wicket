@@ -446,6 +446,7 @@ const HELP_ROWS: &[(&str, &str)] = &[
         "resize the log panel (border glows yellow, green while dragging)",
     ),
     ("click / wheel", "select + scroll the list and log"),
+    ("double-click", "drop the clicked forward (asks y/n)"),
     ("s", "toggle the ~/.ssh/config host browser"),
     ("S", "cycle sort order (host/port → age → port)"),
     ("/ or f", "filter forwards (host/port/substring)"),
