@@ -2,7 +2,7 @@
 //! help / settings / askpass popups.
 
 use super::app::{
-    effective_log_height, fmt_elapsed, resize_hover, App, SortMode, ViewMode, ACCENT, MUTED,
+    effective_log_height, fmt_elapsed, resize_hover, App, Focus, SortMode, ViewMode, ACCENT, MUTED,
 };
 use crate::watcher::{Health, Level};
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -25,6 +25,7 @@ pub(super) fn level_color(level: Level) -> Color {
 
 pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     app.term_height = f.area().height;
+    app.term_width = f.area().width;
     let area = f.area();
     // small-terminal degradation: below ~80x24 drop to a minimal layout —
     // full-width list, tiny log, no side-by-side anything
@@ -191,12 +192,17 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         title
     };
 
+    let list_border = if app.focus == Focus::Log && show_log {
+        MUTED
+    } else {
+        ACCENT
+    };
     let list = List::new(items)
         .block(
             Block::default()
                 .title(title)
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(ACCENT)),
+                .border_style(Style::default().fg(list_border)),
         )
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
         .highlight_symbol("  ");
@@ -228,35 +234,65 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     }
 
     if show_log {
-        let visible: Vec<Line> = app
-            .log
+        let vis_idx = app.visible_log();
+        let cursor = if app.focus == Focus::Log {
+            app.log_cursor
+                .map(|c| c.min(vis_idx.len().saturating_sub(1)))
+        } else {
+            None
+        };
+        let visible: Vec<Line> = vis_idx
             .iter()
-            .filter(|(l, _, _)| *l >= app.log_level)
-            .map(|(l, t, m)| {
-                Line::from(vec![
+            .enumerate()
+            .map(|(row, &i)| {
+                let (l, t, m) = &app.log[i];
+                let line = Line::from(vec![
                     Span::styled(
                         format!("{t} {:<5} ", format!("{l:?}").to_lowercase()),
                         Style::default().fg(level_color(*l)),
                     ),
                     Span::raw(m),
-                ])
+                ]);
+                if cursor == Some(row) {
+                    line.style(Style::default().add_modifier(Modifier::REVERSED))
+                } else {
+                    line
+                }
             })
             .collect();
         let inner_height = chunks[1].height.saturating_sub(2) as usize;
         let max_scroll = visible.len().saturating_sub(inner_height) as u16;
         app.log_scroll = app.log_scroll.min(max_scroll);
+        // keep the cursor line inside the viewport
+        if let Some(c) = cursor {
+            let h = inner_height.max(1);
+            let top = (max_scroll - app.log_scroll) as usize;
+            if c < top {
+                app.log_scroll = max_scroll.saturating_sub(c as u16);
+            } else if c >= top + h {
+                app.log_scroll = max_scroll.saturating_sub((c + 1 - h) as u16);
+            }
+        }
         let scrolled = app.log_scroll > 0;
         let mut title = format!(
             " log [{}]{} ",
             format!("{:?}", app.log_level).to_lowercase(),
             if scrolled { " · scrolled" } else { "" }
         );
+        if let Some(c) = cursor {
+            title.push_str(&format!("· line {}/{} ", c + 1, visible.len()));
+        }
+        if let Some(flt) = &app.log_filter {
+            title.push_str(&format!("⌕\"{flt}\" "));
+        }
         let border_color = if app.resize_drag {
             title.push_str("⇕ resize ");
             Color::Green
         } else if resize_hover(app) {
             title.push_str("⇕ drag ");
             Color::Yellow
+        } else if app.focus == Focus::Log {
+            ACCENT
         } else {
             MUTED
         };
@@ -370,6 +406,8 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         Span::raw("master · "),
         Span::styled(" p ", Style::default().fg(ACCENT)),
         Span::raw("pause · "),
+        Span::styled(" Tab ", Style::default().fg(ACCENT)),
+        Span::raw("focus · "),
         Span::styled(" v ", Style::default().fg(ACCENT)),
         Span::raw("view · "),
         Span::styled(" / ", Style::default().fg(ACCENT)),
@@ -389,6 +427,15 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     if app.show_settings {
         render_settings(f, app);
     }
+    if app.show_log_detail {
+        if let Some(c) = app.log_cursor {
+            let vis = app.visible_log();
+            if let Some(&i) = vis.get(c) {
+                let (l, t, m) = app.log[i].clone();
+                render_log_detail(f, l, &t, &m);
+            }
+        }
+    }
     if let Some((host, prompt, input, _, attempt)) = &app.askpass {
         render_askpass(
             f,
@@ -403,6 +450,46 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// full-text view of one log line: timestamp, level, wrapped message
+fn render_log_detail(f: &mut ratatui::Frame, level: Level, time: &str, msg: &str) {
+    use ratatui::layout::{Alignment, Rect};
+    use ratatui::widgets::{Clear, Wrap};
+
+    let width = 70u16.min(f.area().width.saturating_sub(4));
+    let height = 12u16.min(f.area().height.saturating_sub(2));
+    let area = Rect {
+        x: f.area().width.saturating_sub(width) / 2,
+        y: f.area().height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(" time  ", Style::default().fg(Color::Black).bg(ACCENT)),
+            Span::raw(format!(" {time}")),
+        ]),
+        Line::from(vec![
+            Span::styled(" level ", Style::default().fg(Color::Black).bg(ACCENT)),
+            Span::styled(
+                format!(" {}", level.label()),
+                Style::default().fg(level_color(level)),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(msg.to_string()),
+    ];
+    let block = Block::default()
+        .title(" log line — Esc closes ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    let para = Paragraph::new(lines)
+        .block(block)
+        .alignment(Alignment::Left)
+        .wrap(Wrap { trim: false });
+    f.render_widget(Clear, area);
+    f.render_widget(para, area);
+}
+
 fn render_askpass(
     f: &mut ratatui::Frame,
     host: &str,
@@ -479,8 +566,21 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ("c or y", "copy selected forward's ssh -L/-R command"),
     ("m", "restart selected host's master connection"),
     ("p", "pause/resume polling the selected host"),
-    ("v / Tab", "next view mode (compact → normal → detailed)"),
-    ("V / Shift-Tab", "previous view mode"),
+    (
+        "Tab / Shift-Tab",
+        "switch focus between the list and the log",
+    ),
+    (
+        "v / V",
+        "next / previous view mode (compact → normal → detailed)",
+    ),
+    ("j/k (log focused)", "move the log cursor"),
+    (
+        "Enter (log focused)",
+        "open the full log line in an overlay",
+    ),
+    ("y (log focused)", "copy the selected log line"),
+    ("/ (log focused)", "filter log messages"),
     ("+ / -", "raise/lower log verbosity (debug/info/warn)"),
     ("PgUp/PgDown", "scroll the log"),
     ("g / G", "jump to oldest/newest log line"),
@@ -801,6 +901,28 @@ mod tests {
         let s = draw(&mut app, 100, 30);
         assert!(!s.contains("old news"));
         assert!(app.flash.is_none());
+    }
+
+    #[test]
+    fn focused_log_shows_cursor_position_and_detail_overlay() {
+        use super::super::app::Focus;
+        let mut app = test_app();
+        app.term_width = 100;
+        app.term_height = 30;
+        app.log = vec![
+            (Level::Info, "10:00:00".into(), "first".into()),
+            (Level::Warn, "10:00:01".into(), "second".into()),
+        ];
+        app.focus = Focus::Log;
+        app.log_cursor = Some(1);
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("· line 2/2"));
+        // detail overlay shows the full line
+        app.show_log_detail = true;
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("log line — Esc closes"));
+        assert!(s.contains("10:00:01"));
+        assert!(s.contains("second"));
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Keyboard and mouse handling: folds crossterm events into `App` state
 //! and watcher `Command`s. Returns whether the UI loop should quit.
 
-use super::app::{effective_log_height, in_resize_grab_zone, set_log_height_at, App, MUTED};
+use super::app::{
+    effective_log_height, in_resize_grab_zone, set_log_height_at, App, FilterTarget, Focus, MUTED,
+};
 use super::render::SETTINGS_ROWS;
 use crate::watcher::{Command, Level};
 use crossterm::event::{
@@ -171,6 +173,12 @@ pub(super) fn handle_key(
                 app.show_help = false;
             }
         }
+        // the log-line detail overlay swallows keys until closed
+        _ if app.show_log_detail => {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
+                app.show_log_detail = false;
+            }
+        }
         KeyCode::Char('q') => {
             // cancel any pending prompts so ssh fails fast
             if let Some((_, _, _, reply, _)) = app.askpass.take() {
@@ -188,10 +196,28 @@ pub(super) fn handle_key(
         KeyCode::Char('?') => app.show_help = true,
         KeyCode::Char('s') => app.show_hosts = !app.show_hosts,
         KeyCode::Char('S') => app.sort = app.sort.next(),
-        KeyCode::Char('/') if !app.show_hosts => app.filter_input = Some(String::new()),
+        KeyCode::Char('/') if !app.show_hosts => {
+            app.filter_target = if app.focus == Focus::Log {
+                FilterTarget::Log
+            } else {
+                FilterTarget::Forwards
+            };
+            app.filter_input = Some(String::new());
+        }
         KeyCode::Char('f') if !app.show_hosts => {
             // quick re-open with the current filter for editing
-            app.filter_input = Some(app.filter.clone().unwrap_or_default());
+            app.filter_target = if app.focus == Focus::Log {
+                FilterTarget::Log
+            } else {
+                FilterTarget::Forwards
+            };
+            app.filter_input = Some(
+                match app.filter_target {
+                    FilterTarget::Forwards => app.filter.clone(),
+                    FilterTarget::Log => app.log_filter.clone(),
+                }
+                .unwrap_or_default(),
+            );
         }
         KeyCode::Enter if app.show_hosts => {
             if let Some(i) = app.list_state.selected() {
@@ -220,6 +246,9 @@ pub(super) fn handle_key(
                 }
             }
         }
+        KeyCode::Enter if app.focus == Focus::Log && app.log_cursor.is_some() => {
+            app.show_log_detail = true;
+        }
         KeyCode::Char('[') => {
             let cur = effective_log_height(app);
             if cur > 3 {
@@ -234,11 +263,13 @@ pub(super) fn handle_key(
             }
         }
         KeyCode::Esc => {
-            if app.filter.is_some() || app.filter_input.is_some() {
+            if app.filter.is_some() || app.log_filter.is_some() || app.filter_input.is_some() {
                 app.filter = None;
+                app.log_filter = None;
                 app.filter_input = None;
             } else {
                 app.log_height_override = None;
+                app.log_cursor = None;
                 app.confirm_drop = None;
                 app.confirm_stop = None;
                 app.show_help = false;
@@ -267,16 +298,26 @@ pub(super) fn handle_key(
         // filter prompt swallows keys until Enter/Esc
         _ if app.filter_input.is_some() => match key.code {
             KeyCode::Enter => {
-                app.filter = app
+                let text = app
                     .filter_input
                     .take()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                app.list_state.select(if app.active_list_len() == 0 {
-                    None
-                } else {
-                    Some(0)
-                });
+                match app.filter_target {
+                    FilterTarget::Forwards => {
+                        app.filter = text;
+                        app.list_state.select(if app.active_list_len() == 0 {
+                            None
+                        } else {
+                            Some(0)
+                        });
+                    }
+                    FilterTarget::Log => {
+                        app.log_filter = text;
+                        app.log_cursor = None;
+                        app.log_scroll = 0;
+                    }
+                }
             }
             KeyCode::Esc => {
                 app.filter_input = None;
@@ -294,25 +335,59 @@ pub(super) fn handle_key(
             _ => {}
         },
         KeyCode::Down | KeyCode::Char('j') => {
-            let len = app.active_list_len();
-            if len > 0 {
-                let i = app
-                    .list_state
-                    .selected()
-                    .map_or(0, |i| (i + 1).min(len - 1));
-                app.list_state.select(Some(i));
+            if app.focus == Focus::Log {
+                let n = app.visible_log().len();
+                if n > 0 {
+                    let c = app.log_cursor.unwrap_or(n - 1);
+                    app.log_cursor = Some((c + 1).min(n - 1));
+                }
+            } else {
+                let len = app.active_list_len();
+                if len > 0 {
+                    let i = app
+                        .list_state
+                        .selected()
+                        .map_or(0, |i| (i + 1).min(len - 1));
+                    app.list_state.select(Some(i));
+                }
             }
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            let len = app.active_list_len();
-            if len > 0 {
-                let i = app.list_state.selected().map_or(0, |i| i.saturating_sub(1));
-                app.list_state.select(Some(i));
+            if app.focus == Focus::Log {
+                let n = app.visible_log().len();
+                if n > 0 {
+                    let c = app.log_cursor.unwrap_or(n - 1);
+                    app.log_cursor = Some(c.saturating_sub(1));
+                }
+            } else {
+                let len = app.active_list_len();
+                if len > 0 {
+                    let i = app.list_state.selected().map_or(0, |i| i.saturating_sub(1));
+                    app.list_state.select(Some(i));
+                }
             }
         }
         KeyCode::Char('d') => request_drop(app),
         KeyCode::Char('c') | KeyCode::Char('y') => {
-            if let Some(e) = app.selected_entry() {
+            if app.focus == Focus::Log {
+                let text = app
+                    .log_cursor
+                    .and_then(|c| app.visible_log().get(c).map(|&i| app.log[i].2.clone()));
+                if let Some(text) = text {
+                    match crate::clipboard::copy_to_clipboard(&text) {
+                        Ok(()) => app.log.push((
+                            Level::Info,
+                            super::app::fmt_time(),
+                            "copied log line to clipboard".into(),
+                        )),
+                        Err(e) => app.log.push((
+                            Level::Warn,
+                            super::app::fmt_time(),
+                            format!("clipboard: {e}"),
+                        )),
+                    }
+                }
+            } else if let Some(e) = app.selected_entry() {
                 let flag = if e.fwd.reverse { "-R" } else { "-L" };
                 let cmd = format!("ssh {flag} {} {}", e.fwd.spec(), e.host);
                 match crate::clipboard::copy_to_clipboard(&cmd) {
@@ -358,11 +433,32 @@ pub(super) fn handle_key(
                 let _ = tx.get(&host).map(|s| s.send(Command::TogglePause(host)));
             }
         }
-        KeyCode::Tab | KeyCode::Char('v') => {
-            app.view = app.view.next();
+        KeyCode::Tab | KeyCode::BackTab => {
+            // shift focus between the forwards list and the log panel;
+            // only meaningful while the log is on screen
+            if app.log_visible() {
+                app.focus = match app.focus {
+                    super::app::Focus::Forwards => super::app::Focus::Log,
+                    super::app::Focus::Log => super::app::Focus::Forwards,
+                };
+                if app.focus == super::app::Focus::Forwards {
+                    app.log_cursor = None;
+                }
+            }
         }
-        KeyCode::BackTab | KeyCode::Char('V') => {
+        KeyCode::Char('v') => {
+            app.view = app.view.next();
+            if !app.log_visible() {
+                app.focus = super::app::Focus::Forwards;
+                app.log_cursor = None;
+            }
+        }
+        KeyCode::Char('V') => {
             app.view = app.view.prev();
+            if !app.log_visible() {
+                app.focus = super::app::Focus::Forwards;
+                app.log_cursor = None;
+            }
         }
         KeyCode::Char('+') | KeyCode::Char('=') => {
             app.log_level = match app.log_level {
@@ -386,9 +482,13 @@ pub(super) fn handle_key(
         }
         KeyCode::Char('g') => {
             app.log_scroll = u16::MAX / 2;
+            if app.focus == Focus::Log {
+                app.log_cursor = Some(0);
+            }
         }
         KeyCode::Char('G') => {
             app.log_scroll = 0;
+            app.log_cursor = None; // back to following the tail
         }
         _ => {}
     }
@@ -481,7 +581,7 @@ fn change_setting(app: &mut App, tx: &BTreeMap<String, Sender<Command>>, dir: i8
 
 #[cfg(test)]
 mod tests {
-    use super::super::app::{test_app, test_entry, ViewMode};
+    use super::super::app::{test_app, test_entry, Focus, ViewMode};
     use super::*;
     use crate::watcher::Health;
 
@@ -535,10 +635,92 @@ mod tests {
         assert_eq!(app.view, ViewMode::Detailed);
         key(&mut app, KeyCode::Char('V'));
         assert_eq!(app.view, ViewMode::Normal);
+    }
+
+    #[test]
+    fn tab_toggles_focus_only_while_the_log_is_visible() {
+        let mut app = test_app();
+        app.term_width = 100;
+        app.term_height = 30;
+        assert_eq!(app.focus, Focus::Forwards);
         key(&mut app, KeyCode::Tab);
-        assert_eq!(app.view, ViewMode::Detailed);
+        assert_eq!(app.focus, Focus::Log);
         key(&mut app, KeyCode::BackTab);
-        assert_eq!(app.view, ViewMode::Normal);
+        assert_eq!(app.focus, Focus::Forwards);
+        // compact view hides the log → Tab is a no-op
+        app.view = ViewMode::Compact;
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Forwards);
+        // shrinking to compact while focused drops the focus back
+        app.view = ViewMode::Normal;
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Log);
+        app.view = ViewMode::Detailed;
+        key(&mut app, KeyCode::Char('v')); // detailed -> compact hides the log
+        assert_eq!(app.view, ViewMode::Compact);
+        assert_eq!(app.focus, Focus::Forwards);
+    }
+
+    #[test]
+    fn jk_moves_the_log_cursor_when_the_log_is_focused() {
+        let mut app = test_app();
+        app.term_width = 100;
+        app.term_height = 30;
+        for i in 0..3 {
+            app.log.push((Level::Info, "t".into(), format!("line {i}")));
+        }
+        app.entries = vec![test_entry("a", 80)];
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Tab); // focus log
+        key(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.log_cursor, Some(2)); // starts at the tail
+        key(&mut app, KeyCode::Char('k'));
+        key(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.log_cursor, Some(0));
+        key(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.log_cursor, Some(0)); // clamped
+                                             // the forwards selection is untouched while the log is focused
+        assert_eq!(app.list_state.selected(), Some(0));
+        key(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.log_cursor, Some(0));
+        key(&mut app, KeyCode::Char('j'));
+        key(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.log_cursor, None); // G re-follows the tail
+    }
+
+    #[test]
+    fn enter_opens_log_detail_and_the_overlay_swallows_keys() {
+        let mut app = test_app();
+        app.term_width = 100;
+        app.term_height = 30;
+        app.log.push((Level::Warn, "t".into(), "boom".into()));
+        app.focus = Focus::Log;
+        app.log_cursor = Some(0);
+        let (quit, _) = key(&mut app, KeyCode::Enter);
+        assert!(!quit);
+        assert!(app.show_log_detail);
+        // q closes the overlay instead of quitting
+        let (quit, _) = key(&mut app, KeyCode::Char('q'));
+        assert!(!quit);
+        assert!(!app.show_log_detail);
+    }
+
+    #[test]
+    fn slash_filters_the_log_when_the_log_is_focused() {
+        let mut app = test_app();
+        app.term_width = 100;
+        app.term_height = 30;
+        app.focus = Focus::Log;
+        key(&mut app, KeyCode::Char('/'));
+        for c in ['e', 'r', 'r'] {
+            key(&mut app, KeyCode::Char(c));
+        }
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.log_filter.as_deref(), Some("err"));
+        assert_eq!(app.filter, None); // the forwards filter is untouched
+                                      // Esc clears it again
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.log_filter, None);
     }
 
     #[test]

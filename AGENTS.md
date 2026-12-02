@@ -82,8 +82,14 @@ watcher thread per host; the TUI routes commands by host).
   does the same) · `a` retry a port-conflicted forward on a free alternate
   local port · `m` restart selected host's master · `p` pause selected
   host · `c`/`y` copy selected forward's `ssh -L` command to clipboard
-- `v`/`Tab` next view mode, `V`/`Shift-Tab` previous (compact / normal /
-  detailed — detailed enlarges the log and hides nothing; compact hides it)
+- `v`/`V` next/previous view mode (compact / normal / detailed — detailed
+  enlarges the log and hides nothing; compact hides it)
+- `Tab`/`Shift-Tab` switch focus between the forwards list and the log
+  panel (only while the log is visible). The focused panel gets the accent
+  border. With the log focused: `j`/`k` move a log cursor (`g`/`G` jump to
+  oldest / re-follow the tail), `Enter` opens the full line in a wrapped
+  overlay, `c`/`y` copy the line, `/`/`f` filter log messages (the filter
+  prompt targets whichever panel is focused)
 - `+`/`-` raise/lower log verbosity (debug / info / warn)
 - `PgUp`/`PgDown` scroll the log, `g`/`G` jump to oldest/newest; log
   auto-follows new lines when scrolled to the bottom
