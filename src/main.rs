@@ -1,4 +1,5 @@
 mod askpass;
+mod clipboard;
 mod config;
 mod ssh;
 mod sshconfig;
