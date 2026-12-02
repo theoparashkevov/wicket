@@ -129,31 +129,56 @@ pub fn run(
     // set on draw failure; the loop breaks and the error is returned AFTER
     // the terminal has been restored
     let mut fatal = None;
+    // event-driven rendering: draw immediately when input or watcher events
+    // arrive; otherwise redraw on a slow heartbeat for the uptime/flash
+    // timers. `dirty` marks "something changed since the last draw".
+    let mut last_draw = Instant::now() - Duration::from_secs(1);
     'ui: loop {
+        // block briefly for terminal input: keystrokes are handled (and
+        // drawn) the moment they arrive instead of after a fixed sleep;
+        // watcher events are picked up on the next wake at the latest
+        let got_input = event::poll(Duration::from_millis(30)).unwrap_or(false);
+
+        let mut dirty = false;
+
         // cap the drain: a logging storm must not starve keyboard/mouse
-        // processing — leftovers wait for the next tick (~8fps)
+        // processing — leftovers wait for the next wake
         let mut drained = 0;
         loop {
             if drained >= 500 {
-                break; // leftovers wait for the next tick
+                break; // leftovers wait for the next wake
             }
             let Ok(ev) = rx.try_recv() else { break };
             drained += 1;
             app::handle_event(&mut app, ev, &mut log_file);
+            dirty = true;
         }
 
-        while event::poll(Duration::from_millis(0)).unwrap_or(false) {
-            match event::read() {
-                Ok(TermEvent::Mouse(m)) => input::handle_mouse(&mut app, m),
-                Ok(TermEvent::Key(key))
-                    if input::handle_key(&mut app, key, &mut tx, &mut spawn_host) =>
-                {
-                    break 'ui;
+        if got_input {
+            dirty = true;
+            while event::poll(Duration::from_millis(0)).unwrap_or(false) {
+                match event::read() {
+                    Ok(TermEvent::Mouse(m)) => input::handle_mouse(&mut app, m),
+                    Ok(TermEvent::Key(key))
+                        if input::handle_key(&mut app, key, &mut tx, &mut spawn_host) =>
+                    {
+                        break 'ui;
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
+        // heartbeat: uptime counters, flash expiry and spinners still need
+        // periodic repaints even when nothing happens
+        let heartbeat = if app.needs_animation() {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_millis(500)
+        };
+        if !dirty && last_draw.elapsed() < heartbeat {
+            continue;
+        }
         if let Err(e) = terminal.draw(|f| render::ui(f, &mut app)) {
             // cancel pending prompts so blocked ssh processes fail fast;
             // unwind via break so the terminal is ALWAYS restored — a raw
@@ -167,7 +192,7 @@ pub fn run(
             fatal = Some(e);
             break 'ui;
         }
-        std::thread::sleep(Duration::from_millis(120)); // ~8fps so elapsed timers tick
+        last_draw = Instant::now();
     }
 
     // restore the terminal on every exit path (error included)
