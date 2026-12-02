@@ -30,8 +30,11 @@ binary, and repo directory are all named `wicket`.
   the forward registry. Runs on its own thread; talks to the TUI only via
   `Event`/`Command` channels (`watcher::Event`, `watcher::Command`). Owns
   `-L` forwards; `-R` forwards on the master are reported read-only.
-- `src/tui.rs` — ratatui/crossterm frontend. Renders `Event` state, sends
-  `Command`s. Must not call `ssh` directly.
+- `src/tui/` — ratatui/crossterm frontend. Renders `Event` state, sends
+  `Command`s. Must not call `ssh` directly. Split into submodules:
+  `mod.rs` (terminal lifecycle + main UI loop only), `app.rs` (App state,
+  view/sort modes, layout math, watcher-`Event` handling), `input.rs`
+  (keyboard/mouse → state + `Command`s), `render.rs` (all drawing).
 
 Dependency direction: `main → {tui, watcher} → watcher → ssh`. The TUI and
 watchers communicate over mpsc: one shared `Event` channel (every event is
