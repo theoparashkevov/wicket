@@ -2,7 +2,8 @@
 //! and watcher `Command`s. Returns whether the UI loop should quit.
 
 use super::app::{
-    effective_log_height, in_resize_grab_zone, set_log_height_at, App, FilterTarget, Focus, MUTED,
+    effective_log_height, in_resize_grab_zone, palette_matches, set_log_height_at, App,
+    FilterTarget, Focus, PaletteId, MUTED, PALETTE_COMMANDS,
 };
 use super::render::SETTINGS_ROWS;
 use crate::watcher::{Command, Level};
@@ -188,6 +189,82 @@ pub(super) fn handle_key(
                 app.show_log_detail = false;
             }
         }
+        // filter prompt swallows keys until Enter/Esc — must come before
+        // the plain single-key arms or typing q/s/v/... into a filter
+        // would trigger those actions instead of entering text
+        _ if app.filter_input.is_some() => match key.code {
+            KeyCode::Enter => {
+                let text = app
+                    .filter_input
+                    .take()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match app.filter_target {
+                    FilterTarget::Forwards => {
+                        app.filter = text;
+                        app.list_state.select(if app.active_list_len() == 0 {
+                            None
+                        } else {
+                            Some(0)
+                        });
+                    }
+                    FilterTarget::Log => {
+                        app.log_filter = text;
+                        app.log_cursor = None;
+                        app.log_scroll = 0;
+                    }
+                }
+            }
+            KeyCode::Esc => {
+                app.filter_input = None;
+            }
+            KeyCode::Backspace => {
+                if let Some(s) = app.filter_input.as_mut() {
+                    s.pop();
+                }
+            }
+            KeyCode::Char(c) => {
+                if let Some(s) = app.filter_input.as_mut() {
+                    s.push(c);
+                }
+            }
+            _ => {}
+        },
+        // command palette swallows keys while open; Enter re-dispatches
+        // the chosen command as its key equivalent
+        _ if app.palette.is_some() => {
+            let (input, sel) = app.palette.take().unwrap_or_default();
+            let matches = palette_matches(&input);
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    if let Some(&ci) = matches.get(sel.min(matches.len().saturating_sub(1))) {
+                        return execute_palette(app, tx, spawn_host, PALETTE_COMMANDS[ci].id);
+                    }
+                }
+                KeyCode::Up => app.palette = Some((input, sel.saturating_sub(1))),
+                KeyCode::Down => {
+                    app.palette = Some((input, (sel + 1).min(matches.len().saturating_sub(1))));
+                }
+                KeyCode::Backspace => {
+                    let mut input = input;
+                    input.pop();
+                    app.palette = Some((input, 0));
+                }
+                KeyCode::Char(c) => {
+                    let mut input = input;
+                    input.push(c);
+                    app.palette = Some((input, 0));
+                }
+                _ => app.palette = Some((input, sel)),
+            }
+        }
+        KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.palette = Some((String::new(), 0));
+        }
+        KeyCode::Char(':') => {
+            app.palette = Some((String::new(), 0));
+        }
         KeyCode::Char('q') => {
             // cancel any pending prompts so ssh fails fast
             if let Some((_, _, _, reply, _)) = app.askpass.take() {
@@ -308,45 +385,6 @@ pub(super) fn handle_key(
                 app.confirm_drop = None;
             }
         }
-        // filter prompt swallows keys until Enter/Esc
-        _ if app.filter_input.is_some() => match key.code {
-            KeyCode::Enter => {
-                let text = app
-                    .filter_input
-                    .take()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                match app.filter_target {
-                    FilterTarget::Forwards => {
-                        app.filter = text;
-                        app.list_state.select(if app.active_list_len() == 0 {
-                            None
-                        } else {
-                            Some(0)
-                        });
-                    }
-                    FilterTarget::Log => {
-                        app.log_filter = text;
-                        app.log_cursor = None;
-                        app.log_scroll = 0;
-                    }
-                }
-            }
-            KeyCode::Esc => {
-                app.filter_input = None;
-            }
-            KeyCode::Backspace => {
-                if let Some(s) = app.filter_input.as_mut() {
-                    s.pop();
-                }
-            }
-            KeyCode::Char(c) => {
-                if let Some(s) = app.filter_input.as_mut() {
-                    s.push(c);
-                }
-            }
-            _ => {}
-        },
         KeyCode::Down | KeyCode::Char('j') => {
             if app.focus == Focus::Log {
                 let n = app.visible_log().len();
@@ -522,6 +560,44 @@ pub(super) fn handle_key(
         _ => {}
     }
     false
+}
+
+/// run a palette command by re-dispatching its key equivalent, so every
+/// guard, prompt and pending-state path behaves exactly like the keypress;
+/// returns true when the command was quit
+fn execute_palette(
+    app: &mut App,
+    tx: &mut BTreeMap<String, Sender<Command>>,
+    spawn_host: &mut impl FnMut(String) -> Option<Sender<Command>>,
+    id: PaletteId,
+) -> bool {
+    let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let code = match id {
+        PaletteId::Quit => KeyCode::Char('q'),
+        PaletteId::HostBrowser => KeyCode::Char('s'),
+        PaletteId::DropForward => KeyCode::Char('d'),
+        PaletteId::DisconnectHost => KeyCode::Char('x'),
+        PaletteId::RetryAlt => KeyCode::Char('a'),
+        PaletteId::RestartMaster => KeyCode::Char('m'),
+        PaletteId::PauseHost => KeyCode::Char('p'),
+        PaletteId::CopyCommand => KeyCode::Char('c'),
+        PaletteId::NextView => KeyCode::Char('v'),
+        PaletteId::PrevView => KeyCode::Char('V'),
+        PaletteId::ToggleFocus => KeyCode::Tab,
+        PaletteId::FilterForwards => KeyCode::Char('/'),
+        PaletteId::FilterLog => {
+            if app.log_visible() {
+                app.focus = Focus::Log;
+            }
+            KeyCode::Char('/')
+        }
+        PaletteId::SortNext => KeyCode::Char('S'),
+        PaletteId::VerbosityUp => KeyCode::Char('+'),
+        PaletteId::VerbosityDown => KeyCode::Char('-'),
+        PaletteId::Help => KeyCode::Char('?'),
+        PaletteId::Settings => KeyCode::F(2),
+    };
+    handle_key(app, press(code), tx, spawn_host)
 }
 
 /// disconnect a host after the confirm prompt: send Stop (the watcher
@@ -1244,6 +1320,53 @@ mod tests {
         assert_eq!(app.list_state.selected(), Some(5));
         click(&mut app, 1, 3); // row 2 would be entry 6 — out of range
         assert_eq!(app.list_state.selected(), Some(5));
+    }
+
+    #[test]
+    fn palette_opens_filters_and_executes() {
+        let mut app = test_app();
+        // Ctrl-K opens; typing filters; Enter re-dispatches the command
+        key(&mut app, KeyCode::Char(':'));
+        assert!(app.palette.is_some());
+        for c in ['v', 'i', 'e', 'w'] {
+            key(&mut app, KeyCode::Char(c));
+        }
+        let (quit, _) = key(&mut app, KeyCode::Enter);
+        assert!(!quit);
+        assert!(app.palette.is_none());
+        assert_eq!(app.view, ViewMode::Detailed); // "next view mode" ran
+                                                  // Ctrl-K also opens; Esc closes without running anything
+        let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut map = BTreeMap::new();
+        map.insert("a".to_string(), tx);
+        handle_key(&mut app, ctrl_k, &mut map, &mut |_| None);
+        assert!(app.palette.is_some());
+        key(&mut app, KeyCode::Esc);
+        assert!(app.palette.is_none());
+    }
+
+    #[test]
+    fn palette_quit_command_propagates() {
+        let mut app = test_app();
+        app.palette = Some(("quit".into(), 0));
+        let (quit, _) = key(&mut app, KeyCode::Enter);
+        assert!(quit);
+    }
+
+    #[test]
+    fn filter_prompt_accepts_letters_that_are_also_keybinds() {
+        // regression: the filter prompt used to sit AFTER the unguarded
+        // single-key arms, so typing "q" quit the app and "s" toggled the
+        // host browser instead of entering text
+        let mut app = test_app();
+        key(&mut app, KeyCode::Char('/'));
+        for c in ['q', 's', 'v', 'd'] {
+            let (quit, _) = key(&mut app, KeyCode::Char(c));
+            assert!(!quit);
+        }
+        assert_eq!(app.filter_input.as_deref(), Some("qsvd"));
+        assert!(!app.show_hosts);
     }
 
     #[test]

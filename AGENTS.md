@@ -104,6 +104,9 @@ watcher thread per host; the TUI routes commands by host).
   `Esc` resets the panel size and cancels prompts
 - `?` opens the keybind help popup (`?`/`Esc` closes it; it swallows other
   keys while open)
+- `Ctrl-K` or `:` opens the command palette: substring-filtered list of
+  every action; `Enter` re-dispatches the chosen command as its key
+  equivalent (so guards/prompts behave identically), `Esc` closes
 - `F2`/`Ctrl-s` opens the settings panel: view mode, log level,
   notifications (broadcast `Command::SetNotify` to all watchers),
   pause/resume all hosts

@@ -101,6 +101,7 @@ pub fn run(
         focus: app::Focus::Forwards,
         log_cursor: None,
         show_log_detail: false,
+        palette: None,
         askpass: None,
         askpass_queue: VecDeque::new(),
     };

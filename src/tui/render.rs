@@ -2,7 +2,8 @@
 //! help / settings / askpass popups.
 
 use super::app::{
-    effective_log_height, fmt_elapsed, resize_hover, App, Focus, SortMode, ViewMode, ACCENT, MUTED,
+    effective_log_height, fmt_elapsed, palette_matches, resize_hover, App, Focus, SortMode,
+    ViewMode, ACCENT, MUTED, PALETTE_COMMANDS,
 };
 use crate::watcher::{Health, Level};
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -570,6 +571,9 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     }
     f.render_widget(Paragraph::new(Line::from(spans)), chunks[2]);
 
+    if let Some((input, sel)) = &app.palette {
+        render_palette(f, input, *sel);
+    }
     if app.show_help {
         render_help(f);
     }
@@ -599,6 +603,68 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// fuzzy command palette (Ctrl-K / `:`): filter input + matching commands
+fn render_palette(f: &mut ratatui::Frame, input: &str, sel: usize) {
+    use ratatui::layout::{Alignment, Rect};
+    use ratatui::widgets::Clear;
+
+    let matches = palette_matches(input);
+    let sel = sel.min(matches.len().saturating_sub(1));
+    let visible = 8usize;
+    let width = 60u16.min(f.area().width.saturating_sub(4));
+    let height = (visible as u16 + 4).min(f.area().height.saturating_sub(2));
+    let area = Rect {
+        x: f.area().width.saturating_sub(width) / 2,
+        y: 2,
+        width,
+        height,
+    };
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("> ", Style::default().fg(ACCENT)),
+            Span::raw(input.to_string()),
+            Span::styled("▏", Style::default().fg(ACCENT)),
+        ]),
+        Line::from(""),
+    ];
+    // scroll the match window so the selection stays visible
+    let top = sel.saturating_sub(visible - 1);
+    for (row, &ci) in matches.iter().enumerate().skip(top).take(visible) {
+        let cmd = &PALETTE_COMMANDS[ci];
+        let selected = row == sel;
+        lines.push(Line::from(vec![
+            Span::styled(
+                if selected { " › " } else { "   " },
+                Style::default().fg(ACCENT),
+            ),
+            Span::styled(
+                format!("{:<40}", ellipsize(cmd.name, 38)),
+                if selected {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+            Span::styled(cmd.key, Style::default().fg(MUTED)),
+        ]));
+    }
+    if matches.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "   no matching command",
+            Style::default().fg(MUTED),
+        )));
+    }
+    let block = Block::default()
+        .title(" command palette — Enter runs · Esc closes ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    let para = Paragraph::new(lines)
+        .block(block)
+        .alignment(Alignment::Left);
+    f.render_widget(Clear, area);
+    f.render_widget(para, area);
+}
+
 /// labeled detail card for the selected forward (detailed view)
 fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App) {
     use ratatui::widgets::Wrap;
@@ -849,6 +915,7 @@ const HELP_ROWS: &[(&str, &str)] = &[
         "connect / disconnect the selected host",
     ),
     ("Esc", "reset panel size, cancel prompts, close help"),
+    ("Ctrl-K or :", "command palette (search + run any action)"),
     ("?", "toggle this help"),
     ("q", "quit (forwards survive via ControlPersist)"),
 ];
@@ -1330,6 +1397,17 @@ mod tests {
         assert!(s.contains("Enter open"));
         assert!(s.contains("G follow"));
         assert!(!s.contains("disconnect"));
+    }
+
+    #[test]
+    fn command_palette_renders_matches_and_key_hints() {
+        let mut app = test_app();
+        app.palette = Some(("view".into(), 0));
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("command palette"));
+        assert!(s.contains("next view mode"));
+        assert!(s.contains("previous view mode"));
+        assert!(!s.contains("disconnect host")); // filtered out
     }
 
     #[test]
