@@ -15,6 +15,41 @@ fn whoami() -> String {
     std::env::var("USER").unwrap_or_else(|_| "?".into())
 }
 
+/// shorten `s` to at most `max` display chars, ending with … when cut
+fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// cut a styled line to `width` cells, ending with … — terminal UIs
+/// truncate, they never spill or wrap list rows
+fn truncate_line(line: Line<'static>, width: usize) -> Line<'static> {
+    if line.width() <= width {
+        return line;
+    }
+    let mut out: Vec<Span> = Vec::new();
+    let mut used = 0usize;
+    for span in line.spans {
+        let w = span.width();
+        if used + w <= width.saturating_sub(1) {
+            used += w;
+            out.push(span);
+        } else {
+            let room = width.saturating_sub(1 + used);
+            let mut text: String = span.content.chars().take(room).collect();
+            text.push('…');
+            out.push(Span::styled(text, span.style));
+            break;
+        }
+    }
+    Line::from(out)
+}
+
 pub(super) fn level_color(level: Level) -> Color {
     match level {
         Level::Debug => MUTED,
@@ -53,6 +88,8 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         (chunks[0], None)
     };
     app.list_area = list_chunk;
+    // rows are truncated (…), never clipped mid-word: borders + cursor
+    let row_width = (list_chunk.width as usize).saturating_sub(4);
     app.log_area = if show_log {
         chunks[1]
     } else {
@@ -96,7 +133,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                         Style::default().fg(Color::Yellow),
                     ));
                 }
-                ListItem::new(Line::from(spans))
+                ListItem::new(truncate_line(Line::from(spans), row_width))
             })
             .collect()
     } else {
@@ -143,7 +180,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 if let Some(r) = rev {
                     line.spans.insert(0, r);
                 }
-                ListItem::new(line)
+                ListItem::new(truncate_line(line, row_width))
             })
             .collect()
     };
@@ -164,7 +201,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             title.push_str(&format!("⇅:{} ", app.sort.label()));
         }
         if let Some(f) = &app.filter {
-            title.push_str(&format!("⌕\"{f}\" "));
+            title.push_str(&format!("⌕\"{}\" ", ellipsize(f, 16)));
         }
         if app.filter.is_some() || app.sort != SortMode::Port {
             title.push_str("(Esc clear) ");
@@ -234,7 +271,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                         format!("{t} {:<5} ", format!("{l:?}").to_lowercase()),
                         Style::default().fg(level_color(*l)),
                     ),
-                    Span::raw(m),
+                    Span::raw(m.clone()),
                 ]);
                 if cursor == Some(row) {
                     line.style(Style::default().add_modifier(Modifier::REVERSED))
@@ -242,6 +279,11 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                     line
                 }
             })
+            .collect();
+        let log_width = (chunks[1].width as usize).saturating_sub(2);
+        let visible: Vec<Line> = visible
+            .into_iter()
+            .map(|line| truncate_line(line, log_width))
             .collect();
         let inner_height = chunks[1].height.saturating_sub(2) as usize;
         let max_scroll = visible.len().saturating_sub(inner_height) as u16;
@@ -266,7 +308,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             title.push_str(&format!("· line {}/{} ", c + 1, visible.len()));
         }
         if let Some(flt) = &app.log_filter {
-            title.push_str(&format!("⌕\"{flt}\" "));
+            title.push_str(&format!("⌕\"{}\" ", ellipsize(flt, 16)));
         }
         let border_color = if app.resize_drag {
             title.push_str("⇕ resize ");
@@ -372,36 +414,53 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     if let Some(f) = &app.filter {
         spans.extend([
             Span::raw(" filter:"),
-            Span::styled(format!("\"{f}\""), Style::default().fg(ACCENT)),
+            Span::styled(
+                format!("\"{}\"", ellipsize(f, 16)),
+                Style::default().fg(ACCENT),
+            ),
         ]);
     }
-    spans.extend([
-        Span::raw(" · "),
-        Span::styled(" q ", Style::default().fg(ACCENT)),
-        Span::raw("quit · "),
-        Span::styled("↑↓/jk", Style::default().fg(ACCENT)),
-        Span::raw(" select · "),
-        Span::styled(" d ", Style::default().fg(ACCENT)),
-        Span::raw("drop · "),
-        Span::styled(" c ", Style::default().fg(ACCENT)),
-        Span::raw("copy · "),
-        Span::styled(" m ", Style::default().fg(ACCENT)),
-        Span::raw("master · "),
-        Span::styled(" p ", Style::default().fg(ACCENT)),
-        Span::raw("pause · "),
-        Span::styled(" Tab ", Style::default().fg(ACCENT)),
-        Span::raw("focus · "),
-        Span::styled(" v ", Style::default().fg(ACCENT)),
-        Span::raw("view · "),
-        Span::styled(" / ", Style::default().fg(ACCENT)),
-        Span::raw("filter · "),
-        Span::styled(" S ", Style::default().fg(ACCENT)),
-        Span::raw("sort · "),
-        Span::styled(" +/- ", Style::default().fg(ACCENT)),
-        Span::raw("verbosity · "),
-        Span::styled(" ? ", Style::default().fg(ACCENT)),
-        Span::raw("help"),
-    ]);
+    // keybind hints in priority order; on narrow terminals the tail is
+    // dropped (never clipped mid-word) and the help hint closes the line
+    const HINTS: &[(&str, &str)] = &[
+        (" q ", "quit"),
+        ("↑↓/jk", "select"),
+        (" Tab ", "focus"),
+        (" d ", "drop"),
+        (" c ", "copy"),
+        (" m ", "master"),
+        (" p ", "pause"),
+        (" v ", "view"),
+        (" / ", "filter"),
+        (" S ", "sort"),
+        (" +/- ", "verbosity"),
+        (" ? ", "help"),
+    ];
+    spans.push(Span::raw(" · "));
+    let mut used: usize = spans.iter().map(|s| s.width()).sum();
+    let width = f.area().width as usize;
+    // reserve room for the closing "… · ? help" fallback
+    let reserve = 11;
+    let mut shown = 0;
+    for (key, desc) in HINTS {
+        // display width, not byte length (↑↓ are multibyte)
+        let w = Span::raw(*key).width() + desc.len() + 3; // "key desc · "
+        if used + w + reserve > width {
+            break;
+        }
+        spans.push(Span::styled(key.to_string(), Style::default().fg(ACCENT)));
+        spans.push(Span::raw(format!("{desc} · ")));
+        used += w;
+        shown += 1;
+    }
+    if shown < HINTS.len() {
+        spans.push(Span::styled("… · ", Style::default().fg(MUTED)));
+        spans.push(Span::styled(" ? ", Style::default().fg(ACCENT)));
+        spans.push(Span::raw("help"));
+    } else if let Some(last) = spans.last_mut() {
+        // drop the trailing separator after the final hint
+        *last = Span::raw(last.content.trim_end_matches(" · ").to_string());
+    }
     f.render_widget(Paragraph::new(Line::from(spans)), chunks[2]);
 
     if app.show_help {
@@ -1034,6 +1093,47 @@ mod tests {
         assert!(s.contains("log line — Esc closes"));
         assert!(s.contains("10:00:01"));
         assert!(s.contains("second"));
+    }
+
+    #[test]
+    fn footer_drops_hints_on_narrow_terminals_but_keeps_help() {
+        let mut app = test_app();
+        let wide = draw(&mut app, 200, 30);
+        assert!(wide.contains("verbosity"));
+        assert!(!wide.contains("… ·"));
+        let narrow = draw(&mut app, 70, 30);
+        assert!(!narrow.contains("verbosity"));
+        assert!(narrow.contains("… ·"));
+        assert!(narrow.contains("?  help") || narrow.contains(" ? help"));
+    }
+
+    #[test]
+    fn long_filter_strings_are_ellipsized_in_titles() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("dev-a", 8080)];
+        app.filter = Some("a-very-long-filter-string-that-would-overflow".into());
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("⌕\"a-very-long-fil…\""));
+        assert!(!s.contains("a-very-long-filter-string-that-would-overflow"));
+    }
+
+    #[test]
+    fn long_rows_and_log_lines_truncate_with_ellipsis() {
+        let mut app = test_app();
+        let mut e = test_entry("a-very-long-hostname-that-keeps-going-and-going", 8080);
+        e.fwd.bind = "10.20.30.40".into();
+        app.entries = vec![e];
+        app.log = vec![(
+            Level::Info,
+            "t".into(),
+            "x".repeat(300), // far wider than any test terminal
+        )];
+        let s = draw(&mut app, 90, 30);
+        assert!(s.contains('…'));
+        // no line in the buffer exceeds the terminal width
+        for row in s.lines() {
+            assert!(row.chars().count() <= 90);
+        }
     }
 
     #[test]
