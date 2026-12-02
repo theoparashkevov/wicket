@@ -127,7 +127,7 @@ pub(super) fn handle_key(
     match key.code {
         // askpass popup swallows all keys until answered
         _ if app.askpass.is_some() => {
-            if let Some((host, prompt, mut input, reply)) = app.askpass.take() {
+            if let Some((host, prompt, mut input, reply, attempt)) = app.askpass.take() {
                 match key.code {
                     KeyCode::Enter => {
                         let _ = reply.send(Some(input));
@@ -139,13 +139,13 @@ pub(super) fn handle_key(
                     }
                     KeyCode::Backspace => {
                         input.pop();
-                        app.askpass = Some((host, prompt, input, reply));
+                        app.askpass = Some((host, prompt, input, reply, attempt));
                     }
                     KeyCode::Char(c) => {
                         input.push(c);
-                        app.askpass = Some((host, prompt, input, reply));
+                        app.askpass = Some((host, prompt, input, reply, attempt));
                     }
-                    _ => app.askpass = Some((host, prompt, input, reply)),
+                    _ => app.askpass = Some((host, prompt, input, reply, attempt)),
                 }
             }
         }
@@ -173,10 +173,10 @@ pub(super) fn handle_key(
         }
         KeyCode::Char('q') => {
             // cancel any pending prompts so ssh fails fast
-            if let Some((_, _, _, reply)) = app.askpass.take() {
+            if let Some((_, _, _, reply, _)) = app.askpass.take() {
                 let _ = reply.send(None);
             }
-            for (_, _, _, reply) in app.askpass_queue.drain(..) {
+            for (_, _, _, reply, _) in app.askpass_queue.drain(..) {
                 let _ = reply.send(None);
             }
             return true;
@@ -511,7 +511,7 @@ mod tests {
         // q) edits the prompt input instead of quitting
         let mut app = test_app();
         let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
-        app.askpass = Some(("h".into(), "pw?".into(), String::new(), reply_tx));
+        app.askpass = Some(("h".into(), "pw?".into(), String::new(), reply_tx, 1));
         let (quit, _) = key(&mut app, KeyCode::Char('q'));
         assert!(!quit);
         assert_eq!(app.askpass.as_ref().map(|r| r.2.as_str()), Some("q"));
@@ -1009,7 +1009,7 @@ mod tests {
     fn askpass_popup_swallows_keys_and_queues() {
         let mut app = test_app();
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        app.askpass = Some(("h".into(), "pw?".into(), String::new(), reply_tx));
+        app.askpass = Some(("h".into(), "pw?".into(), String::new(), reply_tx, 1));
         key(&mut app, KeyCode::Char('s')); // must not toggle host browser
         assert!(!app.show_hosts);
         key(&mut app, KeyCode::Char('e'));

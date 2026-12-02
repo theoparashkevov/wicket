@@ -389,12 +389,29 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     if app.show_settings {
         render_settings(f, app);
     }
-    if let Some((host, prompt, input, _)) = &app.askpass {
-        render_askpass(f, host, prompt, input, !app.askpass_queue.is_empty());
+    if let Some((host, prompt, input, _, attempt)) = &app.askpass {
+        render_askpass(
+            f,
+            host,
+            prompt,
+            input,
+            !app.askpass_queue.is_empty(),
+            *attempt,
+            app.askpass_max,
+        );
     }
 }
 
-fn render_askpass(f: &mut ratatui::Frame, host: &str, prompt: &str, input: &str, queued: bool) {
+#[allow(clippy::too_many_arguments)]
+fn render_askpass(
+    f: &mut ratatui::Frame,
+    host: &str,
+    prompt: &str,
+    input: &str,
+    queued: bool,
+    attempt: u32,
+    max: u32,
+) {
     use ratatui::layout::{Alignment, Rect};
     use ratatui::widgets::Clear;
 
@@ -411,6 +428,14 @@ fn render_askpass(f: &mut ratatui::Frame, host: &str, prompt: &str, input: &str,
         Line::from(vec![
             Span::styled(" host ", Style::default().fg(Color::Black).bg(ACCENT)),
             Span::raw(format!(" {host}")),
+            Span::styled(
+                format!("  attempt {attempt}/{max}"),
+                if attempt >= max {
+                    Style::default().fg(Color::Red)
+                } else {
+                    Style::default().fg(MUTED)
+                },
+            ),
         ]),
         Line::from(prompt.to_string()),
         Line::from(""),

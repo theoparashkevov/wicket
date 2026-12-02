@@ -91,8 +91,9 @@ pub(super) struct Entry {
 }
 
 /// a pending ssh password/passphrase request: host, prompt, typed input,
-/// reply channel (Some(secret) submits, None cancels)
-pub(super) type AskPassReq = (String, String, String, Sender<Option<String>>);
+/// reply channel (Some(secret) submits, None cancels), attempt number
+/// (1-based, per host, capped by `App::askpass_max`)
+pub(super) type AskPassReq = (String, String, String, Sender<Option<String>>, u32);
 
 pub(super) struct App {
     pub(super) entries: Vec<Entry>,
@@ -154,6 +155,11 @@ pub(super) struct App {
     pub(super) askpass: Option<AskPassReq>,
     /// further prompts queued behind the active one
     pub(super) askpass_queue: VecDeque<AskPassReq>,
+    /// max popup attempts per host before prompts are auto-cancelled
+    pub(super) askpass_max: u32,
+    /// per-host prompt counter: (attempts so far, when the last arrived);
+    /// resets after a quiet spell so a later session starts at 1 again
+    pub(super) askpass_counts: BTreeMap<String, (u32, Instant)>,
 }
 
 pub(super) fn effective_log_height(app: &App) -> u16 {
@@ -415,7 +421,35 @@ pub(super) fn handle_event(
             }
         }
         Event::AskPass(host, prompt, reply) => {
-            let req = (host, prompt, String::new(), reply);
+            // count consecutive prompts per host; a quiet spell of two
+            // minutes means a new login, so the count starts over
+            let attempt = {
+                let e = app
+                    .askpass_counts
+                    .entry(host.clone())
+                    .or_insert((0, Instant::now()));
+                if e.1.elapsed() > Duration::from_secs(120) {
+                    e.0 = 0;
+                }
+                e.0 += 1;
+                e.1 = Instant::now();
+                e.0
+            };
+            if attempt > app.askpass_max {
+                // over the attempt limit — fail fast instead of popping up
+                // again (ssh gives up once its prompt is cancelled)
+                let _ = reply.send(None);
+                app.log.push((
+                    Level::Warn,
+                    fmt_time(),
+                    format!(
+                        "{host}: password prompt #{attempt} auto-cancelled (limit {})",
+                        app.askpass_max
+                    ),
+                ));
+                return;
+            }
+            let req = (host, prompt, String::new(), reply, attempt);
             if app.askpass.is_none() {
                 app.askpass = Some(req);
             } else if app.askpass_queue.len() < 8 {
@@ -465,6 +499,8 @@ pub(super) fn test_app() -> App {
         filter_input: None,
         askpass: None,
         askpass_queue: VecDeque::new(),
+        askpass_max: crate::config::ASKPASS_MAX_DEFAULT,
+        askpass_counts: BTreeMap::new(),
     }
 }
 
@@ -720,6 +756,7 @@ mod tests {
     #[test]
     fn askpass_queue_caps_at_eight_and_cancels_the_rest() {
         let mut app = test_app();
+        app.askpass_max = 10; // out of the way; this tests the queue cap
         let mut cancels = Vec::new();
         for _ in 0..10 {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -735,6 +772,55 @@ mod tests {
         // the 10th prompt found the queue full and was cancelled
         assert_eq!(cancels[9].try_recv(), Ok(None));
         assert!(cancels[8].try_recv().is_err()); // still pending
+    }
+
+    #[test]
+    fn askpass_attempts_beyond_limit_are_auto_cancelled() {
+        let mut app = test_app(); // default limit 3
+        let mut replies = Vec::new();
+        for _ in 0..5 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            handle_event(
+                &mut app,
+                Event::AskPass("h".into(), "pw?".into(), tx),
+                &mut None,
+            );
+            replies.push(rx);
+        }
+        // attempts 1..=3 accepted with increasing attempt numbers
+        assert_eq!(app.askpass.as_ref().map(|r| r.4), Some(1));
+        let attempts: Vec<u32> = app.askpass_queue.iter().map(|r| r.4).collect();
+        assert_eq!(attempts, vec![2, 3]);
+        // attempts 4 and 5 auto-cancelled, with a warn log line
+        assert_eq!(replies[3].try_recv(), Ok(None));
+        assert_eq!(replies[4].try_recv(), Ok(None));
+        assert!(app
+            .log
+            .iter()
+            .any(|(_, _, m)| m.contains("auto-cancelled (limit 3)")));
+    }
+
+    #[test]
+    fn askpass_attempt_count_is_per_host() {
+        let mut app = test_app();
+        for host in ["a", "a", "b"] {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            handle_event(
+                &mut app,
+                Event::AskPass(host.into(), "pw?".into(), tx),
+                &mut None,
+            );
+        }
+        assert_eq!(
+            app.askpass.as_ref().map(|r| (r.0.as_str(), r.4)),
+            Some(("a", 1))
+        );
+        let queued: Vec<(&str, u32)> = app
+            .askpass_queue
+            .iter()
+            .map(|r| (r.0.as_str(), r.4))
+            .collect();
+        assert_eq!(queued, vec![("a", 2), ("b", 1)]);
     }
 
     #[test]
