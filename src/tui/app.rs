@@ -114,6 +114,8 @@ pub(super) struct App {
     pub(super) log_scroll: u16,
     /// pending drop confirmation: (host, port) awaiting a y/n answer
     pub(super) confirm_drop: Option<(String, u16)>,
+    /// pending disconnect confirmation: host awaiting y (drop) / n (keep)
+    pub(super) confirm_stop: Option<String>,
     /// transient banner: (text, color, when it was set); auto-clears
     pub(super) flash: Option<(String, Color, Instant)>,
     /// user-resized log height; None = follow the view mode default
@@ -443,6 +445,7 @@ pub(super) fn test_app() -> App {
         log_level: Level::Info,
         log_scroll: 0,
         confirm_drop: None,
+        confirm_stop: None,
         flash: None,
         log_height_override: None,
         show_help: false,

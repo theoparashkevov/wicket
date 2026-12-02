@@ -169,7 +169,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
 
     let title = if app.show_hosts {
         format!(
-            " ssh hosts · {} in ~/.ssh/config · Enter watch · s back ",
+            " ssh hosts · {} in ~/.ssh/config · Enter connect/disconnect · s back ",
             app.ssh_hosts.len()
         )
     } else {
@@ -269,6 +269,25 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             )
             .scroll((max_scroll - app.log_scroll, 0));
         f.render_widget(log, chunks[1]);
+    }
+
+    if let Some(host) = &app.confirm_stop {
+        let n = app.entries.iter().filter(|e| e.host == *host).count();
+        let prompt = Line::from(vec![
+            Span::styled(
+                " disconnect ",
+                Style::default().fg(Color::Black).bg(Color::Yellow),
+            ),
+            Span::raw(format!(" {host} ?  ")),
+            Span::styled(" y ", Style::default().fg(ACCENT)),
+            Span::raw(format!("drop {n} forward(s) · ")),
+            Span::styled(" n ", Style::default().fg(ACCENT)),
+            Span::raw("keep them · "),
+            Span::styled(" Esc ", Style::default().fg(ACCENT)),
+            Span::raw("cancel"),
+        ]);
+        f.render_widget(Paragraph::new(prompt), chunks[2]);
+        return;
     }
 
     if let Some((host, port)) = &app.confirm_drop {
@@ -451,7 +470,10 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ("S", "cycle sort order (host/port → age → port)"),
     ("/ or f", "filter forwards (host/port/substring)"),
     ("Esc (with filter)", "clear the active filter"),
-    ("Enter (in browser)", "start watching the selected host"),
+    (
+        "Enter (in browser)",
+        "connect / disconnect the selected host",
+    ),
     ("Esc", "reset panel size, cancel prompts, close help"),
     ("?", "toggle this help"),
     ("q", "quit (forwards survive via ControlPersist)"),

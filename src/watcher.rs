@@ -158,6 +158,9 @@ pub enum Command {
     TogglePause(String),
     /// retry a port-conflicted forward on a free alternate local port
     RetryAlt(String, u16),
+    /// stop watching the host: the watcher logs, optionally cancels its
+    /// -L forwards (bool), and exits; the master is left to ControlPersist
+    Stop(String, bool),
     /// set desktop notifications on/off; no target — the TUI broadcasts to
     /// every host's channel and each watcher applies its own copy
     SetNotify(bool),
@@ -396,13 +399,19 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
     loop {
         // wait for a command, or time out into a tick
         match rx.recv_timeout(settings.poll) {
-            Ok(cmd) => process_command(&ssh, &mut settings, &tx, &mut lp, cmd),
+            Ok(cmd) => {
+                if process_command(&ssh, &mut settings, &tx, &mut lp, cmd) {
+                    return;
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         // drain anything queued while we were busy
         while let Ok(cmd) = rx.try_recv() {
-            process_command(&ssh, &mut settings, &tx, &mut lp, cmd);
+            if process_command(&ssh, &mut settings, &tx, &mut lp, cmd) {
+                return;
+            }
         }
 
         if lp.paused {
@@ -766,13 +775,14 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
     }
 }
 
+/// returns true when the watcher should exit (Stop command)
 fn process_command(
     ssh: &Ssh,
     settings: &mut Settings,
     tx: &Sender<Event>,
     lp: &mut Loop,
     cmd: Command,
-) {
+) -> bool {
     let host = &ssh.host;
     match cmd {
         Command::SetNotify(on) => {
@@ -789,7 +799,7 @@ fn process_command(
         }
         Command::TogglePause(target) => {
             if target != *host {
-                return;
+                return false;
             }
             lp.paused = !lp.paused;
             let _ = tx.send(Event::Log(
@@ -804,7 +814,7 @@ fn process_command(
         }
         Command::RestartMaster(target) => {
             if target != *host {
-                return;
+                return false;
             }
             // manual restarts reset the backoff so they take effect now
             lp.master_failures = 0;
@@ -842,13 +852,13 @@ fn process_command(
         }
         Command::RetryAlt(target, port) => {
             if target != *host {
-                return;
+                return false;
             }
             let Some(prev) = lp.registry.get(&port) else {
-                return;
+                return false;
             };
             if !prev.conflict {
-                return;
+                return false;
             }
             let Some(alt) = pick_free_port(&prev.bind, port) else {
                 let _ = tx.send(Event::Log(
@@ -856,7 +866,7 @@ fn process_command(
                     Level::Warn,
                     format!("⚠ :{port}   no free local port found near :{port}"),
                 ));
-                return;
+                return false;
             };
             let mut fwd = prev.clone();
             fwd.alt_local = Some(alt);
@@ -900,9 +910,35 @@ fn process_command(
                 snapshot(&lp.registry, &lp.rev),
             ));
         }
+        Command::Stop(target, drop_forwards) => {
+            if target != *host {
+                return false;
+            }
+            if drop_forwards {
+                let n = lp.registry.len();
+                for f in lp.registry.values() {
+                    let _ = ssh.cancel_forward(&f.spec());
+                }
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    format!("disconnected — dropped {n} forward(s)"),
+                ));
+            } else {
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    "disconnected — forwards left up via ControlPersist".into(),
+                ));
+            }
+            lp.registry.clear();
+            lp.rev.clear();
+            let _ = tx.send(Event::Snapshot(host.clone(), Vec::new()));
+            return true;
+        }
         Command::Drop(target, port) => {
             if target != *host {
-                return;
+                return false;
             }
             let had_error = lp
                 .registry
@@ -928,6 +964,7 @@ fn process_command(
             }
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -1080,8 +1117,22 @@ mod tests {
             }
         }
         assert!(saw_notify, "watcher did not apply SetNotify broadcast");
+        // Stop for a foreign host is ignored; Stop for our host makes the
+        // watcher log and EXIT while the command channel is still alive
+        cmd_tx.send(Command::Stop("host-b".into(), false)).unwrap();
+        cmd_tx.send(Command::Stop("host-a".into(), false)).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_stop = false;
+        while std::time::Instant::now() < deadline && !saw_stop {
+            if let Ok(Event::Log(_, _, m)) = rx.recv_timeout(Duration::from_millis(100)) {
+                if m.contains("disconnected") {
+                    saw_stop = true;
+                }
+            }
+        }
+        assert!(saw_stop, "watcher did not acknowledge Stop");
+        handle.join().unwrap(); // returns only because Stop ended the loop
         drop(cmd_tx);
-        handle.join().unwrap();
         std::env::set_var("PATH", old_path);
     }
 

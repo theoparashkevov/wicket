@@ -47,9 +47,10 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) {
         }
         return;
     }
-    if app.confirm_drop.is_some() {
+    if app.confirm_drop.is_some() || app.confirm_stop.is_some() {
         if matches!(m.kind, MouseEventKind::Down(_)) {
             app.confirm_drop = None;
+            app.confirm_stop = None;
         }
         return;
     }
@@ -196,7 +197,10 @@ pub(super) fn handle_key(
             if let Some(i) = app.list_state.selected() {
                 if let Some(h) = app.ssh_hosts.get(i) {
                     let alias = h.alias.clone();
-                    if !tx.contains_key(&alias) {
+                    if tx.contains_key(&alias) {
+                        // already watched → disconnect (asks about forwards)
+                        app.confirm_stop = Some(alias);
+                    } else {
                         match spawn_host(alias.clone()) {
                             Some(sender) => {
                                 tx.insert(alias.clone(), sender);
@@ -212,9 +216,6 @@ pub(super) fn handle_key(
                                 format!("could not start watcher for {alias}"),
                             )),
                         }
-                    } else {
-                        app.flash =
-                            Some((format!("already watching {alias}"), MUTED, Instant::now()));
                     }
                 }
             }
@@ -239,7 +240,17 @@ pub(super) fn handle_key(
             } else {
                 app.log_height_override = None;
                 app.confirm_drop = None;
+                app.confirm_stop = None;
                 app.show_help = false;
+            }
+        }
+        _ if app.confirm_stop.is_some() => {
+            // y = drop forwards and disconnect; n/Enter = disconnect and
+            // keep them; anything else cancels
+            match key.code {
+                KeyCode::Char('y') => stop_host(app, tx, true),
+                KeyCode::Char('n') | KeyCode::Enter => stop_host(app, tx, false),
+                _ => app.confirm_stop = None,
             }
         }
         _ if app.confirm_drop.is_some() => {
@@ -382,6 +393,35 @@ pub(super) fn handle_key(
         _ => {}
     }
     false
+}
+
+/// disconnect a host after the confirm prompt: send Stop (the watcher
+/// exits after handling it), drop the command channel, and scrub all
+/// per-host TUI state
+fn stop_host(app: &mut App, tx: &mut BTreeMap<String, Sender<Command>>, drop_forwards: bool) {
+    let Some(host) = app.confirm_stop.take() else {
+        return;
+    };
+    if let Some(sender) = tx.remove(&host) {
+        let _ = sender.send(Command::Stop(host.clone(), drop_forwards));
+        // sender dropped here → the watcher's channel disconnects and its
+        // loop returns even if the Stop send raced a dead receiver
+    }
+    app.masters.remove(&host);
+    app.paused.remove(&host);
+    app.polls.remove(&host);
+    app.prev_ports.remove(&host);
+    app.contexts.remove(&host);
+    app.entries.retain(|e| e.host != host);
+    let n = app.active_list_len();
+    match app.list_state.selected() {
+        Some(i) if i >= n => app
+            .list_state
+            .select(if n == 0 { None } else { Some(n - 1) }),
+        None if n > 0 => app.list_state.select(Some(0)),
+        _ => {}
+    }
+    app.flash = Some((format!("− disconnected {host}"), MUTED, Instant::now()));
 }
 
 /// apply a ←/→ (or Enter) change to the selected settings row
@@ -847,6 +887,77 @@ mod tests {
             );
         }
         assert!(app.confirm_drop.is_none());
+    }
+
+    fn host_entry(alias: &str) -> crate::sshconfig::HostEntry {
+        crate::sshconfig::HostEntry {
+            alias: alias.into(),
+            hostname: None,
+            user: None,
+            port: None,
+            control_master: None,
+            control_path: None,
+            control_persist: None,
+        }
+    }
+
+    #[test]
+    fn enter_on_watched_host_prompts_disconnect_and_y_drops_forwards() {
+        let mut app = test_app();
+        app.show_hosts = true;
+        app.ssh_hosts = vec![host_entry("a")];
+        app.masters.insert("a".into(), Health::Up);
+        app.polls.insert("a".into(), 5);
+        app.entries = vec![test_entry("a", 80)];
+        app.list_state.select(Some(0));
+        let (_, sent) = key(&mut app, KeyCode::Enter);
+        assert_eq!(app.confirm_stop.as_deref(), Some("a"));
+        assert!(sent.is_empty()); // nothing until the prompt is answered
+        let (_, sent) = key(&mut app, KeyCode::Char('y'));
+        assert!(matches!(sent.as_slice(), [Command::Stop(h, true)] if h == "a"));
+        assert!(app.confirm_stop.is_none());
+        // all per-host state scrubbed
+        assert!(!app.masters.contains_key("a"));
+        assert!(!app.polls.contains_key("a"));
+        assert!(app.entries.is_empty());
+    }
+
+    #[test]
+    fn disconnect_prompt_n_keeps_forwards_esc_cancels() {
+        let mut app = test_app();
+        app.show_hosts = true;
+        app.ssh_hosts = vec![host_entry("a")];
+        app.masters.insert("a".into(), Health::Up);
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Enter);
+        let (_, sent) = key(&mut app, KeyCode::Esc);
+        assert!(app.confirm_stop.is_none());
+        assert!(sent.is_empty());
+        assert!(app.masters.contains_key("a")); // still connected
+        key(&mut app, KeyCode::Enter);
+        let (_, sent) = key(&mut app, KeyCode::Char('n'));
+        assert!(matches!(sent.as_slice(), [Command::Stop(h, false)] if h == "a"));
+    }
+
+    #[test]
+    fn enter_on_unwatched_host_spawns_watcher() {
+        let mut app = test_app();
+        app.show_hosts = true;
+        app.ssh_hosts = vec![host_entry("new")];
+        app.list_state.select(Some(0));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut map = BTreeMap::new();
+        map.insert("other".to_string(), tx);
+        let spawned = std::cell::Cell::new(false);
+        handle_key(&mut app, press(KeyCode::Enter), &mut map, &mut |alias| {
+            assert_eq!(alias, "new");
+            spawned.set(true);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            Some(tx)
+        });
+        assert!(spawned.get());
+        assert!(map.contains_key("new"));
+        assert!(app.confirm_stop.is_none());
     }
 
     #[test]
