@@ -13,14 +13,14 @@ use std::time::{Duration, Instant};
 pub(super) const ACCENT: Color = Color::Rgb(94, 234, 212); // #5eead4
 pub(super) const MUTED: Color = Color::Rgb(120, 128, 138);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ViewMode {
     Compact,
     Normal,
     Detailed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SortMode {
     /// by host, then port (default)
     Port,
@@ -422,5 +422,330 @@ pub(super) fn handle_event(
                 let _ = req.3.send(None);
             }
         }
+    }
+}
+
+/// bare App for unit tests (no terminal, no watcher threads)
+#[cfg(test)]
+pub(super) fn test_app() -> App {
+    App {
+        entries: Vec::new(),
+        masters: BTreeMap::new(),
+        paused: BTreeMap::new(),
+        prev_ports: BTreeMap::new(),
+        contexts: BTreeMap::new(),
+        polls: BTreeMap::new(),
+        log: Vec::new(),
+        list_state: ListState::default(),
+        view: ViewMode::Normal,
+        log_level: Level::Info,
+        log_scroll: 0,
+        confirm_drop: None,
+        flash: None,
+        log_height_override: None,
+        show_help: false,
+        show_settings: false,
+        settings_sel: 0,
+        notify: false,
+        show_hosts: false,
+        ssh_hosts: Vec::new(),
+        term_height: 0,
+        mouse: None,
+        resize_drag: false,
+        list_area: ratatui::layout::Rect::default(),
+        log_area: ratatui::layout::Rect::default(),
+        sort: SortMode::Port,
+        filter: None,
+        filter_input: None,
+        askpass: None,
+        askpass_queue: VecDeque::new(),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_entry(host: &str, port: u16) -> Entry {
+    Entry {
+        host: host.to_string(),
+        fwd: Forward {
+            port,
+            remote: port,
+            bind: "127.0.0.1".to_string(),
+            since: Instant::now(),
+            error: None,
+            attempts: 1,
+            error_since: None,
+            last_error: None,
+            reverse: false,
+            conns: None,
+            raw_spec: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_mode_cycles_through_all_three() {
+        let mut v = ViewMode::Compact;
+        v = v.next();
+        assert!(matches!(v, ViewMode::Normal));
+        v = v.next();
+        assert!(matches!(v, ViewMode::Detailed));
+        v = v.next();
+        assert!(matches!(v, ViewMode::Compact));
+        // prev is the inverse of next
+        for start in [ViewMode::Compact, ViewMode::Normal, ViewMode::Detailed] {
+            assert_eq!(start.next().prev(), start);
+        }
+    }
+
+    #[test]
+    fn view_mode_parse() {
+        assert_eq!(ViewMode::parse("compact"), Some(ViewMode::Compact));
+        assert_eq!(ViewMode::parse("normal"), Some(ViewMode::Normal));
+        assert_eq!(ViewMode::parse(""), Some(ViewMode::Normal));
+        assert_eq!(ViewMode::parse("detailed"), Some(ViewMode::Detailed));
+        assert_eq!(ViewMode::parse("bogus"), None);
+    }
+
+    #[test]
+    fn sort_mode_cycles() {
+        assert_eq!(SortMode::Port.next(), SortMode::Age);
+        assert_eq!(SortMode::Age.next(), SortMode::PortGlobal);
+        assert_eq!(SortMode::PortGlobal.next(), SortMode::Port);
+        assert_eq!(
+            SortMode::PortGlobal.next().next().next(),
+            SortMode::PortGlobal
+        );
+    }
+
+    #[test]
+    fn parse_level_values() {
+        assert_eq!(parse_level("debug"), Some(Level::Debug));
+        assert_eq!(parse_level("info"), Some(Level::Info));
+        assert_eq!(parse_level(""), Some(Level::Info));
+        assert_eq!(parse_level("warn"), Some(Level::Warn));
+        assert_eq!(parse_level("trace"), None);
+    }
+
+    #[test]
+    fn fmt_elapsed_units() {
+        assert_eq!(fmt_elapsed(Duration::from_secs(5)), "5s");
+        assert_eq!(fmt_elapsed(Duration::from_secs(59)), "59s");
+        assert_eq!(fmt_elapsed(Duration::from_secs(60)), "1m00s");
+        assert_eq!(fmt_elapsed(Duration::from_secs(3599)), "59m59s");
+        assert_eq!(fmt_elapsed(Duration::from_secs(3600)), "1h00m");
+        assert_eq!(fmt_elapsed(Duration::from_secs(3661)), "1h01m");
+    }
+
+    #[test]
+    fn visible_default_sort_is_host_then_port() {
+        let mut app = test_app();
+        app.entries = vec![
+            test_entry("b", 3000),
+            test_entry("a", 8080),
+            test_entry("a", 80),
+        ];
+        assert_eq!(app.visible(), vec![2, 1, 0]);
+    }
+
+    #[test]
+    fn visible_age_sort_oldest_first_within_host() {
+        let mut app = test_app();
+        let mut older = test_entry("a", 9000);
+        older.fwd.since = Instant::now() - Duration::from_secs(60);
+        app.entries = vec![test_entry("a", 1000), older];
+        app.sort = SortMode::Age;
+        assert_eq!(app.visible(), vec![1, 0]);
+    }
+
+    #[test]
+    fn visible_port_global_sort_ignores_host() {
+        let mut app = test_app();
+        app.entries = vec![
+            test_entry("a", 9000),
+            test_entry("b", 80),
+            test_entry("a", 3000),
+        ];
+        app.sort = SortMode::PortGlobal;
+        assert_eq!(app.visible(), vec![1, 2, 0]);
+    }
+
+    #[test]
+    fn visible_filter_matches_host_port_remote_case_insensitive() {
+        let mut app = test_app();
+        app.entries = vec![
+            test_entry("Web-1", 8080),
+            test_entry("db", 5432),
+            test_entry("cache", 6379),
+        ];
+        app.filter = Some("WEB".into());
+        assert_eq!(app.visible(), vec![0]);
+        app.filter = Some("5432".into());
+        assert_eq!(app.visible(), vec![1]);
+        app.filter = Some("6".into()); // matches 6379 only
+        assert_eq!(app.visible(), vec![2]);
+        app.filter = Some("nope".into());
+        assert!(app.visible().is_empty());
+        app.filter = None;
+        assert_eq!(app.visible().len(), 3);
+    }
+
+    #[test]
+    fn selected_entry_respects_filter_and_host_browser() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 80), test_entry("b", 443)];
+        app.list_state.select(Some(1));
+        assert_eq!(app.selected_entry().map(|e| e.fwd.port), Some(443));
+        app.filter = Some("443".into());
+        app.list_state.select(Some(0));
+        assert_eq!(app.selected_entry().map(|e| e.host.as_str()), Some("b"));
+        app.show_hosts = true;
+        assert!(app.selected_entry().is_none());
+    }
+
+    #[test]
+    fn effective_log_height_follows_view_then_override() {
+        let mut app = test_app();
+        app.view = ViewMode::Compact;
+        assert_eq!(effective_log_height(&app), 0);
+        app.view = ViewMode::Normal;
+        assert_eq!(effective_log_height(&app), 8);
+        app.view = ViewMode::Detailed;
+        assert_eq!(effective_log_height(&app), 16);
+        app.log_height_override = Some(5);
+        assert_eq!(effective_log_height(&app), 5);
+    }
+
+    #[test]
+    fn set_log_height_at_clamps_and_ignores_footer_rows() {
+        let mut app = test_app();
+        app.term_height = 24;
+        // log_bottom = 23; row 10 → height 23-10-1 = 12
+        set_log_height_at(&mut app, 10);
+        assert_eq!(app.log_height_override, Some(12));
+        // too small → clamped to 3
+        set_log_height_at(&mut app, 21);
+        assert_eq!(app.log_height_override, Some(3));
+        // too big → clamped to term_height - 8 = 16
+        set_log_height_at(&mut app, 1);
+        assert_eq!(app.log_height_override, Some(16));
+        // on/below the footer: no change
+        app.log_height_override = None;
+        set_log_height_at(&mut app, 22);
+        assert_eq!(app.log_height_override, None);
+    }
+
+    #[test]
+    fn resize_grab_zone_is_border_plus_minus_one() {
+        let mut app = test_app();
+        app.term_height = 24;
+        app.log_area = ratatui::layout::Rect::new(0, 15, 80, 8);
+        app.view = ViewMode::Normal; // height 8 → border row 23-8 = 15
+        assert!(in_resize_grab_zone(&app, 14));
+        assert!(in_resize_grab_zone(&app, 15));
+        assert!(in_resize_grab_zone(&app, 16));
+        assert!(!in_resize_grab_zone(&app, 17));
+        // hover requires the mouse inside the log's columns and no active drag
+        app.mouse = Some((5, 15));
+        assert!(resize_hover(&app));
+        app.mouse = Some((200, 15));
+        assert!(!resize_hover(&app));
+        app.mouse = Some((5, 15));
+        app.resize_drag = true;
+        assert!(!resize_hover(&app));
+        // no log panel → no border at all
+        app.resize_drag = false;
+        app.log_area = ratatui::layout::Rect::default();
+        assert!(!in_resize_grab_zone(&app, 15));
+    }
+
+    #[test]
+    fn snapshot_replaces_host_entries_and_clamps_selection() {
+        let mut app = test_app();
+        handle_event(
+            &mut app,
+            Event::Snapshot(
+                "a".into(),
+                vec![test_entry("a", 80).fwd, test_entry("a", 443).fwd],
+            ),
+            &mut None,
+        );
+        handle_event(
+            &mut app,
+            Event::Snapshot("b".into(), vec![test_entry("b", 22).fwd]),
+            &mut None,
+        );
+        assert_eq!(app.entries.len(), 3);
+        assert_eq!(app.list_state.selected(), Some(0));
+        app.list_state.select(Some(2));
+        // a's snapshot shrinks to one forward → selection clamps to the new len
+        handle_event(
+            &mut app,
+            Event::Snapshot("a".into(), vec![test_entry("a", 80).fwd]),
+            &mut None,
+        );
+        assert_eq!(app.entries.len(), 2);
+        assert_eq!(app.list_state.selected(), Some(1));
+        // empty snapshot everywhere → selection cleared
+        handle_event(&mut app, Event::Snapshot("a".into(), vec![]), &mut None);
+        handle_event(&mut app, Event::Snapshot("b".into(), vec![]), &mut None);
+        assert_eq!(app.list_state.selected(), None);
+    }
+
+    #[test]
+    fn log_is_capped_at_500_lines() {
+        let mut app = test_app();
+        for i in 0..505 {
+            handle_event(
+                &mut app,
+                Event::Log("h".into(), Level::Info, format!("line {i}")),
+                &mut None,
+            );
+        }
+        assert_eq!(app.log.len(), 500);
+        assert_eq!(app.log[0].2, "line 5");
+    }
+
+    #[test]
+    fn askpass_queue_caps_at_eight_and_cancels_the_rest() {
+        let mut app = test_app();
+        let mut cancels = Vec::new();
+        for _ in 0..10 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            handle_event(
+                &mut app,
+                Event::AskPass("h".into(), "pw?".into(), tx),
+                &mut None,
+            );
+            cancels.push(rx);
+        }
+        assert!(app.askpass.is_some());
+        assert_eq!(app.askpass_queue.len(), 8);
+        // the 10th prompt found the queue full and was cancelled
+        assert_eq!(cancels[9].try_recv(), Ok(None));
+        assert!(cancels[8].try_recv().is_err()); // still pending
+    }
+
+    #[test]
+    fn config_event_updates_view_and_level() {
+        let mut app = test_app();
+        handle_event(
+            &mut app,
+            Event::Config(Some("detailed".into()), Some("debug".into())),
+            &mut None,
+        );
+        assert_eq!(app.view, ViewMode::Detailed);
+        assert_eq!(app.log_level, Level::Debug);
+        // invalid values are ignored
+        handle_event(
+            &mut app,
+            Event::Config(Some("bogus".into()), Some("trace".into())),
+            &mut None,
+        );
+        assert_eq!(app.view, ViewMode::Detailed);
+        assert_eq!(app.log_level, Level::Debug);
     }
 }

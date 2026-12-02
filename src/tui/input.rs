@@ -404,3 +404,379 @@ fn change_setting(app: &mut App, tx: &BTreeMap<String, Sender<Command>>, dir: i8
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::app::{test_app, test_entry, ViewMode};
+    use super::*;
+    use crate::watcher::Health;
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// run one key press against a fresh command map; returns (quit, sent commands)
+    fn key(app: &mut App, code: KeyCode) -> (bool, Vec<Command>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut map = BTreeMap::new();
+        map.insert("a".to_string(), tx);
+        let quit = handle_key(app, press(code), &mut map, &mut |_| None);
+        (quit, rx.try_iter().collect())
+    }
+
+    #[test]
+    fn q_quits_when_no_popup_is_open() {
+        let mut app = test_app();
+        let (quit, _) = key(&mut app, KeyCode::Char('q'));
+        assert!(quit);
+    }
+
+    #[test]
+    fn q_is_swallowed_by_the_askpass_popup() {
+        // the popup arm comes first: while it is open every key (including
+        // q) edits the prompt input instead of quitting
+        let mut app = test_app();
+        let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+        app.askpass = Some(("h".into(), "pw?".into(), String::new(), reply_tx));
+        let (quit, _) = key(&mut app, KeyCode::Char('q'));
+        assert!(!quit);
+        assert_eq!(app.askpass.as_ref().map(|r| r.2.as_str()), Some("q"));
+    }
+
+    #[test]
+    fn non_press_events_are_ignored() {
+        let mut app = test_app();
+        let mut key_ev = press(KeyCode::Char('q'));
+        key_ev.kind = KeyEventKind::Release;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut map = BTreeMap::new();
+        map.insert("a".to_string(), tx);
+        assert!(!handle_key(&mut app, key_ev, &mut map, &mut |_| None));
+    }
+
+    #[test]
+    fn view_cycle_keys() {
+        let mut app = test_app();
+        key(&mut app, KeyCode::Char('v'));
+        assert_eq!(app.view, ViewMode::Detailed);
+        key(&mut app, KeyCode::Char('V'));
+        assert_eq!(app.view, ViewMode::Normal);
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.view, ViewMode::Detailed);
+        key(&mut app, KeyCode::BackTab);
+        assert_eq!(app.view, ViewMode::Normal);
+    }
+
+    #[test]
+    fn verbosity_keys_step_and_saturate() {
+        let mut app = test_app();
+        assert_eq!(app.log_level, Level::Info);
+        key(&mut app, KeyCode::Char('+'));
+        assert_eq!(app.log_level, Level::Debug);
+        key(&mut app, KeyCode::Char('+'));
+        assert_eq!(app.log_level, Level::Debug); // saturated
+        key(&mut app, KeyCode::Char('-'));
+        assert_eq!(app.log_level, Level::Info);
+        key(&mut app, KeyCode::Char('-'));
+        assert_eq!(app.log_level, Level::Warn);
+        key(&mut app, KeyCode::Char('-'));
+        assert_eq!(app.log_level, Level::Warn); // saturated
+    }
+
+    #[test]
+    fn log_scroll_keys() {
+        let mut app = test_app();
+        key(&mut app, KeyCode::PageUp);
+        assert_eq!(app.log_scroll, 5);
+        key(&mut app, KeyCode::PageUp);
+        assert_eq!(app.log_scroll, 10);
+        key(&mut app, KeyCode::PageDown);
+        assert_eq!(app.log_scroll, 5);
+        key(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.log_scroll, 0);
+        key(&mut app, KeyCode::PageDown); // saturates at 0
+        assert_eq!(app.log_scroll, 0);
+        key(&mut app, KeyCode::Char('g'));
+        assert_eq!(app.log_scroll, u16::MAX / 2);
+    }
+
+    #[test]
+    fn jk_selection_clamps_to_list_bounds() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 80), test_entry("a", 443)];
+        key(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.list_state.selected(), Some(0));
+        key(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.list_state.selected(), Some(1));
+        key(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.list_state.selected(), Some(1)); // clamped
+        key(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.list_state.selected(), Some(0));
+        key(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.list_state.selected(), Some(0)); // clamped
+    }
+
+    #[test]
+    fn d_asks_confirmation_and_y_sends_drop() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 8080)];
+        app.list_state.select(Some(0));
+        let (quit, sent) = key(&mut app, KeyCode::Char('d'));
+        assert!(!quit);
+        assert_eq!(app.confirm_drop, Some(("a".into(), 8080)));
+        assert!(sent.is_empty()); // nothing sent before confirmation
+        let (_, sent) = key(&mut app, KeyCode::Char('y'));
+        assert!(matches!(sent.as_slice(), [Command::Drop(h, 8080)] if h == "a"));
+        assert!(app.confirm_drop.is_none());
+    }
+
+    #[test]
+    fn drop_confirmation_cancels_on_any_other_key() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 8080)];
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Char('d'));
+        let (_, sent) = key(&mut app, KeyCode::Char('n'));
+        assert!(sent.is_empty());
+        assert!(app.confirm_drop.is_none());
+    }
+
+    #[test]
+    fn d_on_reverse_forward_flashes_instead_of_confirming() {
+        let mut app = test_app();
+        let mut e = test_entry("a", 8080);
+        e.fwd.reverse = true;
+        app.entries = vec![e];
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Char('d'));
+        assert!(app.confirm_drop.is_none());
+        assert!(app.flash.is_some());
+    }
+
+    #[test]
+    fn p_toggles_pause_and_sends_command() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 80)];
+        app.list_state.select(Some(0));
+        let (_, sent) = key(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.paused.get("a"), Some(&true));
+        assert!(matches!(sent.as_slice(), [Command::TogglePause(h)] if h == "a"));
+        let (_, _) = key(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.paused.get("a"), Some(&false));
+    }
+
+    #[test]
+    fn m_sends_restart_master_for_selected_host() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 80)];
+        app.list_state.select(Some(0));
+        let (_, sent) = key(&mut app, KeyCode::Char('m'));
+        assert!(matches!(sent.as_slice(), [Command::RestartMaster(h)] if h == "a"));
+    }
+
+    #[test]
+    fn filter_prompt_editing_and_apply() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("web", 80), test_entry("db", 5432)];
+        key(&mut app, KeyCode::Char('/'));
+        assert_eq!(app.filter_input.as_deref(), Some(""));
+        for c in ['d', 'b'] {
+            key(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(app.filter_input.as_deref(), Some("db"));
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.filter_input.as_deref(), Some("d"));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.filter.as_deref(), Some("d"));
+        assert_eq!(app.filter_input, None);
+        assert_eq!(app.list_state.selected(), Some(0));
+        // Esc clears the active filter before touching anything else
+        app.log_height_override = Some(5);
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.filter, None);
+        assert_eq!(app.log_height_override, Some(5));
+        // with no filter, Esc resets the panel size
+        key(&mut app, KeyCode::Esc);
+        assert_eq!(app.log_height_override, None);
+    }
+
+    #[test]
+    fn empty_filter_input_applies_as_no_filter() {
+        let mut app = test_app();
+        key(&mut app, KeyCode::Char('/'));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.filter, None);
+    }
+
+    #[test]
+    fn bracket_keys_resize_log_panel_within_bounds() {
+        let mut app = test_app();
+        app.term_height = 24;
+        app.view = ViewMode::Normal; // height 8
+        key(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.log_height_override, Some(9));
+        key(&mut app, KeyCode::Char('['));
+        key(&mut app, KeyCode::Char('['));
+        assert_eq!(app.log_height_override, Some(7));
+        // lower bound: never below 3
+        for _ in 0..10 {
+            key(&mut app, KeyCode::Char('['));
+        }
+        assert_eq!(app.log_height_override, Some(3));
+        // upper bound: term_height - 8 = 16
+        for _ in 0..30 {
+            key(&mut app, KeyCode::Char(']'));
+        }
+        assert_eq!(app.log_height_override, Some(16));
+    }
+
+    #[test]
+    fn help_popup_swallows_keys_until_closed() {
+        let mut app = test_app();
+        key(&mut app, KeyCode::Char('?'));
+        assert!(app.show_help);
+        key(&mut app, KeyCode::Char('q')); // swallowed, does not quit
+        assert!(app.show_help);
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.show_help);
+    }
+
+    #[test]
+    fn settings_panel_navigation_and_close() {
+        let mut app = test_app();
+        key(&mut app, KeyCode::F(2));
+        assert!(app.show_settings);
+        key(&mut app, KeyCode::Char('j'));
+        key(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.settings_sel, 2);
+        for _ in 0..10 {
+            key(&mut app, KeyCode::Char('j'));
+        }
+        assert_eq!(app.settings_sel, SETTINGS_ROWS - 1); // clamped
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.show_settings);
+    }
+
+    #[test]
+    fn settings_view_row_cycles_view_mode() {
+        let mut app = test_app();
+        app.show_settings = true;
+        app.settings_sel = 0;
+        key(&mut app, KeyCode::Right);
+        assert_eq!(app.view, ViewMode::Detailed);
+        key(&mut app, KeyCode::Left);
+        assert_eq!(app.view, ViewMode::Normal);
+    }
+
+    #[test]
+    fn settings_notify_row_broadcasts_to_all_watchers() {
+        let mut app = test_app();
+        app.show_settings = true;
+        app.settings_sel = 2;
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        let mut map = BTreeMap::new();
+        map.insert("a".to_string(), tx_a);
+        map.insert("b".to_string(), tx_b);
+        handle_key(&mut app, press(KeyCode::Right), &mut map, &mut |_| None);
+        assert!(app.notify);
+        assert!(matches!(rx_a.try_recv(), Ok(Command::SetNotify(true))));
+        assert!(matches!(rx_b.try_recv(), Ok(Command::SetNotify(true))));
+    }
+
+    #[test]
+    fn settings_pause_all_only_flips_hosts_that_need_it() {
+        let mut app = test_app();
+        app.show_settings = true;
+        app.settings_sel = 3;
+        app.masters.insert("a".into(), Health::Up);
+        app.masters.insert("b".into(), Health::Up);
+        app.paused.insert("a".into(), true); // a already paused, b not
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        let mut map = BTreeMap::new();
+        map.insert("a".to_string(), tx_a);
+        map.insert("b".to_string(), tx_b);
+        handle_key(&mut app, press(KeyCode::Right), &mut map, &mut |_| None);
+        assert!(rx_a.try_recv().is_err()); // a stays as-is
+        assert!(matches!(rx_b.try_recv(), Ok(Command::TogglePause(_)))); // b flips
+    }
+
+    #[test]
+    fn mouse_click_selects_list_row() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 80), test_entry("a", 443)];
+        app.list_area = ratatui::layout::Rect::new(0, 0, 80, 10);
+        let click = |row| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, click(3)); // row 3 - border = index 2 → out of range
+        assert_eq!(app.list_state.selected(), None);
+        handle_mouse(&mut app, click(2)); // index 1
+        assert_eq!(app.list_state.selected(), Some(1));
+    }
+
+    #[test]
+    fn mouse_wheel_scrolls_log_and_list() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 80), test_entry("a", 443)];
+        app.list_area = ratatui::layout::Rect::new(0, 0, 80, 10);
+        app.log_area = ratatui::layout::Rect::new(0, 10, 80, 8);
+        let wheel = |kind, row| MouseEvent {
+            kind,
+            column: 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp, 12));
+        assert_eq!(app.log_scroll, 3);
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollDown, 12));
+        assert_eq!(app.log_scroll, 0);
+        app.list_state.select(Some(1));
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollUp, 5));
+        assert_eq!(app.list_state.selected(), Some(0));
+        handle_mouse(&mut app, wheel(MouseEventKind::ScrollDown, 5));
+        assert_eq!(app.list_state.selected(), Some(1));
+    }
+
+    #[test]
+    fn mouse_drag_resizes_log_panel() {
+        let mut app = test_app();
+        app.term_height = 24;
+        app.view = ViewMode::Normal; // log height 8, border row 15
+        app.log_area = ratatui::layout::Rect::new(0, 15, 80, 8);
+        let ev = |kind, row| MouseEvent {
+            kind,
+            column: 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, ev(MouseEventKind::Down(MouseButton::Left), 15));
+        assert!(app.resize_drag);
+        assert_eq!(app.log_height_override, Some(7)); // 23-15-1
+                                                      // drag follows the cursor even outside the log panel
+        handle_mouse(&mut app, ev(MouseEventKind::Drag(MouseButton::Left), 10));
+        assert_eq!(app.log_height_override, Some(12));
+        handle_mouse(&mut app, ev(MouseEventKind::Up(MouseButton::Left), 10));
+        assert!(!app.resize_drag);
+    }
+
+    #[test]
+    fn askpass_popup_swallows_keys_and_queues() {
+        let mut app = test_app();
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        app.askpass = Some(("h".into(), "pw?".into(), String::new(), reply_tx));
+        key(&mut app, KeyCode::Char('s')); // must not toggle host browser
+        assert!(!app.show_hosts);
+        key(&mut app, KeyCode::Char('e'));
+        key(&mut app, KeyCode::Char('c'));
+        key(&mut app, KeyCode::Backspace);
+        assert_eq!(app.askpass.as_ref().map(|r| r.2.as_str()), Some("se"));
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(reply_rx.try_recv(), Ok(Some("se".to_string())));
+        assert!(app.askpass.is_none());
+    }
+}
