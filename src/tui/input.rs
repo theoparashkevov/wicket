@@ -66,17 +66,26 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) {
         // the same row asks to drop the forward (same flow as 'd')
         MouseEventKind::Down(MouseButton::Left) if in_rect(app.list_area) => {
             let row = (m.row - app.list_area.y - 1) as usize; // border row
+                                                              // in the compact grid a row holds several cells side by side
+            let idx = if app.compact_cols > 0 {
+                let col = ((m.column.saturating_sub(app.list_area.x + 1)) as usize
+                    / app.compact_col_w.max(1))
+                .min(app.compact_cols - 1);
+                row * app.compact_cols + col
+            } else {
+                row
+            };
             let len = app.active_list_len();
-            if row < len {
-                app.list_state.select(Some(row));
+            if idx < len {
+                app.list_state.select(Some(idx));
                 let now = Instant::now();
                 let double = !app.show_hosts
                     && app
                         .last_click
-                        .is_some_and(|(r, t)| r == row && now.duration_since(t) < DOUBLE_CLICK);
+                        .is_some_and(|(r, t)| r == idx && now.duration_since(t) < DOUBLE_CLICK);
                 // a recognized double-click resets the timer so a third
                 // click doesn't chain into another drop prompt
-                app.last_click = if double { None } else { Some((row, now)) };
+                app.last_click = if double { None } else { Some((idx, now)) };
                 if double {
                     request_drop(app);
                 }
@@ -1140,6 +1149,34 @@ mod tests {
         assert!(spawned.get());
         assert!(map.contains_key("new"));
         assert!(app.confirm_stop.is_none());
+    }
+
+    #[test]
+    fn mouse_click_maps_to_the_cell_in_the_compact_grid() {
+        let mut app = test_app();
+        app.entries = (0..6)
+            .map(|i| test_entry(&format!("h{i}"), 8000 + i as u16))
+            .collect();
+        app.list_area = ratatui::layout::Rect::new(0, 0, 80, 10);
+        app.compact_cols = 3;
+        app.compact_col_w = 20;
+        let click = |app: &mut App, col, row| {
+            handle_mouse(
+                app,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+        };
+        click(&mut app, 21 + 1, 1); // row 0, cell 1 → entry 1
+        assert_eq!(app.list_state.selected(), Some(1));
+        click(&mut app, 41 + 1, 2); // row 1, cell 2 → entry 5
+        assert_eq!(app.list_state.selected(), Some(5));
+        click(&mut app, 1, 3); // row 2 would be entry 6 — out of range
+        assert_eq!(app.list_state.selected(), Some(5));
     }
 
     #[test]

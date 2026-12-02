@@ -84,6 +84,8 @@ pub fn run(
         ssh_hosts: crate::sshconfig::parse(),
         term_height: 0,
         term_width: 0,
+        compact_cols: 0,
+        compact_col_w: 0,
         mouse: None,
         resize_drag: false,
         last_click: None,

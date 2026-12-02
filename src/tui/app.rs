@@ -178,6 +178,10 @@ pub(super) struct App {
     pub(super) show_log_detail: bool,
     /// terminal width at last layout (with term_height, gates focus)
     pub(super) term_width: u16,
+    /// compact-grid geometry at last render: columns (>1 = grid active)
+    /// and cell width; mouse hit-testing maps clicks to cells
+    pub(super) compact_cols: usize,
+    pub(super) compact_col_w: usize,
     /// active ssh password/passphrase popup (swallows keys until answered)
     pub(super) askpass: Option<AskPassReq>,
     /// further prompts queued behind the active one
@@ -536,6 +540,8 @@ pub(super) fn test_app() -> App {
         ssh_hosts: Vec::new(),
         term_height: 0,
         term_width: 0,
+        compact_cols: 0,
+        compact_col_w: 0,
         mouse: None,
         resize_drag: false,
         last_click: None,

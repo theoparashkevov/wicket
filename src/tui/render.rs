@@ -8,7 +8,7 @@ use crate::watcher::{Health, Level};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use std::time::Duration;
 
 fn whoami() -> String {
@@ -139,7 +139,8 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     } else {
         let vis = app.visible();
         let view = if small { ViewMode::Compact } else { app.view };
-        vis.iter()
+        let lines: Vec<Line> = vis
+            .iter()
             .map(|&i| {
                 let e = &app.entries[i];
                 let host = &e.host;
@@ -180,9 +181,42 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 if let Some(r) = rev {
                     line.spans.insert(0, r);
                 }
-                ListItem::new(truncate_line(line, row_width))
+                truncate_line(line, row_width)
             })
-            .collect()
+            .collect();
+        if view == ViewMode::Compact {
+            // compact = density: on wide panels the rows pack into a grid
+            // of fixed-width cells instead of one entry per line
+            const MIN_COL_W: usize = 24;
+            let cols = (row_width / MIN_COL_W).max(1);
+            let col_w = (row_width / cols).max(1);
+            app.compact_cols = if cols > 1 { cols } else { 0 };
+            app.compact_col_w = col_w;
+            let sel = app.list_state.selected();
+            lines
+                .chunks(cols)
+                .enumerate()
+                .map(|(r, chunk)| {
+                    let mut spans: Vec<Span> = Vec::new();
+                    for (c, cell) in chunk.iter().enumerate() {
+                        let idx = r * cols + c;
+                        let mut cell = cell.clone();
+                        if sel == Some(idx) {
+                            for sp in &mut cell.spans {
+                                sp.style = sp.style.add_modifier(Modifier::REVERSED);
+                            }
+                        }
+                        let pad = col_w.saturating_sub(cell.width());
+                        spans.extend(cell.spans);
+                        spans.push(Span::raw(" ".repeat(pad)));
+                    }
+                    ListItem::new(Line::from(spans))
+                })
+                .collect()
+        } else {
+            app.compact_cols = 0;
+            lines.into_iter().map(ListItem::new).collect()
+        }
     };
 
     let title = if app.show_hosts {
@@ -214,6 +248,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     } else {
         ACCENT
     };
+    let grid = app.compact_cols > 0;
     let list = List::new(items)
         .block(
             Block::default()
@@ -221,9 +256,21 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(list_border)),
         )
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
-        .highlight_symbol("  ");
-    f.render_stateful_widget(list, list_chunk, &mut app.list_state);
+        .highlight_style(if grid {
+            // the selected CELL is highlighted during packing instead
+            Style::default()
+        } else {
+            Style::default().add_modifier(Modifier::REVERSED)
+        })
+        .highlight_symbol(if grid { "" } else { "  " });
+    if grid {
+        // selection is per entry; the widget scrolls by grid row
+        let mut row_state = ListState::default()
+            .with_selected(app.list_state.selected().map(|i| i / app.compact_cols));
+        f.render_stateful_widget(list, list_chunk, &mut row_state);
+    } else {
+        f.render_stateful_widget(list, list_chunk, &mut app.list_state);
+    }
     if let Some(card) = card_chunk {
         render_detail_card(f, card, app);
     }
@@ -1134,6 +1181,34 @@ mod tests {
         for row in s.lines() {
             assert!(row.chars().count() <= 90);
         }
+    }
+
+    #[test]
+    fn compact_view_packs_a_grid_on_wide_terminals() {
+        let mut app = test_app();
+        app.view = ViewMode::Compact;
+        app.entries = (0..6)
+            .map(|i| test_entry(&format!("h{i}"), 8000 + i as u16))
+            .collect();
+        let s = draw(&mut app, 150, 30);
+        assert!(app.compact_cols >= 2, "cols = {}", app.compact_cols);
+        // row-major packing: the first grid row holds several entries
+        let row = s.lines().find(|l| l.contains(":8000")).unwrap();
+        assert!(row.contains(":8001"), "row: {row}");
+        // very narrow terminals fall back to one entry per line
+        let mut app = test_app();
+        app.view = ViewMode::Compact;
+        app.entries = vec![test_entry("h0", 8000), test_entry("h1", 8001)];
+        let _ = draw(&mut app, 40, 20);
+        assert_eq!(app.compact_cols, 0);
+    }
+
+    #[test]
+    fn normal_view_never_uses_the_grid() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("dev-a", 8080)];
+        let _ = draw(&mut app, 150, 30);
+        assert_eq!(app.compact_cols, 0);
     }
 
     #[test]
