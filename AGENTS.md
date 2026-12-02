@@ -79,9 +79,12 @@ watcher thread per host; the TUI routes commands by host).
 ## TUI keybinds
 
 - `q` quit · `↑↓`/`jk` select · `d` drop forward (double-clicking a row
-  does the same) · `a` retry a port-conflicted forward on a free alternate
-  local port · `m` restart selected host's master · `p` pause selected
-  host · `c`/`y` copy selected forward's `ssh -L` command to clipboard
+  does the same) · `x` disconnect the selected forward's host (same y/n
+  prompt as the browser) · `a` retry a port-conflicted forward on a free
+  alternate local port · `m` restart selected host's master · `p` pause
+  selected host · `c`/`y` copy selected forward's `ssh -L` command to
+  clipboard. The footer's hint strip leads with the essentials
+  (`q`/`s`/`jk`/`Tab`/`d`/`x`) and degrades gracefully on narrow terminals.
 - `v`/`V` next/previous view mode: compact (max density, log hidden; on
   wide terminals the forwards pack into a grid of fixed-width cells —
   `App::compact_cols`/`compact_col_w` carry the geometry for mouse

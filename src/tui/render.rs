@@ -471,9 +471,11 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     // dropped (never clipped mid-word) and the help hint closes the line
     const HINTS: &[(&str, &str)] = &[
         (" q ", "quit"),
+        (" s ", "hosts"),
         ("↑↓/jk", "select"),
         (" Tab ", "focus"),
         (" d ", "drop"),
+        (" x ", "disconnect"),
         (" c ", "copy"),
         (" m ", "master"),
         (" p ", "pause"),
@@ -747,6 +749,10 @@ const HELP_ROWS: &[(&str, &str)] = &[
         "settings panel (view, log level, notifications, pause all)",
     ),
     ("d", "drop selected forward (asks y/n)"),
+    (
+        "x",
+        "disconnect the selected forward's host (y drops its forwards, n keeps them)",
+    ),
     ("a", "retry a port-conflicted forward on a free local port"),
     ("c or y", "copy selected forward's ssh -L/-R command"),
     ("m", "restart selected host's master connection"),
