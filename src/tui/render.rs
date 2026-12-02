@@ -145,6 +145,10 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 let e = &app.entries[i];
                 let host = &e.host;
                 let fwd = &e.fwd;
+                let waiting = app
+                    .pending
+                    .contains(&(e.host.clone(), fwd.port))
+                    .then(|| Span::styled("⏳ ", Style::default().fg(Color::Yellow)));
                 let warn = fwd.error.as_ref().map(|_| {
                     if fwd.conflict {
                         Span::styled("✖ ", Style::default().fg(Color::Red))
@@ -176,6 +180,9 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                     ]),
                 };
                 if let Some(w) = warn {
+                    line.spans.insert(0, w);
+                }
+                if let Some(w) = waiting {
                     line.spans.insert(0, w);
                 }
                 if let Some(r) = rev {
@@ -433,10 +440,14 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     // (view/verbosity/filter), then keybinds
     let mut spans: Vec<Span> = Vec::new();
     for (host, health) in &app.masters {
-        let (dot, color) = match health {
-            Health::Up => ("●", Color::Green),
-            Health::Degraded => ("●", Color::Yellow),
-            Health::Down => ("●", Color::Red),
+        let (dot, color) = if app.pending_master.contains(host) {
+            ("◌", Color::Yellow) // restart in flight until Master event lands
+        } else {
+            match health {
+                Health::Up => ("●", Color::Green),
+                Health::Degraded => ("●", Color::Yellow),
+                Health::Down => ("●", Color::Red),
+            }
         };
         spans.push(Span::styled(dot, Style::default().fg(color)));
         let poll = app
@@ -1215,6 +1226,18 @@ mod tests {
         app.entries = vec![test_entry("dev-a", 8080)];
         let _ = draw(&mut app, 150, 30);
         assert_eq!(app.compact_cols, 0);
+    }
+
+    #[test]
+    fn pending_actions_show_hourglass_and_pending_master_dot() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("dev-a", 8080)];
+        app.masters.insert("dev-a".into(), Health::Up);
+        app.pending.insert(("dev-a".into(), 8080));
+        app.pending_master.insert("dev-a".into());
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains('⏳'));
+        assert!(s.contains('◌'));
     }
 
     #[test]

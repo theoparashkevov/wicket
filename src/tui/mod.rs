@@ -86,6 +86,8 @@ pub fn run(
         term_width: 0,
         compact_cols: 0,
         compact_col_w: 0,
+        pending: std::collections::BTreeSet::new(),
+        pending_master: std::collections::BTreeSet::new(),
         mouse: None,
         resize_drag: false,
         last_click: None,
