@@ -62,17 +62,33 @@ pub fn log_dir() -> PathBuf {
     PathBuf::from("wicket")
 }
 
-/// `YYYYMMDDHHMMSS` for the current time (UTC-independent, local time),
-/// computed by hand — no chrono dependency.
+/// `YYYYMMDDHHMMSS` in local time — log filenames must agree with the
+/// local-time line prefixes, and the day-based session rollover must
+/// happen at local midnight, not UTC midnight.
 fn timestamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    let t = secs as libc::time_t;
+    // SAFETY: localtime_r writes to the provided tm and returns either
+    // null or a pointer to it; no other thread state is touched.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { !libc::localtime_r(&t, &mut tm).is_null() } {
+        return format!(
+            "{:04}{:02}{:02}{:02}{:02}{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        );
+    }
+    // fall back to hand-rolled UTC (Howard Hinnant's civil-from-days)
     let days = secs.div_euclid(86400);
     let tod = secs.rem_euclid(86400);
     let (h, m, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
-    // civil-from-days (Howard Hinnant's algorithm)
     let z = days + 719468;
     let era = z.div_euclid(146097);
     let doe = z.rem_euclid(146097);
@@ -282,6 +298,36 @@ fn parse_string_list(value: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::{load_from_str, log_path, open_log_file, parse_port_list, parse_string_list};
+
+    #[test]
+    fn timestamp_is_local_time_not_utc() {
+        // regression: the log filename used to be UTC while line prefixes
+        // were local; pin the local-time contract via an independent
+        // localtime_r reading (allow a second of skew)
+        let stamp = super::timestamp();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as libc::time_t;
+        let mut expected = String::new();
+        for t in [now, now + 1] {
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            assert!(!unsafe { libc::localtime_r(&t, &mut tm) }.is_null());
+            expected = format!(
+                "{:04}{:02}{:02}{:02}{:02}{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec
+            );
+            if stamp == expected {
+                return;
+            }
+        }
+        panic!("timestamp {stamp} is not local time (expected {expected})");
+    }
 
     #[test]
     fn log_path_lives_under_xdg_state_home_with_timestamp() {

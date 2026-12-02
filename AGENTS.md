@@ -109,8 +109,10 @@ watcher thread per host; the TUI routes commands by host).
 - Forwards survive quitting the TUI via ControlPersist.
 - Every log line is mirrored to the session log file:
   `<log_dir>/wicket-YYYYMMDDHHMMSS.log` (log dir: `$XDG_STATE_HOME/wicket`,
-  fallback `~/.local/state/wicket`), in both TUI and headless mode. A session
-  = calendar day: restarts resume today's file, a new day starts a new file.
+  fallback `~/.local/state/wicket`), in both TUI and headless mode. The
+  timestamp is local time, matching the line prefixes. A session
+  = local calendar day: restarts resume today's file, a new day starts a
+  new file.
   Best-effort: an unwritable location is silently skipped. Files are never
   rotated or cleaned up.
 - Password / key-passphrase prompts are answered in a TUI popup (SSH_ASKPASS

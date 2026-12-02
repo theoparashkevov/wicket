@@ -298,56 +298,49 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
     let mut last_poll_error: Option<Instant> = None;
     let mut last_conn_poll: Option<Instant> = None;
 
+    // wicket drives everything through ControlMaster multiplexing: with no
+    // ControlPath there is no master socket, every `ssh -O` fails, and the
+    // loop would just restart every poll forever. Refuse loudly, once —
+    // before any "watching" banner or per-setting warnings, so the log
+    // never claims a host is watched when it isn't.
+    if ssh.control_path().is_none() {
+        let _ = tx.send(Event::Master(host.clone(), Health::Down));
+        let _ = tx.send(Event::Log(
+            host.clone(),
+            Level::Warn,
+            "no ControlMaster/ControlPath in effective ssh config — not watching; \
+             add `ControlMaster auto`, `ControlPath ~/.ssh/cm-%r@%h:%p` and \
+             `ControlPersist 10m` to this host's stanza in ~/.ssh/config (see README)"
+                .into(),
+        ));
+        let _ = tx.send(Event::Snapshot(host.clone(), Vec::new()));
+        return;
+    }
+
     let _ = tx.send(Event::Log(
         host.clone(),
         Level::Info,
         format!(
-            "watching {} (settings.poll {}s) — forwards survive Ctrl-C via ControlPersist",
-            ssh.host,
+            "watching — polling every {}s; forwards survive Ctrl-C via ControlPersist",
             settings.poll.as_secs()
         ),
     ));
 
-    // --- ssh config validation ---
+    // --- ssh config validation (ControlPath presence already verified) ---
     let hosts_cfg = sshconfig::parse();
     match sshconfig::lookup(&hosts_cfg, &ssh.host) {
         Some(entry) => {
             for w in entry.wicket_warnings() {
-                let _ = tx.send(Event::Log(
-                    host.clone(),
-                    Level::Warn,
-                    format!("{}: {w}", ssh.host),
-                ));
+                let _ = tx.send(Event::Log(host.clone(), Level::Warn, w));
             }
         }
         None => {
             let _ = tx.send(Event::Log(
                 host.clone(),
                 Level::Warn,
-                format!(
-                    "{}: not found in ~/.ssh/config — is the alias a typo?",
-                    ssh.host
-                ),
+                "not found in ~/.ssh/config — is the alias a typo?".into(),
             ));
         }
-    }
-
-    // wicket drives everything through ControlMaster multiplexing: with no
-    // ControlPath there is no master socket, every `ssh -O` fails, and the
-    // loop would just restart every poll forever. Refuse loudly, once.
-    if ssh.control_path().is_none() {
-        let _ = tx.send(Event::Master(host.clone(), Health::Down));
-        let _ = tx.send(Event::Log(
-            host.clone(),
-            Level::Warn,
-            format!(
-                "{}: no ControlPath in effective ssh config — not watching; \
-                 add ControlMaster/ControlPath/ControlPersist to ~/.ssh/config",
-                ssh.host
-            ),
-        ));
-        let _ = tx.send(Event::Snapshot(host.clone(), Vec::new()));
-        return;
     }
 
     // --- SSH context detection (before reconcile tears anything down) ---
@@ -803,7 +796,7 @@ fn process_command(
                 host.clone(),
                 Level::Info,
                 if lp.paused {
-                    "lp.paused".into()
+                    "paused".into()
                 } else {
                     "resumed".into()
                 },
@@ -1065,7 +1058,7 @@ mod tests {
         let mut saw_pause = false;
         while std::time::Instant::now() < deadline && !saw_pause {
             if let Ok(Event::Log(_, _, m)) = rx.recv_timeout(Duration::from_millis(100)) {
-                if m == "lp.paused" {
+                if m == "paused" {
                     saw_pause = true;
                 }
             }
