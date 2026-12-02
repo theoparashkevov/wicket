@@ -9,12 +9,13 @@ binary, and repo directory are all named `wicket`.
 ## Layout
 
 - `src/main.rs` — CLI arg parsing and thread wiring only. No logic lives here.
-- `src/ssh.rs` — the ONLY place that spawns processes. Thin adapter over
-  the OpenSSH CLI; transport must stay OpenSSH (ControlMaster etc.).
-  Also hosts the clipboard helper (`copy_to_clipboard`), which has nothing
-  to do with SSH but needs to spawn tools (`wl-copy`/`xclip`/`pbcopy`).
+- `src/ssh.rs` — the ONLY place that spawns `ssh` processes. Thin adapter
+  over the OpenSSH CLI; transport must stay OpenSSH (ControlMaster etc.).
   Spawns every ssh with `SSH_ASKPASS=<wicket itself>` +
   `SSH_ASKPASS_REQUIRE=force` when the askpass socket env is set.
+- `src/clipboard.rs` — the clipboard helper (`copy_to_clipboard`); spawns
+  `wl-copy`/`xclip`/`pbcopy`. Nothing to do with SSH — it lives apart from
+  `ssh.rs` for that reason.
 - `src/askpass.rs` — the SSH_ASKPASS bridge (pure socket/IPC, no processes):
   `wicket --askpass` re-exec helper, per-user Unix socket, and the acceptor
   thread that turns prompts into `Event::AskPass` for the TUI popup. ssh

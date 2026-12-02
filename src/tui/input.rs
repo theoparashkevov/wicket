@@ -285,7 +285,7 @@ pub(super) fn handle_key(
             if let Some(e) = app.selected_entry() {
                 let flag = if e.fwd.reverse { "-R" } else { "-L" };
                 let cmd = format!("ssh {flag} {} {}", e.fwd.spec(), e.host);
-                match crate::ssh::copy_to_clipboard(&cmd) {
+                match crate::clipboard::copy_to_clipboard(&cmd) {
                     Ok(()) => app.log.push((
                         Level::Info,
                         super::app::fmt_time(),
