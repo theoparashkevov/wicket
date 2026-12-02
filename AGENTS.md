@@ -82,10 +82,12 @@ watcher thread per host; the TUI routes commands by host).
   does the same) · `a` retry a port-conflicted forward on a free alternate
   local port · `m` restart selected host's master · `p` pause selected
   host · `c`/`y` copy selected forward's `ssh -L` command to clipboard
-- `v`/`V` next/previous view mode: compact (max density, log hidden) /
-  normal (list + log) / detailed (dashboard: the list shares its row with
-  a labeled detail card for the selected forward — status, spec, exact
-  ssh command, uptime, attempts, conns, last error)
+- `v`/`V` next/previous view mode: compact (max density, log hidden; on
+  wide terminals the forwards pack into a grid of fixed-width cells —
+  `App::compact_cols`/`compact_col_w` carry the geometry for mouse
+  hit-testing) / normal (list + log) / detailed (dashboard: the list
+  shares its row with a labeled detail card for the selected forward —
+  status, spec, exact ssh command, uptime, attempts, conns, last error)
 - `Tab`/`Shift-Tab` switch focus between the forwards list and the log
   panel (only while the log is visible). The focused panel gets the accent
   border. With the log focused: `j`/`k` move a log cursor (`g`/`G` jump to
