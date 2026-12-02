@@ -1,0 +1,556 @@
+//! All drawing: list panel, log panel, footer, flash banner, and the
+//! help / settings / askpass popups.
+
+use super::app::{
+    effective_log_height, fmt_elapsed, resize_hover, App, SortMode, ViewMode, ACCENT, MUTED,
+};
+use crate::watcher::{Health, Level};
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+use std::time::Duration;
+
+fn whoami() -> String {
+    std::env::var("USER").unwrap_or_else(|_| "?".into())
+}
+
+pub(super) fn level_color(level: Level) -> Color {
+    match level {
+        Level::Debug => MUTED,
+        Level::Info => Color::White,
+        Level::Warn => Color::Yellow,
+    }
+}
+
+pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
+    app.term_height = f.area().height;
+    let area = f.area();
+    // small-terminal degradation: below ~80x24 drop to a minimal layout —
+    // full-width list, tiny log, no side-by-side anything
+    let small = area.width < 80 || area.height < 24;
+    let show_log = !small && app.view != ViewMode::Compact;
+    let log_height = if small { 3 } else { effective_log_height(app) };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(6),
+            Constraint::Length(log_height),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    app.list_area = chunks[0];
+    app.log_area = if show_log {
+        chunks[1]
+    } else {
+        Default::default()
+    };
+
+    let items: Vec<ListItem> = if app.show_hosts {
+        app.ssh_hosts
+            .iter()
+            .map(|h| {
+                let watched = app.masters.contains_key(&h.alias);
+                let dot = if watched {
+                    Span::styled("● ", Style::default().fg(Color::Green))
+                } else {
+                    Span::styled("○ ", Style::default().fg(MUTED))
+                };
+                let target = h.hostname.clone().unwrap_or_else(|| "(no HostName)".into());
+                let user = h.user.clone().unwrap_or_else(whoami);
+                let mut spans = vec![
+                    dot,
+                    Span::styled(format!("{:<20} ", h.alias), Style::default().fg(ACCENT)),
+                    Span::raw(format!("{user}@{target} ")),
+                ];
+                if let Some(p) = h.port {
+                    spans.push(Span::styled(format!(":{p} "), Style::default().fg(MUTED)));
+                }
+                let multiplexed = matches!(h.control_master.as_deref(), Some("auto") | Some("yes"))
+                    && h.control_path.is_some();
+                if multiplexed {
+                    spans.push(Span::styled("⚡ ", Style::default().fg(Color::Green)));
+                }
+                if let Some(persist) = &h.control_persist {
+                    spans.push(Span::styled(
+                        format!("∞ {persist} "),
+                        Style::default().fg(MUTED),
+                    ));
+                }
+                for w in h.wicket_warnings() {
+                    spans.push(Span::styled(
+                        format!("⚠ {w} "),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect()
+    } else {
+        let vis = app.visible();
+        let view = if small { ViewMode::Compact } else { app.view };
+        vis.iter()
+            .map(|&i| {
+                let e = &app.entries[i];
+                let host = &e.host;
+                let fwd = &e.fwd;
+                let warn = fwd
+                    .error
+                    .as_ref()
+                    .map(|_| Span::styled("⚠ ", Style::default().fg(Color::Yellow)));
+                let rev = fwd
+                    .reverse
+                    .then(|| Span::styled("⇤R ", Style::default().fg(Color::LightBlue)));
+                let local = format!("{}:{}", fwd.bind, fwd.port);
+                let remote = format!("{host}:{}", fwd.remote);
+                let arrow = if fwd.reverse { "<-" } else { "->" };
+                let mut line = match view {
+                    ViewMode::Compact => Line::from(vec![
+                        Span::styled(format!("{host} "), Style::default().fg(MUTED)),
+                        Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                        Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
+                    ]),
+                    ViewMode::Normal => Line::from(vec![
+                        Span::styled(format!("{host} "), Style::default().fg(MUTED)),
+                        Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                        Span::raw(format!("{local} ")),
+                        Span::styled(arrow, Style::default().fg(MUTED)),
+                        Span::raw(format!(" {remote}  ")),
+                        Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
+                    ]),
+                    ViewMode::Detailed => {
+                        let mut spans = vec![
+                            Span::styled(format!("{host} "), Style::default().fg(MUTED)),
+                            Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
+                            Span::raw(format!("{local} ")),
+                            Span::styled(arrow, Style::default().fg(MUTED)),
+                            Span::raw(format!(" {remote}  ")),
+                            Span::styled(
+                                format!("⏱ {}  ", fmt_elapsed(fwd.since.elapsed())),
+                                Style::default().fg(MUTED),
+                            ),
+                        ];
+                        if fwd.attempts > 1 {
+                            spans.push(Span::raw(format!("↻ {} attempts  ", fwd.attempts)));
+                        }
+                        if let Some(n) = fwd.conns {
+                            spans.push(Span::raw(format!("⧉ {n} conn  ")));
+                        }
+                        if let Some(d) = fwd.last_error {
+                            spans.push(Span::styled(
+                                format!("last error {}  ", fmt_elapsed(d)),
+                                Style::default().fg(Color::Yellow),
+                            ));
+                        }
+                        spans.push(Span::styled(fwd.spec(), Style::default().fg(MUTED)));
+                        Line::from(spans)
+                    }
+                };
+                if let Some(w) = warn {
+                    line.spans.insert(0, w);
+                }
+                if let Some(r) = rev {
+                    line.spans.insert(0, r);
+                }
+                ListItem::new(line)
+            })
+            .collect()
+    };
+
+    let title = if app.show_hosts {
+        format!(
+            " ssh hosts · {} in ~/.ssh/config · Enter watch · s back ",
+            app.ssh_hosts.len()
+        )
+    } else {
+        let mut title = format!(
+            " forwards · {} active across {} host(s) [{}] ",
+            app.entries.len(),
+            app.masters.len(),
+            app.view.label()
+        );
+        if app.sort != SortMode::Port {
+            title.push_str(&format!("⇅:{} ", app.sort.label()));
+        }
+        if let Some(f) = &app.filter {
+            title.push_str(&format!("⌕\"{f}\" "));
+        }
+        if app.filter.is_some() || app.sort != SortMode::Port {
+            title.push_str("(Esc clear) ");
+        }
+        title
+    };
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT)),
+        )
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("  ");
+    f.render_stateful_widget(list, chunks[0], &mut app.list_state);
+
+    // transient event banner; auto-clears after 3s
+    if let Some((msg, color, since)) = &app.flash {
+        if since.elapsed() > Duration::from_secs(3) {
+            app.flash = None;
+        } else {
+            use ratatui::layout::{Alignment, Rect};
+            let area = Rect {
+                x: f.area().width.saturating_sub(msg.len() as u16 + 6) / 2,
+                y: 0,
+                width: (msg.len() as u16 + 6).min(f.area().width),
+                height: 1,
+            };
+            let banner = Paragraph::new(format!("  {msg}  "))
+                .style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(*color)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .alignment(Alignment::Center);
+            f.render_widget(ratatui::widgets::Clear, area);
+            f.render_widget(banner, area);
+        }
+    }
+
+    if show_log {
+        let visible: Vec<Line> = app
+            .log
+            .iter()
+            .filter(|(l, _, _)| *l >= app.log_level)
+            .map(|(l, t, m)| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("{t} {:<5} ", format!("{l:?}").to_lowercase()),
+                        Style::default().fg(level_color(*l)),
+                    ),
+                    Span::raw(m),
+                ])
+            })
+            .collect();
+        let inner_height = chunks[1].height.saturating_sub(2) as usize;
+        let max_scroll = visible.len().saturating_sub(inner_height) as u16;
+        app.log_scroll = app.log_scroll.min(max_scroll);
+        let scrolled = app.log_scroll > 0;
+        let mut title = format!(
+            " log [{}]{} ",
+            format!("{:?}", app.log_level).to_lowercase(),
+            if scrolled { " · scrolled" } else { "" }
+        );
+        let border_color = if app.resize_drag {
+            title.push_str("⇕ resize ");
+            Color::Green
+        } else if resize_hover(app) {
+            title.push_str("⇕ drag ");
+            Color::Yellow
+        } else {
+            MUTED
+        };
+        let log = Paragraph::new(visible)
+            .block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(border_color)),
+            )
+            .scroll((max_scroll - app.log_scroll, 0));
+        f.render_widget(log, chunks[1]);
+    }
+
+    if let Some((host, port)) = &app.confirm_drop {
+        let prompt = Line::from(vec![
+            Span::styled(
+                " drop ",
+                Style::default().fg(Color::Black).bg(Color::Yellow),
+            ),
+            Span::raw(format!(" {host}:{port} ?  ")),
+            Span::styled(" y ", Style::default().fg(ACCENT)),
+            Span::raw("confirm · "),
+            Span::styled(" any other key ", Style::default().fg(ACCENT)),
+            Span::raw("cancel"),
+        ]);
+        f.render_widget(Paragraph::new(prompt), chunks[2]);
+        return;
+    }
+
+    if let Some(input) = &app.filter_input {
+        let prompt = Line::from(vec![
+            Span::styled(" filter ", Style::default().fg(Color::Black).bg(ACCENT)),
+            Span::raw(format!(" {input}")),
+            Span::styled("▏", Style::default().fg(ACCENT)),
+            Span::raw("  "),
+            Span::styled(" Enter ", Style::default().fg(ACCENT)),
+            Span::raw("apply · "),
+            Span::styled(" Esc ", Style::default().fg(ACCENT)),
+            Span::raw("cancel"),
+        ]);
+        f.render_widget(Paragraph::new(prompt), chunks[2]);
+        return;
+    }
+
+    // footer: one dot + label per host (with poll interval), then global state
+    // (view/verbosity/filter), then keybinds
+    let mut spans: Vec<Span> = Vec::new();
+    for (host, health) in &app.masters {
+        let (dot, color) = match health {
+            Health::Up => ("●", Color::Green),
+            Health::Degraded => ("●", Color::Yellow),
+            Health::Down => ("●", Color::Red),
+        };
+        spans.push(Span::styled(dot, Style::default().fg(color)));
+        let poll = app
+            .polls
+            .get(host)
+            .map(|s| format!(" {s}s"))
+            .unwrap_or_default();
+        let mut label = format!(" {host}{poll} ");
+        if app.paused.get(host).copied().unwrap_or(false) {
+            label = format!("{label}⏸ ");
+        }
+        spans.push(Span::raw(label));
+    }
+    spans.extend([
+        Span::styled(" · ", Style::default().fg(MUTED)),
+        Span::raw(format!("[{}] ", app.view.label())),
+        Span::raw(format!(
+            "[{}]",
+            format!("{:?}", app.log_level).to_lowercase()
+        )),
+    ]);
+    if let Some(f) = &app.filter {
+        spans.extend([
+            Span::raw(" filter:"),
+            Span::styled(format!("\"{f}\""), Style::default().fg(ACCENT)),
+        ]);
+    }
+    spans.extend([
+        Span::raw(" · "),
+        Span::styled(" q ", Style::default().fg(ACCENT)),
+        Span::raw("quit · "),
+        Span::styled("↑↓/jk", Style::default().fg(ACCENT)),
+        Span::raw(" select · "),
+        Span::styled(" d ", Style::default().fg(ACCENT)),
+        Span::raw("drop · "),
+        Span::styled(" c ", Style::default().fg(ACCENT)),
+        Span::raw("copy · "),
+        Span::styled(" m ", Style::default().fg(ACCENT)),
+        Span::raw("master · "),
+        Span::styled(" p ", Style::default().fg(ACCENT)),
+        Span::raw("pause · "),
+        Span::styled(" v ", Style::default().fg(ACCENT)),
+        Span::raw("view · "),
+        Span::styled(" / ", Style::default().fg(ACCENT)),
+        Span::raw("filter · "),
+        Span::styled(" S ", Style::default().fg(ACCENT)),
+        Span::raw("sort · "),
+        Span::styled(" +/- ", Style::default().fg(ACCENT)),
+        Span::raw("verbosity · "),
+        Span::styled(" ? ", Style::default().fg(ACCENT)),
+        Span::raw("help"),
+    ]);
+    f.render_widget(Paragraph::new(Line::from(spans)), chunks[2]);
+
+    if app.show_help {
+        render_help(f);
+    }
+    if app.show_settings {
+        render_settings(f, app);
+    }
+    if let Some((host, prompt, input, _)) = &app.askpass {
+        render_askpass(f, host, prompt, input, !app.askpass_queue.is_empty());
+    }
+}
+
+fn render_askpass(f: &mut ratatui::Frame, host: &str, prompt: &str, input: &str, queued: bool) {
+    use ratatui::layout::{Alignment, Rect};
+    use ratatui::widgets::Clear;
+
+    let width = 54u16.min(f.area().width.saturating_sub(4));
+    let height = 8u16.min(f.area().height.saturating_sub(2));
+    let area = Rect {
+        x: f.area().width.saturating_sub(width) / 2,
+        y: f.area().height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    let masked: String = input.chars().map(|_| '●').collect();
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(" host ", Style::default().fg(Color::Black).bg(ACCENT)),
+            Span::raw(format!(" {host}")),
+        ]),
+        Line::from(prompt.to_string()),
+        Line::from(""),
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(&masked, Style::default().fg(ACCENT)),
+            Span::styled("▏", Style::default().fg(ACCENT)),
+        ]),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" Enter ", Style::default().fg(ACCENT)),
+            Span::raw("submit · "),
+            Span::styled(" Esc ", Style::default().fg(ACCENT)),
+            Span::raw("cancel"),
+            if queued {
+                Span::styled(" · +1 more queued", Style::default().fg(Color::Yellow))
+            } else {
+                Span::raw("")
+            },
+        ]),
+    ];
+    let block = Block::default()
+        .title(" ssh — password / passphrase ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    let para = Paragraph::new(lines)
+        .block(block)
+        .alignment(Alignment::Left);
+    f.render_widget(Clear, area);
+    f.render_widget(para, area);
+}
+
+const HELP_ROWS: &[(&str, &str)] = &[
+    ("↑/↓ or j/k", "select a forward"),
+    (
+        "F2 / Ctrl-s",
+        "settings panel (view, log level, notifications, pause all)",
+    ),
+    ("d", "drop selected forward (asks y/n)"),
+    ("c or y", "copy selected forward's ssh -L/-R command"),
+    ("m", "restart selected host's master connection"),
+    ("p", "pause/resume polling the selected host"),
+    ("v / Tab", "next view mode (compact → normal → detailed)"),
+    ("V / Shift-Tab", "previous view mode"),
+    ("+ / -", "raise/lower log verbosity (debug/info/warn)"),
+    ("PgUp/PgDown", "scroll the log"),
+    ("g / G", "jump to oldest/newest log line"),
+    ("[ / ]", "shrink/grow the log panel"),
+    (
+        "drag (mouse)",
+        "resize the log panel (border glows yellow, green while dragging)",
+    ),
+    ("click / wheel", "select + scroll the list and log"),
+    ("s", "toggle the ~/.ssh/config host browser"),
+    ("S", "cycle sort order (host/port → age → port)"),
+    ("/ or f", "filter forwards (host/port/substring)"),
+    ("Esc (with filter)", "clear the active filter"),
+    ("Enter (in browser)", "start watching the selected host"),
+    ("Esc", "reset panel size, cancel prompts, close help"),
+    ("?", "toggle this help"),
+    ("q", "quit (forwards survive via ControlPersist)"),
+];
+
+/// number of editable rows in the settings panel
+pub(super) const SETTINGS_ROWS: usize = 4;
+
+fn render_settings(f: &mut ratatui::Frame, app: &App) {
+    use ratatui::layout::{Alignment, Rect};
+    use ratatui::widgets::Clear;
+
+    let width = 46u16.min(f.area().width.saturating_sub(4));
+    let height = (SETTINGS_ROWS as u16 + 5).min(f.area().height.saturating_sub(2));
+    let area = Rect {
+        x: f.area().width.saturating_sub(width) / 2,
+        y: f.area().height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    let all_paused = !app.masters.is_empty()
+        && app
+            .masters
+            .keys()
+            .all(|h| app.paused.get(h).copied().unwrap_or(false));
+    let rows: [(&str, String); SETTINGS_ROWS] = [
+        ("view", format!("‹ {} ›", app.view.label())),
+        ("log level", format!("‹ {} ›", app.log_level.label())),
+        (
+            "notifications",
+            format!("‹ {} ›", if app.notify { "on" } else { "off" }),
+        ),
+        (
+            "all hosts",
+            if all_paused {
+                "‹ resume all ›".into()
+            } else {
+                "‹ pause all ›".into()
+            },
+        ),
+    ];
+    let mut lines = Vec::new();
+    for (i, (name, value)) in rows.iter().enumerate() {
+        let sel = i == app.settings_sel;
+        lines.push(Line::from(vec![
+            Span::styled(if sel { " › " } else { "   " }, Style::default().fg(ACCENT)),
+            Span::styled(format!("{name:<14}"), Style::default().fg(MUTED)),
+            Span::styled(
+                value.clone(),
+                if sel {
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+        ]));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" ↑↓ ", Style::default().fg(ACCENT)),
+        Span::raw("select · "),
+        Span::styled(" ←→ ", Style::default().fg(ACCENT)),
+        Span::raw("change · "),
+        Span::styled(" F2 ", Style::default().fg(ACCENT)),
+        Span::raw("/"),
+        Span::styled(" Ctrl-s ", Style::default().fg(ACCENT)),
+        Span::raw("close"),
+    ]));
+    let block = Block::default()
+        .title(" settings ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    let para = Paragraph::new(lines)
+        .block(block)
+        .alignment(Alignment::Left);
+    f.render_widget(Clear, area);
+    f.render_widget(para, area);
+}
+
+fn render_help(f: &mut ratatui::Frame) {
+    use ratatui::layout::{Alignment, Rect};
+    use ratatui::widgets::{Clear, Wrap};
+
+    let width = 56u16.min(f.area().width.saturating_sub(4));
+    let height = (HELP_ROWS.len() as u16 + 4).min(f.area().height.saturating_sub(2));
+    let area = Rect {
+        x: f.area().width.saturating_sub(width) / 2,
+        y: f.area().height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+
+    let lines: Vec<Line> = HELP_ROWS
+        .iter()
+        .map(|(k, desc)| {
+            Line::from(vec![
+                Span::styled(format!(" {k:<16} "), Style::default().fg(ACCENT)),
+                Span::raw(*desc),
+            ])
+        })
+        .collect();
+
+    let block = Block::default()
+        .title(" keybinds — ? or Esc to close ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    let para = Paragraph::new(lines)
+        .block(block)
+        .alignment(Alignment::Left)
+        .wrap(Wrap { trim: false });
+    f.render_widget(Clear, area);
+    f.render_widget(para, area);
+}
