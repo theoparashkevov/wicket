@@ -124,6 +124,6 @@ stop via ControlPersist.
 ## Roadmap
 
 - [x] Reverse direction (`-R`) with an explicit allowlist — `dev-teo.remote = "9090=3000"`
-- [ ] Config file (~/.config/wicket.toml): per-host poll interval, skip/allow lists
+- [x] Config file (~/.config/wicket.toml): per-host poll interval, skip/allow lists
 - [x] Throughput counters per forward (like tunnel9) — `ss -tni` byte counters, rates in detailed view
 - [x] Pinned forwards (`forward_always`) — keep local listeners up before the remote app starts
