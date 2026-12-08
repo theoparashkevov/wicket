@@ -82,6 +82,12 @@ askpass_max = 3         # password/passphrase popup attempts per host before
 
 Unknown keys or malformed lines are skipped with a stderr warning.
 
+The config file is watched and hot-reloaded: `poll` (unless `--poll` was
+given), `include`/`exclude`, `forward_always`, per-host `bind`/`map`
+(applies to new forwards), per-host `remote` (delisted reverse forwards
+are cancelled live), `notify`, `askpass_max`, `view` and `log_level` all
+apply without a restart. Changing `host`/`hosts`/`import` still needs one.
+
 ## Keys
 
 | key      | action                     |

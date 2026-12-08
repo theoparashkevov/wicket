@@ -674,16 +674,22 @@ pub(super) fn handle_event(
         Event::Meta(host, secs) => {
             app.polls.insert(host, secs);
         }
-        Event::Config(view, level) => {
-            if let Some(v) = view {
+        Event::Config(update) => {
+            if let Some(v) = update.view {
                 if let Some(mode) = ViewMode::parse(&v) {
                     app.view = mode;
                 }
             }
-            if let Some(l) = level {
+            if let Some(l) = update.log_level {
                 if let Some(level) = parse_level(&l) {
                     app.log_level = level;
                 }
+            }
+            if let Some(n) = update.notify {
+                app.notify = n;
+            }
+            if let Some(m) = update.askpass_max {
+                app.askpass_max = m;
             }
         }
         Event::AskPass(host, prompt, reply) => {
@@ -1189,22 +1195,35 @@ mod tests {
     }
 
     #[test]
-    fn config_event_updates_view_and_level() {
+    fn config_event_updates_view_level_notify_and_askpass_max() {
         let mut app = test_app();
         handle_event(
             &mut app,
-            Event::Config(Some("detailed".into()), Some("debug".into())),
+            Event::Config(crate::watcher::ConfigUpdate {
+                view: Some("detailed".into()),
+                log_level: Some("debug".into()),
+                notify: Some(true),
+                askpass_max: Some(7),
+            }),
             &mut None,
         );
         assert_eq!(app.view, ViewMode::Detailed);
         assert_eq!(app.log_level, Level::Debug);
-        // invalid values are ignored
+        assert!(app.notify);
+        assert_eq!(app.askpass_max, 7);
+        // invalid values are ignored; None fields leave state alone
         handle_event(
             &mut app,
-            Event::Config(Some("bogus".into()), Some("trace".into())),
+            Event::Config(crate::watcher::ConfigUpdate {
+                view: Some("bogus".into()),
+                log_level: Some("trace".into()),
+                ..Default::default()
+            }),
             &mut None,
         );
         assert_eq!(app.view, ViewMode::Detailed);
         assert_eq!(app.log_level, Level::Debug);
+        assert!(app.notify);
+        assert_eq!(app.askpass_max, 7);
     }
 }
