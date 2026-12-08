@@ -198,6 +198,34 @@ impl Ssh {
         .map(|o| o.status.success())
         .unwrap_or(false)
     }
+
+    /// Add a reverse (-R) forward: expose `remote_port` on the remote host,
+    /// tunneling to `local_port` on this machine.
+    pub fn add_reverse_forward(&self, spec: &str) -> Result<(), String> {
+        match self.run(&[
+            "-O".into(),
+            "forward".into(),
+            "-R".into(),
+            spec.to_string(),
+            self.host.clone(),
+        ]) {
+            Some(o) if o.status.success() => Ok(()),
+            Some(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+            None => Err("failed to spawn ssh".into()),
+        }
+    }
+
+    pub fn cancel_reverse_forward(&self, spec: &str) -> bool {
+        self.run(&[
+            "-O".into(),
+            "cancel".into(),
+            "-R".into(),
+            spec.to_string(),
+            self.host.clone(),
+        ])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    }
 }
 
 /// Parse `ss -tnH` output into per-local-port counts of established

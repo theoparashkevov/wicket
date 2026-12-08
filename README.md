@@ -66,6 +66,7 @@ poll = 5           # seconds between listener scans
 dev-teo.poll = 2   # per-host poll override (alias must not contain dots)
 dev-teo.bind = "0.0.0.0"        # local bind address for forwards
 dev-teo.map = "8080=80"         # local=remote port pairs
+dev-teo.remote = "9090=3000"    # reverse: expose remote 9090 → local 3000 (-R)
 view = "normal"    # compact | normal | detailed
 log_level = "info" # debug | info | warn
 include = [3000, 8080]  # if set, forward ONLY these ports
@@ -121,7 +122,7 @@ stop via ControlPersist.
 
 ## Roadmap
 
-- [ ] Reverse direction (`-R`) with an explicit allowlist
+- [x] Reverse direction (`-R`) with an explicit allowlist — `dev-teo.remote = "9090=3000"`
 - [ ] Config file (~/.config/wicket.toml): per-host poll interval, skip/allow lists
 - [x] Throughput counters per forward (like tunnel9) — `ss -tni` byte counters, rates in detailed view
 - [x] Pinned forwards (`forward_always`) — keep local listeners up before the remote app starts

@@ -265,6 +265,9 @@ pub struct Settings {
     pub exclude: Vec<u16>,
     /// ports to forward even when no remote listener is present (pinned)
     pub forward_always: Vec<u16>,
+    /// reverse forward allowlist: (remote_port, local_port) pairs to expose
+    /// via -R on the remote host
+    pub remote: Vec<(u16, u16)>,
     /// desktop notifications on forward add/drop
     pub notify: bool,
     // CLI --poll, if given; wins over any config reload
@@ -273,10 +276,15 @@ pub struct Settings {
 
 /// combined snapshot payload: wicket-owned local forwards first,
 /// then read-only reverse forwards
-fn snapshot(registry: &BTreeMap<u16, Forward>, rev: &BTreeMap<String, Forward>) -> Vec<Forward> {
+fn snapshot(
+    registry: &BTreeMap<u16, Forward>,
+    rev: &BTreeMap<String, Forward>,
+    rev_owned: &BTreeMap<String, Forward>,
+) -> Vec<Forward> {
     registry
         .values()
         .cloned()
+        .chain(rev_owned.values().cloned())
         .chain(rev.values().cloned())
         .collect()
 }
@@ -287,6 +295,9 @@ struct Loop {
     registry: BTreeMap<u16, Forward>,
     /// reverse forwards seen on the master, keyed by raw spec; read-only
     rev: BTreeMap<String, Forward>,
+    /// wicket-owned reverse forwards (from config `remote` allowlist),
+    /// keyed by raw spec
+    rev_owned: BTreeMap<String, Forward>,
     master_failures: u32,
     next_master_attempt: Option<Instant>,
     /// previous throughput sample for rate computation
@@ -307,6 +318,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
         paused: false,
         registry: BTreeMap::new(),
         rev: BTreeMap::new(),
+        rev_owned: BTreeMap::new(),
         master_failures: 0,
         next_master_attempt: None,
         last_throughput: None,
@@ -487,9 +499,10 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
             let _ = tx.send(Event::Master(host.clone(), Health::Down));
             lp.registry.clear();
             lp.rev.clear();
+            lp.rev_owned.clear();
             let _ = tx.send(Event::Snapshot(
                 host.clone(),
-                snapshot(&lp.registry, &lp.rev),
+                snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
             ));
             if lp.master_failures == 0 {
                 let _ = tx.send(Event::Log(
@@ -700,7 +713,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 if changed {
                     let _ = tx.send(Event::Snapshot(
                         host.clone(),
-                        snapshot(&lp.registry, &lp.rev),
+                        snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
                     ));
                 }
             }
@@ -717,13 +730,68 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
             }
         }
 
+        // --- wicket-owned reverse forwards (config `remote` allowlist) ---
+        // For each (remote_port, local_port) pair, ensure a -R forward exists.
+        // These are added after the local forwards so the master is up.
+        for &(remote_port, local_port) in &settings.remote {
+            let spec = format!("0.0.0.0:{remote_port}:127.0.0.1:{local_port}");
+            if lp.rev_owned.contains_key(&spec) {
+                continue; // already active
+            }
+            match ssh.add_reverse_forward(&spec) {
+                Ok(()) => {
+                    let _ = tx.send(Event::Log(
+                        host.clone(),
+                        Level::Info,
+                        format!(
+                            "reverse fwd :{remote_port}   (0.0.0.0:{remote_port} -> 127.0.0.1:{local_port})"
+                        ),
+                    ));
+                    lp.rev_owned.insert(
+                        spec.clone(),
+                        Forward {
+                            port: remote_port,
+                            remote: local_port,
+                            bind: "0.0.0.0".into(),
+                            since: Instant::now(),
+                            error: None,
+                            conflict: false,
+                            alt_local: None,
+                            attempts: 1,
+                            error_since: None,
+                            last_error: None,
+                            reverse: true,
+                            raw_spec: Some(spec),
+                            conns: None,
+                            bytes_sent: 0,
+                            bytes_received: 0,
+                            rate_sent: None,
+                            rate_received: None,
+                        },
+                    );
+                    let _ = tx.send(Event::Snapshot(
+                        host.clone(),
+                        snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(Event::Log(
+                        host.clone(),
+                        Level::Warn,
+                        format!("reverse fwd :{remote_port} failed: {e}"),
+                    ));
+                }
+            }
+        }
+
         // --- reverse forwards: read-only view of `-R` entries on the master ---
         // OpenSSH offers no uptime for these, and they may belong to other
         // tools, so wicket never adds or cancels them — it only reports.
+        // Wicket-owned reverse forwards (from `remote` config) are excluded.
         if let Some(listed) = ssh.list_forwards() {
             let observed: BTreeMap<String, Forward> = listed
                 .into_iter()
-                .filter(|l| l.reverse)
+                .filter(|l| l.reverse && !lp.rev_owned.contains_key(&l.spec))
                 .map(|l| {
                     let target_port = l
                         .target
@@ -780,7 +848,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 lp.rev = observed;
                 let _ = tx.send(Event::Snapshot(
                     host.clone(),
-                    snapshot(&lp.registry, &lp.rev),
+                    snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
                 ));
             }
         }
@@ -800,7 +868,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 if changed {
                     let _ = tx.send(Event::Snapshot(
                         host.clone(),
-                        snapshot(&lp.registry, &lp.rev),
+                        snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
                     ));
                 }
             }
@@ -851,7 +919,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 if changed {
                     let _ = tx.send(Event::Snapshot(
                         host.clone(),
-                        snapshot(&lp.registry, &lp.rev),
+                        snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
                     ));
                 }
             }
@@ -911,9 +979,10 @@ fn process_command(
             ssh.exit_master();
             lp.registry.clear();
             lp.rev.clear();
+            lp.rev_owned.clear();
             let _ = tx.send(Event::Snapshot(
                 host.clone(),
-                snapshot(&lp.registry, &lp.rev),
+                snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
             ));
             match ssh.start_master() {
                 Ok(()) => {
@@ -991,7 +1060,7 @@ fn process_command(
             lp.registry.insert(port, fwd);
             let _ = tx.send(Event::Snapshot(
                 host.clone(),
-                snapshot(&lp.registry, &lp.rev),
+                snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
             ));
         }
         Command::Stop(target, drop_forwards) => {
@@ -1003,10 +1072,15 @@ fn process_command(
                 for f in lp.registry.values() {
                     let _ = ssh.cancel_forward(&f.spec());
                 }
+                let rn = lp.rev_owned.len();
+                for f in lp.rev_owned.values() {
+                    let _ = ssh.cancel_reverse_forward(&f.spec());
+                }
+                let total = n + rn;
                 let _ = tx.send(Event::Log(
                     host.clone(),
                     Level::Info,
-                    format!("disconnected — dropped {n} forward(s)"),
+                    format!("disconnected — dropped {total} forward(s)"),
                 ));
             } else {
                 let _ = tx.send(Event::Log(
@@ -1017,6 +1091,7 @@ fn process_command(
             }
             lp.registry.clear();
             lp.rev.clear();
+            lp.rev_owned.clear();
             let _ = tx.send(Event::Snapshot(host.clone(), Vec::new()));
             return true;
         }
@@ -1158,6 +1233,7 @@ mod tests {
                     include: Vec::new(),
                     exclude: Vec::new(),
                     forward_always: Vec::new(),
+                    remote: Vec::new(),
                     notify: false,
                     cli_poll: None,
                 },
@@ -1253,6 +1329,7 @@ mod tests {
                     include: Vec::new(),
                     exclude: Vec::new(),
                     forward_always: Vec::new(),
+                    remote: Vec::new(),
                     notify: false,
                     cli_poll: None,
                 },
@@ -1344,6 +1421,7 @@ exit 0
                     include: Vec::new(),
                     exclude: Vec::new(),
                     forward_always: Vec::new(),
+                    remote: Vec::new(),
                     notify: false,
                     cli_poll: None,
                 },
@@ -1456,6 +1534,7 @@ exit 0
                     exclude: Vec::new(),
                     // port 3000 is pinned: no remote listener, must still be attempted
                     forward_always: vec![3000],
+                    remote: Vec::new(),
                     notify: false,
                     cli_poll: None,
                 },
@@ -1530,6 +1609,7 @@ exit 0
             include: Vec::new(),
             exclude: Vec::new(),
             forward_always: Vec::new(),
+            remote: Vec::new(),
             notify: false,
             cli_poll: None,
         };
@@ -1538,6 +1618,7 @@ exit 0
             paused: false,
             registry: BTreeMap::new(),
             rev: BTreeMap::new(),
+            rev_owned: BTreeMap::new(),
             master_failures: 0,
             next_master_attempt: None,
             last_throughput: None,
@@ -1612,6 +1693,7 @@ exit 0
             include: Vec::new(),
             exclude: Vec::new(),
             forward_always: Vec::new(),
+            remote: Vec::new(),
             notify: false,
             cli_poll: None,
         };
@@ -1620,6 +1702,7 @@ exit 0
             paused: false,
             registry: BTreeMap::new(),
             rev: BTreeMap::new(),
+            rev_owned: BTreeMap::new(),
             master_failures: 0,
             next_master_attempt: None,
             last_throughput: None,

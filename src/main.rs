@@ -198,6 +198,7 @@ fn main() {
         let include = cfg.include.clone();
         let exclude = cfg.exclude.clone();
         let forward_always = cfg.forward_always.clone();
+        let remote = cfg.host_remote.get(&host).cloned().unwrap_or_default();
         let notify = cfg.notify;
         thread::spawn(move || {
             watcher::run(
@@ -208,6 +209,7 @@ fn main() {
                     include,
                     exclude,
                     forward_always,
+                    remote,
                     notify,
                     cli_poll,
                 },
