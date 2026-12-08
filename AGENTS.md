@@ -30,7 +30,10 @@ binary, and repo directory are all named `wicket`.
 - `src/watcher.rs` — the state machine that owns the master connection and
   the forward registry. Runs on its own thread; talks to the TUI only via
   `Event`/`Command` channels (`watcher::Event`, `watcher::Command`). Owns
-  `-L` forwards; `-R` forwards on the master are reported read-only.
+  `-L` forwards and the `-R` forwards from the config `remote` allowlist
+  (plus ones added live from the TUI); external `-R` forwards seen on the
+  master are reported read-only. `watcher::Forward.owned` separates the
+  two.
 - `src/tui/` — ratatui/crossterm frontend. Renders `Event` state, sends
   `Command`s. Must not call `ssh` directly. Split into submodules:
   `mod.rs` (terminal lifecycle + main UI loop only), `app.rs` (App state,
@@ -79,7 +82,10 @@ watcher thread per host; the TUI routes commands by host).
 ## TUI keybinds
 
 - `q` quit · `↑↓`/`jk` select · `d` drop forward (double-clicking a row
-  does the same) · `x` disconnect the selected forward's host (same y/n
+  does the same; works for wicket-owned `-R` forwards too — a config-owned
+  pair is suppressed for the session) · `R` add a reverse forward
+  (`remote=local` prompt, config `remote` syntax) on the selected host ·
+  `x` disconnect the selected forward's host (same y/n
   prompt as the browser) · `a` retry a port-conflicted forward on a free
   alternate local port · `m` restart selected host's master · `p` pause
   selected host · `c`/`y` copy selected forward's `ssh -L` command to

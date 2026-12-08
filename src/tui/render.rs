@@ -168,9 +168,15 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                         Span::styled("⚠ ", Style::default().fg(Color::Yellow))
                     }
                 });
-                let rev = fwd
-                    .reverse
-                    .then(|| Span::styled("⇤R ", Style::default().fg(Color::LightBlue)));
+                // wicket-owned reverse forwards get the accent color;
+                // external (display-only) ones stay muted
+                let rev = fwd.reverse.then(|| {
+                    if fwd.owned {
+                        Span::styled("⇤R ", Style::default().fg(Color::LightBlue))
+                    } else {
+                        Span::styled("⇤R ", Style::default().fg(MUTED))
+                    }
+                });
                 let local = format!("{}:{}", fwd.bind, fwd.local_port());
                 let remote = format!("{host}:{}", fwd.remote);
                 let arrow = if fwd.reverse { "<-" } else { "->" };
@@ -486,16 +492,37 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         return;
     }
 
-    if let Some((host, port)) = &app.confirm_drop {
+    if let Some((host, port, reverse)) = &app.confirm_drop {
+        let what = if *reverse {
+            format!("reverse :{port}")
+        } else {
+            format!(":{port}")
+        };
         let prompt = Line::from(vec![
             Span::styled(
                 " drop ",
                 Style::default().fg(Color::Black).bg(Color::Yellow),
             ),
-            Span::raw(format!(" {host}:{port} ?  ")),
+            Span::raw(format!(" {host} {what} ?  ")),
             Span::styled(" y ", Style::default().fg(ACCENT)),
             Span::raw("confirm · "),
             Span::styled(" any other key ", Style::default().fg(ACCENT)),
+            Span::raw("cancel"),
+        ]);
+        f.render_widget(Paragraph::new(prompt), chunks[2]);
+        return;
+    }
+
+    if let Some((host, input)) = &app.rev_input {
+        let prompt = Line::from(vec![
+            Span::styled(" reverse -R ", Style::default().fg(Color::Black).bg(ACCENT)),
+            Span::raw(format!(" {host}  ")),
+            Span::raw(input.clone()),
+            Span::styled("▏", Style::default().fg(ACCENT)),
+            Span::raw("  remote=local · "),
+            Span::styled(" Enter ", Style::default().fg(ACCENT)),
+            Span::raw("add · "),
+            Span::styled(" Esc ", Style::default().fg(ACCENT)),
             Span::raw("cancel"),
         ]);
         f.render_widget(Paragraph::new(prompt), chunks[2]);
@@ -596,6 +623,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         ("↑↓/jk", "select"),
         (" Tab ", "focus"),
         (" d ", "drop"),
+        (" R ", "add -R"),
         (" x ", "disconnect"),
         (" c ", "copy"),
         (" m ", "master"),
@@ -768,11 +796,10 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
                         Span::styled("✖ port conflict", Style::default().fg(Color::Red))
                     } else if fwd.error.is_some() {
                         Span::styled("⚠ error", Style::default().fg(Color::Yellow))
+                    } else if fwd.reverse && fwd.owned {
+                        Span::styled("⇤R reverse (wicket)", Style::default().fg(Color::LightBlue))
                     } else if fwd.reverse {
-                        Span::styled(
-                            "⇤R reverse (external)",
-                            Style::default().fg(Color::LightBlue),
-                        )
+                        Span::styled("⇤R reverse (external)", Style::default().fg(MUTED))
                     } else {
                         Span::styled("● healthy", Style::default().fg(Color::Green))
                     }],
@@ -948,6 +975,10 @@ const HELP_ROWS: &[(&str, &str)] = &[
         "settings panel (view, log level, notifications, pause all)",
     ),
     ("d", "drop selected forward (asks y/n)"),
+    (
+        "R",
+        "add a reverse forward (-R remote=local) on the selected host",
+    ),
     (
         "x",
         "disconnect the selected forward's host (y drops its forwards, n keeps them)",
@@ -1209,13 +1240,43 @@ mod tests {
     }
 
     #[test]
+    fn detail_card_distinguishes_owned_and_external_reverse() {
+        let mut app = test_app();
+        app.view = ViewMode::Detailed;
+        let mut e = test_entry("dev-a", 9090);
+        e.fwd.reverse = true; // owned (test_entry default)
+        app.entries = vec![e];
+        app.list_state.select(Some(0));
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains("⇤R reverse (wicket)"));
+        app.entries[0].fwd.owned = false;
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains("⇤R reverse (external)"));
+    }
+
+    #[test]
+    fn reverse_prompt_and_reverse_drop_confirmation_render() {
+        let mut app = test_app();
+        app.rev_input = Some(("dev-a".into(), "9090=30".into()));
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("reverse -R"));
+        assert!(s.contains("dev-a  9090=30"));
+        assert!(s.contains("remote=local"));
+        // dropping a reverse forward says so in the confirmation
+        let mut app = test_app();
+        app.confirm_drop = Some(("dev-a".into(), 9090, true));
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("dev-a reverse :9090 ?"));
+    }
+
+    #[test]
     fn drop_confirmation_replaces_footer() {
         let mut app = test_app();
         app.entries = vec![test_entry("dev-a", 8080)];
-        app.confirm_drop = Some(("dev-a".into(), 8080));
+        app.confirm_drop = Some(("dev-a".into(), 8080, false));
         let s = draw(&mut app, 100, 30);
         assert!(s.contains("drop"));
-        assert!(s.contains("dev-a:8080 ?"));
+        assert!(s.contains("dev-a :8080 ?"));
         assert!(s.contains("confirm"));
         assert!(!s.contains(" q quit")); // footer swapped for the prompt
     }
@@ -1352,7 +1413,7 @@ mod tests {
     #[test]
     fn footer_drops_hints_on_narrow_terminals_but_keeps_help() {
         let mut app = test_app();
-        let wide = draw(&mut app, 200, 30);
+        let wide = draw(&mut app, 220, 30);
         assert!(wide.contains("verbosity"));
         assert!(!wide.contains("… ·"));
         let narrow = draw(&mut app, 70, 30);
