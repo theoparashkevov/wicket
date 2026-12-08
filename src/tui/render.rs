@@ -954,6 +954,7 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ),
     ("a", "retry a port-conflicted forward on a free local port"),
     ("c or y", "copy selected forward's ssh -L/-R command"),
+    ("o", "open selected forward in browser"),
     ("m", "restart selected host's master connection"),
     ("p", "pause/resume polling the selected host"),
     (

@@ -49,6 +49,7 @@ pub(super) enum PaletteId {
     RestartMaster,
     PauseHost,
     CopyCommand,
+    OpenBrowser,
     NextView,
     PrevView,
     ToggleFocus,
@@ -107,6 +108,11 @@ pub(super) const PALETTE_COMMANDS: &[PaletteCmd] = &[
         name: "copy ssh command / log line",
         key: "c",
         id: PaletteId::CopyCommand,
+    },
+    PaletteCmd {
+        name: "open in browser",
+        key: "o",
+        id: PaletteId::OpenBrowser,
     },
     PaletteCmd {
         name: "next view mode",

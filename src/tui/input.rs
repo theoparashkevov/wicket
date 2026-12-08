@@ -455,6 +455,23 @@ pub(super) fn handle_key(
                 }
             }
         }
+        KeyCode::Char('o') => {
+            if let Some(e) = app.selected_entry() {
+                let url = format!("http://localhost:{}", e.fwd.local_port());
+                match open_in_browser(&url) {
+                    Ok(()) => app.log.push((
+                        Level::Info,
+                        super::app::fmt_time(),
+                        format!("opened {url} in browser"),
+                    )),
+                    Err(e) => app.log.push((
+                        Level::Warn,
+                        super::app::fmt_time(),
+                        format!("open browser: {e}"),
+                    )),
+                }
+            }
+        }
         KeyCode::Char('a') => {
             if let Some(e) = app.selected_entry() {
                 if e.fwd.conflict {
@@ -581,6 +598,7 @@ fn execute_palette(
         PaletteId::RestartMaster => KeyCode::Char('m'),
         PaletteId::PauseHost => KeyCode::Char('p'),
         PaletteId::CopyCommand => KeyCode::Char('c'),
+        PaletteId::OpenBrowser => KeyCode::Char('o'),
         PaletteId::NextView => KeyCode::Char('v'),
         PaletteId::PrevView => KeyCode::Char('V'),
         PaletteId::ToggleFocus => KeyCode::Tab,
@@ -684,6 +702,25 @@ fn change_setting(app: &mut App, tx: &BTreeMap<String, Sender<Command>>, dir: i8
             ));
         }
     }
+}
+
+/// Open a URL in the desktop browser. Tries xdg-open (Linux),
+/// open (macOS), then wslview (WSL). Best-effort.
+fn open_in_browser(url: &str) -> Result<(), String> {
+    for cmd in ["xdg-open", "open", "wslview"] {
+        let result = std::process::Command::new(cmd)
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match result {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{cmd}: {e}")),
+        }
+    }
+    Err("no browser opener found (tried xdg-open, open, wslview)".into())
 }
 
 #[cfg(test)]

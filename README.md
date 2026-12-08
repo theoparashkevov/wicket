@@ -89,6 +89,7 @@ Unknown keys or malformed lines are skipped with a stderr warning.
 | `↑`/`↓`/`jk` | select forward         |
 | `d`      | drop selected forward      |
 | `a`      | retry a port-conflicted forward on a free local port |
+| `o`      | open selected forward in browser |
 | `m`      | restart master + re-forward|
 | `p`      | pause / resume watching    |
 
