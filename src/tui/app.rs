@@ -506,6 +506,19 @@ pub(super) fn fmt_elapsed(d: Duration) -> String {
     }
 }
 
+/// human-readable bytes/sec: 1.2K/s, 3.4M/s, 1.1G/s
+pub(super) fn fmt_bytes(bps: u64) -> String {
+    if bps < 1024 {
+        format!("{bps}B/s")
+    } else if bps < 1024 * 1024 {
+        format!("{:.1}K/s", bps as f64 / 1024.0)
+    } else if bps < 1024 * 1024 * 1024 {
+        format!("{:.1}M/s", bps as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1}G/s", bps as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
 pub(super) fn parse_level(s: &str) -> Option<Level> {
     match s {
         "debug" => Some(Level::Debug),
@@ -736,6 +749,10 @@ pub(super) fn test_entry(host: &str, port: u16) -> Entry {
             last_error: None,
             reverse: false,
             conns: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+            rate_sent: None,
+            rate_received: None,
             raw_spec: None,
         },
     }
@@ -797,6 +814,16 @@ mod tests {
         assert_eq!(fmt_elapsed(Duration::from_secs(3599)), "59m59s");
         assert_eq!(fmt_elapsed(Duration::from_secs(3600)), "1h00m");
         assert_eq!(fmt_elapsed(Duration::from_secs(3661)), "1h01m");
+    }
+
+    #[test]
+    fn fmt_bytes_units() {
+        assert_eq!(fmt_bytes(0), "0B/s");
+        assert_eq!(fmt_bytes(512), "512B/s");
+        assert_eq!(fmt_bytes(1024), "1.0K/s");
+        assert_eq!(fmt_bytes(1536), "1.5K/s");
+        assert_eq!(fmt_bytes(1024 * 1024), "1.0M/s");
+        assert_eq!(fmt_bytes(1024 * 1024 * 1024), "1.0G/s");
     }
 
     #[test]

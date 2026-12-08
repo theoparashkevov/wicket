@@ -278,6 +278,76 @@ pub fn parse_lsof_conn_counts(out: &str) -> std::collections::BTreeMap<u16, usiz
     counts
 }
 
+/// Per-forward throughput sample: (bytes_sent, bytes_received) per local port.
+/// Returned by `local_throughput`; the watcher diffs consecutive samples to
+/// compute rates.
+pub type ThroughputMap = std::collections::BTreeMap<u16, (u64, u64)>;
+
+/// Parse `ss -tni` output into per-local-port (bytes_sent, bytes_received).
+/// `ss -tni` prints one socket per two lines: the header line has
+/// `Local Address:Port`, the continuation line has `bytes_sent:N bytes_received:N`.
+/// Unparseable lines are skipped; sockets without byte counters are skipped.
+pub fn parse_ss_throughput(out: &str) -> ThroughputMap {
+    let mut map = ThroughputMap::new();
+    let mut current_port: Option<u16> = None;
+    for line in out.lines() {
+        let trimmed = line.trim();
+        // header line: starts with a state keyword (ESTAB, LISTEN, etc.)
+        // and contains the local address:port
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            current_port = None;
+            // find the local address:port column — it's the 4th field
+            let mut cols = trimmed.split_whitespace();
+            let _state = cols.next();
+            let _recv_q = cols.next();
+            let _send_q = cols.next();
+            if let Some(local) = cols.next() {
+                if let Some((_, port_str)) = local.rsplit_once(':') {
+                    if let Ok(port) = port_str.parse::<u16>() {
+                        current_port = Some(port);
+                    }
+                }
+            }
+            continue;
+        }
+        // continuation line: indented, has bytes_sent / bytes_received
+        if let Some(port) = current_port {
+            let mut sent = None;
+            let mut received = None;
+            for token in trimmed.split_whitespace() {
+                if let Some(v) = token.strip_prefix("bytes_sent:") {
+                    sent = v.parse::<u64>().ok();
+                } else if let Some(v) = token.strip_prefix("bytes_received:") {
+                    received = v.parse::<u64>().ok();
+                }
+            }
+            if let (Some(s), Some(r)) = (sent, received) {
+                map.entry(port)
+                    .and_modify(|e| {
+                        e.0 += s;
+                        e.1 += r;
+                    })
+                    .or_insert((s, r));
+            }
+        }
+    }
+    map
+}
+
+/// Throughput counters per local port. Linux only (`ss -tni`); None on
+/// macOS or when `ss` is unavailable. Callers degrade silently.
+pub fn local_throughput() -> Option<ThroughputMap> {
+    let out = Command::new("ss")
+        .args(["-tniH"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_ss_throughput(&String::from_utf8_lossy(&out.stdout)))
+}
+
 /// Send a desktop notification via the first available of `notify-send`
 /// (Linux) or `osascript` (macOS). Silently does nothing when no tool
 /// exists or the spawn fails — notifications are best-effort.
@@ -378,5 +448,35 @@ mod tests {
     #[test]
     fn lsof_counts_empty_is_empty() {
         assert!(parse_lsof_conn_counts("").is_empty());
+    }
+
+    #[test]
+    fn throughput_parses_bytes_per_port() {
+        let out = "ESTAB 0 0 127.0.0.1:8080 127.0.0.1:51000\n\
+                   \t cubic wscale:7,7 bytes_sent:1024 bytes_acked:1024 bytes_received:2048 segs_out:10\n\
+                   ESTAB 0 0 127.0.0.1:8080 127.0.0.1:51001\n\
+                   \t cubic wscale:7,7 bytes_sent:512 bytes_acked:512 bytes_received:256 segs_out:5\n\
+                   ESTAB 0 0 127.0.0.1:9090 127.0.0.1:52000\n\
+                   \t cubic wscale:7,7 bytes_sent:100 bytes_acked:100 bytes_received:200 segs_out:2\n";
+        let map = parse_ss_throughput(out);
+        // two connections on :8080 — bytes summed
+        assert_eq!(map.get(&8080), Some(&(1536, 2304)));
+        assert_eq!(map.get(&9090), Some(&(100, 200)));
+    }
+
+    #[test]
+    fn throughput_skips_sockets_without_counters() {
+        let out = "ESTAB 0 0 127.0.0.1:8080 127.0.0.1:51000\n\
+                   \t cubic wscale:7,7 rto:204 rtt:0.045/0.022\n\
+                   ESTAB 0 0 127.0.0.1:9090 127.0.0.1:52000\n\
+                   \t cubic wscale:7,7 bytes_sent:100 bytes_received:200\n";
+        let map = parse_ss_throughput(out);
+        assert_eq!(map.get(&8080), None);
+        assert_eq!(map.get(&9090), Some(&(100, 200)));
+    }
+
+    #[test]
+    fn throughput_empty_is_empty() {
+        assert!(parse_ss_throughput("").is_empty());
     }
 }
