@@ -127,6 +127,12 @@ watcher thread per host; the TUI routes commands by host).
 
 ## Operational notes
 
+- The config file is watched (mtime) and hot-reloaded per watcher: poll
+  (CLI `--poll` still wins), include/exclude, forward_always, per-host
+  bind/map (new forwards only), the `remote` allowlist (delisted pairs
+  are cancelled by the desired-set sweep in the tick loop), notify,
+  askpass_max, view and log level (the TUI-facing ones travel in
+  `Event::Config(ConfigUpdate)`). host/hosts/import need a restart.
 - Remote host must be in `~/.ssh/config` with ControlMaster/ControlPath/
   ControlPersist (see README).
 - The host has no built-in default: pass it as an argument, `--host`, or

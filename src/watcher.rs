@@ -153,12 +153,22 @@ pub enum Event {
     Context(String, Option<String>, String),
     /// watcher startup metadata: host, poll interval in seconds
     Meta(String, u64),
-    /// hot config reload: view mode / log level (sent when they change)
-    Config(Option<String>, Option<String>),
+    /// hot config reload: runtime-safe keys that changed (TUI-facing)
+    Config(ConfigUpdate),
     /// ssh needs a secret (password / key passphrase): host, prompt, reply
     /// channel — send Some(secret) to submit, None to cancel. Emitted by the
     /// askpass bridge thread, not by watchers.
     AskPass(String, String, std::sync::mpsc::Sender<Option<String>>),
+}
+
+/// runtime-safe config changes pushed to the TUI on a hot reload;
+/// a field is None when that key didn't change
+#[derive(Clone, Debug, Default)]
+pub struct ConfigUpdate {
+    pub view: Option<String>,
+    pub log_level: Option<String>,
+    pub notify: Option<bool>,
+    pub askpass_max: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -353,6 +363,10 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
         .and_then(|m| m.modified().ok());
     let mut last_view = None::<String>;
     let mut last_level = None::<String>;
+    // the initial config value, so an unrelated file edit doesn't stomp a
+    // runtime toggle made via the settings panel
+    let mut last_notify = Some(settings.notify);
+    let mut last_askpass_max = None::<u32>;
     let mut warned_restart_keys = false;
     let mut lp = Loop {
         paused: false,
@@ -486,13 +500,18 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
         }
 
         // --- hot config reload (mtime-based) ---
+        // Runtime-safe keys are applied in place: poll (CLI still wins),
+        // include/exclude, forward_always, per-host bind/map (new forwards
+        // only), per-host remote allowlist, notify, askpass_max, view and
+        // log level. Only host/hosts/import still need a restart.
         let mtime = std::fs::metadata(&cfg_path)
             .ok()
             .and_then(|m| m.modified().ok());
         if mtime != cfg_mtime {
             cfg_mtime = mtime;
             let cfg = crate::config::load();
-            // precedence: CLI --settings.poll > per-host > global; keep current on None
+            let mut update = ConfigUpdate::default();
+            // precedence: CLI --poll > per-host > global; keep current on None
             if settings.cli_poll.is_none() {
                 if let Some(secs) = cfg.host_poll.get(&host).copied().or(cfg.poll_secs) {
                     if secs > 0 && Duration::from_secs(secs) != settings.poll {
@@ -501,7 +520,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         let _ = tx.send(Event::Log(
                             host.clone(),
                             Level::Info,
-                            format!("config reloaded: settings.poll is now {secs}s"),
+                            format!("config reloaded: poll is now {secs}s"),
                         ));
                     }
                 }
@@ -515,20 +534,83 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                     "config reloaded: port filters updated".into(),
                 ));
             }
+            if cfg.forward_always != settings.forward_always {
+                settings.forward_always = cfg.forward_always.clone();
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    "config reloaded: pinned forwards updated".into(),
+                ));
+            }
+            // bind/map apply to NEW forwards; existing ones keep the spec
+            // they were added with until re-added
+            let new_bind = cfg
+                .host_bind
+                .get(&host)
+                .cloned()
+                .unwrap_or_else(|| "127.0.0.1".into());
+            let new_map = cfg.host_map.get(&host).cloned().unwrap_or_default();
+            if new_bind != settings.opts.bind || new_map != settings.opts.map {
+                settings.opts.bind = new_bind;
+                settings.opts.map = new_map;
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    "config reloaded: bind/map updated (applies to new forwards)".into(),
+                ));
+            }
+            // reverse allowlist: the tick's desired-set sweep adds newly
+            // listed pairs and cancels delisted ones; session suppressions
+            // for pairs the config no longer lists are forgotten
+            let new_remote = cfg.host_remote.get(&host).cloned().unwrap_or_default();
+            if new_remote != settings.remote {
+                settings.remote = new_remote;
+                lp.rev_suppressed.retain(|p| settings.remote.contains(p));
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    "config reloaded: reverse forward allowlist updated".into(),
+                ));
+            }
+            if last_notify != Some(cfg.notify) {
+                last_notify = Some(cfg.notify);
+                settings.notify = cfg.notify;
+                update.notify = Some(cfg.notify);
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    format!(
+                        "config reloaded: notifications {}",
+                        if cfg.notify { "on" } else { "off" }
+                    ),
+                ));
+            }
+            let am = crate::config::askpass_max(&cfg);
+            if last_askpass_max != Some(am) {
+                last_askpass_max = Some(am);
+                update.askpass_max = Some(am);
+            }
             if cfg.view.is_some() && cfg.view != last_view {
                 last_view = cfg.view.clone();
-                let _ = tx.send(Event::Config(cfg.view.clone(), None));
+                update.view = cfg.view.clone();
             }
             if cfg.log_level.is_some() && cfg.log_level != last_level {
                 last_level = cfg.log_level.clone();
-                let _ = tx.send(Event::Config(None, cfg.log_level.clone()));
+                update.log_level = cfg.log_level.clone();
+            }
+            if update.view.is_some()
+                || update.log_level.is_some()
+                || update.notify.is_some()
+                || update.askpass_max.is_some()
+            {
+                let _ = tx.send(Event::Config(update));
             }
             if !warned_restart_keys {
                 warned_restart_keys = true;
                 let _ = tx.send(Event::Log(
                     host.clone(),
                     Level::Info,
-                    "config reload note: host/hosts/bind/map changes need a restart".into(),
+                    "config reload note: host/hosts/import changes need a restart".into(),
                 ));
             }
         }
@@ -813,6 +895,28 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         format!("reverse fwd :{remote_port} failed: {e}"),
                     ));
                 }
+            }
+        }
+        // cancel owned reverse forwards that are no longer desired
+        // (delisted from the config allowlist by a hot reload)
+        let stale: Vec<String> = lp
+            .rev_owned
+            .iter()
+            .filter(|(_, f)| !desired.contains(&(f.port, f.remote)))
+            .map(|(s, _)| s.clone())
+            .collect();
+        for spec in stale {
+            let _ = ssh.cancel_reverse_forward(&spec);
+            if let Some(f) = lp.rev_owned.remove(&spec) {
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    format!("reverse fwd :{} gone (no longer configured)", f.port),
+                ));
+                let _ = tx.send(Event::Snapshot(
+                    host.clone(),
+                    snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                ));
             }
         }
 
@@ -1977,6 +2081,129 @@ exit 0
         assert!(lp.user_remote.is_empty());
 
         std::env::set_var("PATH", old_path);
+    }
+
+    /// Config hot reload: editing the config file mid-run must apply the
+    /// runtime-safe keys — pinned forwards appear, reverse pairs are added
+    /// AND cancelled when delisted, notify flips, and the restart note
+    /// fires once.
+    #[test]
+    fn config_hot_reload_applies_runtime_keys() {
+        use std::sync::mpsc::channel;
+
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wicket-fakessh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("ssh");
+        // fake ssh: master always up, no remote listeners
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\ncase \"$1\" in\n  -G) echo 'controlpath /tmp/fake-ctrl-%r@%h:%p' ;;\nesac\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // isolated config location so the test controls the watched file
+        let cfg_home = dir.join("xdg");
+        std::fs::create_dir_all(cfg_home.join("wicket")).unwrap();
+        let cfg_file = cfg_home.join("wicket/config.toml");
+        std::fs::write(&cfg_file, "").unwrap();
+        let old_path = std::env::var("PATH").unwrap();
+        let old_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
+        std::env::set_var("XDG_CONFIG_HOME", &cfg_home);
+
+        let (tx, rx) = channel::<Event>();
+        let (cmd_tx, cmd_rx) = channel::<Command>();
+        let handle = std::thread::spawn(move || {
+            run(
+                crate::ssh::Ssh {
+                    host: "fake".into(),
+                },
+                Settings {
+                    poll: Duration::from_millis(50),
+                    opts: FwdOptions::default(),
+                    include: Vec::new(),
+                    exclude: Vec::new(),
+                    forward_always: Vec::new(),
+                    remote: Vec::new(),
+                    notify: false,
+                    cli_poll: None,
+                },
+                tx,
+                cmd_rx,
+            )
+        });
+        // sleeps between writes guarantee a distinct mtime even on
+        // filesystems with 1s timestamp granularity
+        std::thread::sleep(Duration::from_millis(1100));
+
+        // edit: pinned port, reverse pair, notifications on
+        std::fs::write(
+            &cfg_file,
+            "forward_always = [3000]\nfake.remote = \"7000=4000\"\nnotify = true\n",
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let (mut pinned, mut rev, mut notified, mut noted) = (false, false, false, false);
+        while std::time::Instant::now() < deadline && !(pinned && rev && notified && noted) {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Event::Snapshot(_, fs)) => {
+                    if fs.iter().any(|f| f.port == 3000 && !f.reverse) {
+                        pinned = true;
+                    }
+                    if fs.iter().any(|f| f.port == 7000 && f.reverse && f.owned) {
+                        rev = true;
+                    }
+                }
+                Ok(Event::Log(_, _, m)) => {
+                    if m == "config reloaded: notifications on" {
+                        notified = true;
+                    }
+                    if m.contains("need a restart") {
+                        noted = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(
+            pinned,
+            "pinned forward from the reloaded config never appeared"
+        );
+        assert!(
+            rev,
+            "reverse forward from the reloaded config never appeared"
+        );
+        assert!(notified, "notify reload was not applied");
+        assert!(noted, "restart note missing");
+
+        // delist the reverse pair → the desired-set sweep cancels it
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(&cfg_file, "forward_always = [3000]\nnotify = true\n").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut gone = false;
+        while std::time::Instant::now() < deadline && !gone {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Event::Log(_, _, m)) if m.contains("reverse fwd :7000 gone") => gone = true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(gone, "delisted reverse forward was not cancelled");
+
+        cmd_tx.send(Command::Stop("fake".into(), false)).unwrap();
+        handle.join().unwrap();
+        std::env::set_var("PATH", old_path);
+        match old_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
