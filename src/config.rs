@@ -21,6 +21,9 @@ pub struct Config {
     pub host_bind: BTreeMap<String, String>,
     /// per-host local:remote port maps, e.g. `dev-teo.map = "8080=80"`
     pub host_map: BTreeMap<String, Vec<(u16, u16)>>,
+    /// per-host reverse forward allowlist: `dev-teo.remote = "9090=3000"`
+    /// means "expose remote port 9090 to local port 3000" (-R)
+    pub host_remote: BTreeMap<String, Vec<(u16, u16)>>,
     /// compact | normal | detailed
     pub view: Option<String>,
     /// debug | info | warn
@@ -210,8 +213,16 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
                         eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1)
                     }
                 },
+                "remote" => match parse_port_map(value) {
+                    Ok(m) => {
+                        cfg.host_remote.insert(h, m);
+                    }
+                    Err(msg) => {
+                        eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1)
+                    }
+                },
                 other => eprintln!(
-                    "wicket: {}:{}: unknown per-host key `{other}` (expected poll, bind, or map) — skipping",
+                    "wicket: {}:{}: unknown per-host key `{other}` (expected poll, bind, map, or remote) — skipping",
                     src,
                     lineno + 1
                 ),
@@ -473,6 +484,7 @@ import = "dev-*"
 a.poll = 2
 a.bind = "0.0.0.0"
 a.map = "8080=80, 9090=9091"
+a.remote = "9090=3000"
 "#,
             "test",
         );
@@ -488,6 +500,7 @@ a.map = "8080=80, 9090=9091"
         assert_eq!(cfg.host_poll.get("a"), Some(&2));
         assert_eq!(cfg.host_bind.get("a").map(String::as_str), Some("0.0.0.0"));
         assert_eq!(cfg.host_map.get("a"), Some(&vec![(8080, 80), (9090, 9091)]));
+        assert_eq!(cfg.host_remote.get("a"), Some(&vec![(9090, 3000)]));
     }
 
     #[test]
