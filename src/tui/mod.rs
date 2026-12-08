@@ -105,6 +105,7 @@ pub fn run(
         palette: None,
         askpass: None,
         askpass_queue: VecDeque::new(),
+        rates: BTreeMap::new(),
     };
     if start_in_browser && !app.ssh_hosts.is_empty() {
         app.flash = Some((

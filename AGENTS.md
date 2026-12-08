@@ -96,7 +96,9 @@ watcher thread per host; the TUI routes commands by host).
   `App::compact_cols`/`compact_col_w` carry the geometry for mouse
   hit-testing) / normal (list + log) / detailed (dashboard: the list
   shares its row with a labeled detail card for the selected forward —
-  status, spec, exact ssh command, uptime, attempts, conns, last error)
+  status, spec, exact ssh command, uptime, attempts, conns, last error,
+  byte totals, and rx/tx rate sparklines fed by `App::rates`, a per-forward
+  ring of (sent, received) samples accumulated from snapshots)
 - `Tab`/`Shift-Tab` switch focus between the forwards list and the log
   panel (only while the log is visible). The focused panel gets the accent
   border. With the log focused: `j`/`k` move a log cursor (`g`/`G` jump to
