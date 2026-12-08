@@ -2,8 +2,8 @@
 //! help / settings / askpass popups.
 
 use super::app::{
-    effective_log_height, fmt_bytes, fmt_elapsed, palette_matches, resize_hover, App, Focus,
-    SortMode, ViewMode, ACCENT, MUTED, PALETTE_COMMANDS,
+    effective_log_height, fmt_bytes, fmt_elapsed, fmt_total, palette_matches, resize_hover, App,
+    Focus, SortMode, ViewMode, ACCENT, MUTED, PALETTE_COMMANDS,
 };
 use crate::watcher::{Health, Level};
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -762,6 +762,25 @@ fn render_palette(f: &mut ratatui::Frame, input: &str, sel: usize) {
     f.render_widget(para, area);
 }
 
+const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// unicode sparkline scaled to the window's max; keeps the newest `width`
+/// samples, one cell each (all-zero history renders as a flat baseline)
+fn sparkline(samples: &[u64], width: usize) -> String {
+    let max = samples.iter().max().copied().unwrap_or(0);
+    samples[samples.len().saturating_sub(width)..]
+        .iter()
+        .map(|&v| {
+            let idx = if max == 0 {
+                0
+            } else {
+                ((v as f64 / max as f64) * 7.0).round() as usize
+            };
+            SPARK[idx.min(7)]
+        })
+        .collect()
+}
+
 /// labeled detail card for the selected forward (detailed view)
 fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App) {
     use ratatui::widgets::Wrap;
@@ -832,6 +851,35 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
                     "throughput",
                     vec![Span::raw(format!("↑ {} ↓ {}", fmt_bytes(s), fmt_bytes(r)))],
                 ));
+            }
+            if fwd.bytes_sent > 0 || fwd.bytes_received > 0 {
+                lines.push(field(
+                    "total",
+                    vec![Span::raw(format!(
+                        "↑ {} ↓ {}",
+                        fmt_total(fwd.bytes_sent),
+                        fmt_total(fwd.bytes_received)
+                    ))],
+                ));
+            }
+            // rate history as sparklines: received on top, sent below
+            if let Some(hist) = app.rates.get(&(e.host.clone(), fwd.port)) {
+                if hist.len() >= 2 {
+                    let w = (area.width as usize).saturating_sub(13).clamp(10, 40);
+                    let rx: Vec<u64> = hist.iter().map(|&(_, r)| r).collect();
+                    let tx: Vec<u64> = hist.iter().map(|&(s, _)| s).collect();
+                    lines.push(field(
+                        "rx",
+                        vec![Span::styled(sparkline(&rx, w), Style::default().fg(ACCENT))],
+                    ));
+                    lines.push(field(
+                        "tx",
+                        vec![Span::styled(
+                            sparkline(&tx, w),
+                            Style::default().fg(Color::LightBlue),
+                        )],
+                    ));
+                }
             }
             if let Some(d) = fwd.last_error {
                 lines.push(field(
@@ -1217,6 +1265,44 @@ mod tests {
         app.list_state.select(None);
         let s = draw(&mut app, 120, 30);
         assert!(s.contains("no forward selected"));
+    }
+
+    #[test]
+    fn sparkline_scales_to_the_window_max() {
+        assert_eq!(sparkline(&[], 10), "");
+        assert_eq!(sparkline(&[0, 0, 0], 10), "▁▁▁");
+        assert_eq!(sparkline(&[0, 7, 14], 10), "▁▅█");
+        // only the newest `width` samples are drawn
+        assert_eq!(sparkline(&[14, 0, 0, 14], 2), "▁█");
+    }
+
+    #[test]
+    fn detail_card_shows_rate_sparklines_and_totals() {
+        let mut app = test_app();
+        app.view = ViewMode::Detailed;
+        let mut e = test_entry("dev-a", 8080);
+        e.fwd.rate_sent = Some(1024);
+        e.fwd.rate_received = Some(2048);
+        e.fwd.bytes_sent = 1024 * 1024;
+        e.fwd.bytes_received = 5 * 1024 * 1024;
+        app.entries = vec![e];
+        app.list_state.select(Some(0));
+        app.rates.insert(
+            ("dev-a".into(), 8080),
+            [(512, 1024), (1024, 2048)].into_iter().collect(),
+        );
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains("↑ 1.0M ↓ 5.0M"));
+        assert!(s.contains("rx"));
+        assert!(s.contains("tx"));
+        assert!(s.contains("▅█")); // samples scaled to the window max
+                                   // without history the card renders no sparkline rows
+        let mut app = test_app();
+        app.view = ViewMode::Detailed;
+        app.entries = vec![test_entry("dev-a", 8080)];
+        app.list_state.select(Some(0));
+        let s = draw(&mut app, 120, 30);
+        assert!(!s.contains(" rx "));
     }
 
     #[test]

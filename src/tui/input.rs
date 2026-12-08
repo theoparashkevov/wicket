@@ -721,6 +721,7 @@ fn stop_host(app: &mut App, tx: &mut BTreeMap<String, Sender<Command>>, drop_for
     app.entries.retain(|e| e.host != host);
     app.pending.retain(|(h, _)| h != &host);
     app.pending_master.remove(&host);
+    app.rates.retain(|(h, _), _| h != &host);
     let n = app.active_list_len();
     match app.list_state.selected() {
         Some(i) if i >= n => app

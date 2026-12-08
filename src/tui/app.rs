@@ -345,7 +345,13 @@ pub(super) struct App {
     /// per-host prompt counter: (attempts so far, when the last arrived);
     /// resets after a quiet spell so a later session starts at 1 again
     pub(super) askpass_counts: BTreeMap<String, (u32, Instant)>,
+    /// throughput history per (host, port): (sent, received) bytes/sec
+    /// samples, newest last — feeds the detailed view's sparklines
+    pub(super) rates: BTreeMap<(String, u16), VecDeque<(u64, u64)>>,
 }
+
+/// cap on per-forward throughput samples (~4 min at the 2s sample cadence)
+pub(super) const RATE_HISTORY_CAP: usize = 120;
 
 pub(super) fn effective_log_height(app: &App) -> u16 {
     app.log_height_override.unwrap_or(match app.view {
@@ -520,17 +526,27 @@ pub(super) fn fmt_elapsed(d: Duration) -> String {
     }
 }
 
+/// human-readable magnitude: 512B, 1.2K, 3.4M, 1.1G
+fn fmt_mag(b: u64) -> String {
+    if b < 1024 {
+        format!("{b}B")
+    } else if b < 1024 * 1024 {
+        format!("{:.1}K", b as f64 / 1024.0)
+    } else if b < 1024 * 1024 * 1024 {
+        format!("{:.1}M", b as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.1}G", b as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
 /// human-readable bytes/sec: 1.2K/s, 3.4M/s, 1.1G/s
 pub(super) fn fmt_bytes(bps: u64) -> String {
-    if bps < 1024 {
-        format!("{bps}B/s")
-    } else if bps < 1024 * 1024 {
-        format!("{:.1}K/s", bps as f64 / 1024.0)
-    } else if bps < 1024 * 1024 * 1024 {
-        format!("{:.1}M/s", bps as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{:.1}G/s", bps as f64 / (1024.0 * 1024.0 * 1024.0))
-    }
+    format!("{}/s", fmt_mag(bps))
+}
+
+/// human-readable cumulative byte count: 1.2K, 3.4M, 1.1G
+pub(super) fn fmt_total(b: u64) -> String {
+    fmt_mag(b)
 }
 
 pub(super) fn parse_level(s: &str) -> Option<Level> {
@@ -616,6 +632,25 @@ pub(super) fn handle_event(
             }
             // a snapshot is the confirmation for drop/retry commands
             app.pending.retain(|(h, _)| h != &host);
+
+            // throughput history: one (sent, recv) sample per snapshot
+            // carrying rates; forwards gone from the snapshot are pruned
+            let mut seen = std::collections::BTreeSet::new();
+            for e in app.entries.iter().filter(|e| e.host == host) {
+                let f = &e.fwd;
+                if f.reverse {
+                    continue;
+                }
+                seen.insert(f.port);
+                if let (Some(s), Some(r)) = (f.rate_sent, f.rate_received) {
+                    let hist = app.rates.entry((host.clone(), f.port)).or_default();
+                    hist.push_back((s, r));
+                    while hist.len() > RATE_HISTORY_CAP {
+                        hist.pop_front();
+                    }
+                }
+            }
+            app.rates.retain(|(h, p), _| h != &host || seen.contains(p));
         }
         Event::Master(host, health) => {
             app.pending_master.remove(&host);
@@ -744,6 +779,7 @@ pub(super) fn test_app() -> App {
         askpass_queue: VecDeque::new(),
         askpass_max: crate::config::ASKPASS_MAX_DEFAULT,
         askpass_counts: BTreeMap::new(),
+        rates: BTreeMap::new(),
     }
 }
 
@@ -840,6 +876,60 @@ mod tests {
         assert_eq!(fmt_bytes(1536), "1.5K/s");
         assert_eq!(fmt_bytes(1024 * 1024), "1.0M/s");
         assert_eq!(fmt_bytes(1024 * 1024 * 1024), "1.0G/s");
+    }
+
+    #[test]
+    fn fmt_total_drops_the_per_second_suffix() {
+        assert_eq!(fmt_total(0), "0B");
+        assert_eq!(fmt_total(1536), "1.5K");
+        assert_eq!(fmt_total(5 * 1024 * 1024), "5.0M");
+    }
+
+    #[test]
+    fn snapshots_accumulate_rate_history_and_prune_vanished_forwards() {
+        let mut app = test_app();
+        let mut f1 = test_entry("a", 8080).fwd;
+        f1.rate_sent = Some(100);
+        f1.rate_received = Some(200);
+        handle_event(
+            &mut app,
+            Event::Snapshot("a".into(), vec![f1.clone()]),
+            &mut None,
+        );
+        handle_event(
+            &mut app,
+            Event::Snapshot("a".into(), vec![f1.clone()]),
+            &mut None,
+        );
+        assert_eq!(app.rates[&("a".to_string(), 8080)].len(), 2);
+        assert_eq!(app.rates[&("a".to_string(), 8080)][0], (100, 200));
+        // a forward without rates yet (first sample) adds no history
+        let f2 = test_entry("a", 9090).fwd;
+        handle_event(
+            &mut app,
+            Event::Snapshot("a".into(), vec![f1.clone(), f2]),
+            &mut None,
+        );
+        assert!(!app.rates.contains_key(&("a".to_string(), 9090)));
+        // forwards gone from the snapshot lose their history
+        handle_event(&mut app, Event::Snapshot("a".into(), vec![]), &mut None);
+        assert!(app.rates.is_empty());
+    }
+
+    #[test]
+    fn rate_history_is_capped() {
+        let mut app = test_app();
+        let mut f = test_entry("a", 80).fwd;
+        f.rate_sent = Some(1);
+        f.rate_received = Some(1);
+        for _ in 0..RATE_HISTORY_CAP + 10 {
+            handle_event(
+                &mut app,
+                Event::Snapshot("a".into(), vec![f.clone()]),
+                &mut None,
+            );
+        }
+        assert_eq!(app.rates[&("a".to_string(), 80)].len(), RATE_HISTORY_CAP);
     }
 
     #[test]
