@@ -29,6 +29,8 @@ pub struct Config {
     pub include: Vec<u16>,
     /// never forward these ports (defaults to [22] when include is empty)
     pub exclude: Vec<u16>,
+    /// ports to forward even when no remote listener is present (pinned)
+    pub forward_always: Vec<u16>,
     /// send desktop notifications on forward add/drop (default false)
     pub notify: bool,
     /// glob of ~/.ssh/config Host aliases to also watch at startup
@@ -252,8 +254,14 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
                 }
                 Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1),
             },
+            "forward_always" => match parse_port_list(value) {
+                Ok(ports) => {
+                    cfg.forward_always = ports;
+                }
+                Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1),
+            },
             other => eprintln!(
-                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, notify, import, askpass_max) — skipping",
+                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, forward_always, notify, import, askpass_max) — skipping",
                 src,
                 lineno + 1
             ),

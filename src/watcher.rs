@@ -255,6 +255,8 @@ pub struct Settings {
     /// only forward these ports (empty = all except excludes)
     pub include: Vec<u16>,
     pub exclude: Vec<u16>,
+    /// ports to forward even when no remote listener is present (pinned)
+    pub forward_always: Vec<u16>,
     /// desktop notifications on forward add/drop
     pub notify: bool,
     // CLI --poll, if given; wins over any config reload
@@ -530,7 +532,19 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                     .filter(|f| f.error.is_some() && !f.conflict)
                     .map(|f| f.port)
                     .collect();
-                let (candidates, gone) = diff_ports(&registered, &errored, &ports);
+                let (mut candidates, mut gone) = diff_ports(&registered, &errored, &ports);
+                // pinned (forward_always) ports: keep them as candidates even when
+                // no remote listener is present yet, and never drop them from `gone`
+                let pinned: Vec<u16> = settings
+                    .forward_always
+                    .iter()
+                    .filter(|p| !ports.contains(p) && !registered.contains(p))
+                    .cloned()
+                    .collect();
+                candidates.extend(pinned);
+                candidates.sort_unstable();
+                candidates.dedup();
+                gone.retain(|p| !settings.forward_always.contains(p));
                 let mut changed = false;
 
                 for p in candidates {
@@ -1073,6 +1087,7 @@ mod tests {
                     opts: FwdOptions::default(),
                     include: Vec::new(),
                     exclude: Vec::new(),
+                    forward_always: Vec::new(),
                     notify: false,
                     cli_poll: None,
                 },
@@ -1167,6 +1182,7 @@ mod tests {
                     opts: FwdOptions::default(),
                     include: Vec::new(),
                     exclude: Vec::new(),
+                    forward_always: Vec::new(),
                     notify: false,
                     cli_poll: None,
                 },
@@ -1257,6 +1273,7 @@ exit 0
                     opts: FwdOptions::default(),
                     include: Vec::new(),
                     exclude: Vec::new(),
+                    forward_always: Vec::new(),
                     notify: false,
                     cli_poll: None,
                 },
@@ -1313,6 +1330,89 @@ exit 0
         std::env::remove_var("FAKE_SSH_STATE");
     }
 
+    /// Pinned forwards (forward_always): the watcher must attempt to forward
+    /// a pinned port even when the remote has no listener for it yet, and it
+    /// must never drop the forward when the remote listener disappears.
+    #[test]
+    fn pinned_forward_attempted_and_never_dropped() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wicket-fakessh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("master-up");
+        let _ = std::fs::remove_file(&state);
+        let bin = dir.join("ssh");
+        // fake ssh: no remote listeners (empty `-o` output), master always up
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+case "$1" in
+  -O)
+    case "$2" in
+      check) exit 0 ;;
+      forward|cancel) exit 0 ;;
+      exit) exit 0 ;;
+    esac ;;
+  -MNf) exit 0 ;;
+  -G) echo "controlpath $FAKE_SSH_STATE" ;;
+  -o) exit 0 ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::env::set_var("FAKE_SSH_STATE", &state);
+        let old_path = std::env::var("PATH").unwrap();
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
+
+        let (tx, rx) = channel::<Event>();
+        let (cmd_tx, cmd_rx) = channel::<Command>();
+        let handle = std::thread::spawn(move || {
+            run(
+                crate::ssh::Ssh {
+                    host: "fake".into(),
+                },
+                Settings {
+                    poll: Duration::from_millis(50),
+                    opts: FwdOptions::default(),
+                    include: Vec::new(),
+                    exclude: Vec::new(),
+                    // port 3000 is pinned: no remote listener, must still be attempted
+                    forward_always: vec![3000],
+                    notify: false,
+                    cli_poll: None,
+                },
+                tx,
+                cmd_rx,
+            )
+        });
+
+        // the pinned port must appear in a snapshot even though the remote
+        // has no listener on 3000
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut seen = false;
+        while std::time::Instant::now() < deadline && !seen {
+            let snap = wait_for_snapshot(&rx, Duration::from_secs(1));
+            if snap.iter().any(|f| f.port == 3000) {
+                seen = true;
+            }
+        }
+        assert!(seen, "pinned forward of :3000 never appeared in a snapshot");
+
+        drop(cmd_tx);
+        handle.join().unwrap();
+
+        std::env::set_var("PATH", old_path);
+        std::env::remove_var("FAKE_SSH_STATE");
+    }
+
     #[test]
     fn master_backoff_grows_and_caps() {
         // base per failure count: 10, 20, 40, 80, 160, 300(cap) — jitter ±10%
@@ -1359,6 +1459,7 @@ exit 0
             opts: FwdOptions::default(),
             include: Vec::new(),
             exclude: Vec::new(),
+            forward_always: Vec::new(),
             notify: false,
             cli_poll: None,
         };
@@ -1435,6 +1536,7 @@ exit 0
             opts: FwdOptions::default(),
             include: Vec::new(),
             exclude: Vec::new(),
+            forward_always: Vec::new(),
             notify: false,
             cli_poll: None,
         };

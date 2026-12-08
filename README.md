@@ -70,6 +70,9 @@ view = "normal"    # compact | normal | detailed
 log_level = "info" # debug | info | warn
 include = [3000, 8080]  # if set, forward ONLY these ports
 exclude = [5432]        # otherwise forward all except these (and sshd :22)
+forward_always = [3000] # pinned: forward these ports even when no remote
+                        # listener exists yet — you can open localhost:3000
+                        # before the dev server starts
 notify = true           # desktop notification on forward add/drop (default off)
 askpass_max = 3         # password/passphrase popup attempts per host before
                         # auto-cancelling (1-10, default 3)
@@ -121,4 +124,4 @@ stop via ControlPersist.
 - [ ] Reverse direction (`-R`) with an explicit allowlist
 - [ ] Config file (~/.config/wicket.toml): per-host poll interval, skip/allow lists
 - [ ] Throughput counters per forward (like tunnel9)
-- [ ] `cargo install` / release binaries
+- [x] Pinned forwards (`forward_always`) — keep local listeners up before the remote app starts

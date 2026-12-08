@@ -197,6 +197,7 @@ fn main() {
         let ev_tx = spawn_ev_tx.clone();
         let include = cfg.include.clone();
         let exclude = cfg.exclude.clone();
+        let forward_always = cfg.forward_always.clone();
         let notify = cfg.notify;
         thread::spawn(move || {
             watcher::run(
@@ -206,6 +207,7 @@ fn main() {
                     opts,
                     include,
                     exclude,
+                    forward_always,
                     notify,
                     cli_poll,
                 },
