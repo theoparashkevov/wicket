@@ -2,8 +2,8 @@
 //! help / settings / askpass popups.
 
 use super::app::{
-    effective_log_height, fmt_elapsed, palette_matches, resize_hover, App, Focus, SortMode,
-    ViewMode, ACCENT, MUTED, PALETTE_COMMANDS,
+    effective_log_height, fmt_bytes, fmt_elapsed, palette_matches, resize_hover, App, Focus,
+    SortMode, ViewMode, ACCENT, MUTED, PALETTE_COMMANDS,
 };
 use crate::watcher::{Health, Level};
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -799,6 +799,12 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
             }
             if let Some(n) = fwd.conns {
                 lines.push(field("conns", vec![Span::raw(n.to_string())]));
+            }
+            if let (Some(s), Some(r)) = (fwd.rate_sent, fwd.rate_received) {
+                lines.push(field(
+                    "throughput",
+                    vec![Span::raw(format!("↑ {} ↓ {}", fmt_bytes(s), fmt_bytes(r)))],
+                ));
             }
             if let Some(d) = fwd.last_error {
                 lines.push(field(

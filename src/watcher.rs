@@ -39,6 +39,14 @@ pub struct Forward {
     /// established connections to this forward's local port (local
     /// forwards only; polled via `ss`, None when unavailable)
     pub conns: Option<usize>,
+    /// cumulative bytes sent through this forward (local→remote)
+    pub bytes_sent: u64,
+    /// cumulative bytes received through this forward (remote→local)
+    pub bytes_received: u64,
+    /// current send rate in bytes/sec (None when unknown)
+    pub rate_sent: Option<u64>,
+    /// current receive rate in bytes/sec (None when unknown)
+    pub rate_received: Option<u64>,
     /// raw spec as reported by `ssh -O forward` (reverse entries only)
     pub raw_spec: Option<String>,
 }
@@ -281,6 +289,8 @@ struct Loop {
     rev: BTreeMap<String, Forward>,
     master_failures: u32,
     next_master_attempt: Option<Instant>,
+    /// previous throughput sample for rate computation
+    last_throughput: Option<(crate::ssh::ThroughputMap, Instant)>,
 }
 
 pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Command>) {
@@ -299,6 +309,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
         rev: BTreeMap::new(),
         master_failures: 0,
         next_master_attempt: None,
+        last_throughput: None,
     };
     let mut last_poll_error: Option<Instant> = None;
     let mut last_conn_poll: Option<Instant> = None;
@@ -572,6 +583,10 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         reverse: false,
                         raw_spec: None,
                         conns: None,
+                        bytes_sent: prev.map_or(0, |f| f.bytes_sent),
+                        bytes_received: prev.map_or(0, |f| f.bytes_received),
+                        rate_sent: None,
+                        rate_received: None,
                     };
                     match ssh.add_forward(&fwd.spec()) {
                         Ok(()) => {
@@ -732,6 +747,10 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             reverse: true,
                             raw_spec: Some(l.spec),
                             conns: None,
+                            bytes_sent: 0,
+                            bytes_received: 0,
+                            rate_sent: None,
+                            rate_received: None,
                         },
                     )
                 })
@@ -778,6 +797,57 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         changed = true;
                     }
                 }
+                if changed {
+                    let _ = tx.send(Event::Snapshot(
+                        host.clone(),
+                        snapshot(&lp.registry, &lp.rev),
+                    ));
+                }
+            }
+        }
+
+        // --- throughput counters per local forward (throttled: every 2s) ---
+        let throughput_due = lp
+            .last_throughput
+            .as_ref()
+            .is_none_or(|(_, t)| t.elapsed() >= Duration::from_secs(2));
+        if throughput_due {
+            let now = Instant::now();
+            if let Some(sample) = crate::ssh::local_throughput() {
+                let mut changed = false;
+                if let Some((prev, prev_t)) = lp.last_throughput.take() {
+                    let dt = now.duration_since(prev_t).as_secs_f64();
+                    if dt > 0.0 {
+                        for fwd in lp.registry.values_mut() {
+                            let port = fwd.local_port();
+                            let (sent, recv) = sample.get(&port).copied().unwrap_or((0, 0));
+                            let (prev_sent, prev_recv) = prev.get(&port).copied().unwrap_or((0, 0));
+                            // only count positive deltas (counter reset on reconnect)
+                            let d_sent = sent.saturating_sub(prev_sent);
+                            let d_recv = recv.saturating_sub(prev_recv);
+                            fwd.bytes_sent = sent;
+                            fwd.bytes_received = recv;
+                            let new_rate_sent = (d_sent as f64 / dt) as u64;
+                            let new_rate_recv = (d_recv as f64 / dt) as u64;
+                            if fwd.rate_sent != Some(new_rate_sent)
+                                || fwd.rate_received != Some(new_rate_recv)
+                            {
+                                fwd.rate_sent = Some(new_rate_sent);
+                                fwd.rate_received = Some(new_rate_recv);
+                                changed = true;
+                            }
+                        }
+                    }
+                } else {
+                    // first sample: just store it, no rates yet
+                    for fwd in lp.registry.values_mut() {
+                        let port = fwd.local_port();
+                        let (sent, recv) = sample.get(&port).copied().unwrap_or((0, 0));
+                        fwd.bytes_sent = sent;
+                        fwd.bytes_received = recv;
+                    }
+                }
+                lp.last_throughput = Some((sample, now));
                 if changed {
                     let _ = tx.send(Event::Snapshot(
                         host.clone(),
@@ -1470,6 +1540,7 @@ exit 0
             rev: BTreeMap::new(),
             master_failures: 0,
             next_master_attempt: None,
+            last_throughput: None,
         };
         lp.registry.insert(
             8080,
@@ -1486,6 +1557,10 @@ exit 0
                 last_error: None,
                 reverse: false,
                 conns: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                rate_sent: None,
+                rate_received: None,
                 raw_spec: None,
             },
         );
@@ -1547,6 +1622,7 @@ exit 0
             rev: BTreeMap::new(),
             master_failures: 0,
             next_master_attempt: None,
+            last_throughput: None,
         };
         // unknown port and non-conflicted port: nothing happens, no events
         assert!(!process_command(
@@ -1594,6 +1670,10 @@ exit 0
             last_error: None,
             reverse: false,
             conns: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+            rate_sent: None,
+            rate_received: None,
             raw_spec: None,
         };
         assert_eq!(f.spec(), "127.0.0.1:8080:127.0.0.1:8080");
