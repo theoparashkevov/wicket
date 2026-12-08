@@ -33,9 +33,11 @@ pub struct Forward {
     pub error_since: Option<Instant>,
     /// how long the most recent cleared error lasted
     pub last_error: Option<Duration>,
-    /// `-R` forward owned by someone else (seen via `ssh -O forward`);
-    /// wicket displays it but never adds/cancels it
+    /// `-R` forward (wicket-owned or external, see `owned`)
     pub reverse: bool,
+    /// wicket manages this forward's lifecycle; false only for external
+    /// `-R` forwards seen on the master, which are display-only
+    pub owned: bool,
     /// established connections to this forward's local port (local
     /// forwards only; polled via `ss`, None when unavailable)
     pub conns: Option<usize>,
@@ -159,6 +161,7 @@ pub enum Event {
     AskPass(String, String, std::sync::mpsc::Sender<Option<String>>),
 }
 
+#[derive(Debug)]
 pub enum Command {
     /// all commands are routed by host; watchers ignore other hosts
     RestartMaster(String),
@@ -166,6 +169,12 @@ pub enum Command {
     TogglePause(String),
     /// retry a port-conflicted forward on a free alternate local port
     RetryAlt(String, u16),
+    /// add a reverse forward: expose remote_port on the host, forwarding
+    /// to local_port here (-R); kept up like a config `remote` entry
+    AddReverse(String, u16, u16),
+    /// drop a wicket-owned reverse forward by its remote port; a
+    /// config-owned pair is suppressed for the rest of the session
+    DropReverse(String, u16),
     /// stop watching the host: the watcher logs, optionally cancels its
     /// -L forwards (bool), and exits; the master is left to ControlPersist
     Stop(String, bool),
@@ -274,6 +283,31 @@ pub struct Settings {
     pub cli_poll: Option<u64>,
 }
 
+/// a wicket-owned reverse forward entry (config `remote` allowlist or
+/// added interactively from the TUI)
+fn owned_reverse(remote_port: u16, local_port: u16, spec: String) -> Forward {
+    Forward {
+        port: remote_port,
+        remote: local_port,
+        bind: "0.0.0.0".into(),
+        since: Instant::now(),
+        error: None,
+        conflict: false,
+        alt_local: None,
+        attempts: 1,
+        error_since: None,
+        last_error: None,
+        reverse: true,
+        owned: true,
+        raw_spec: Some(spec),
+        conns: None,
+        bytes_sent: 0,
+        bytes_received: 0,
+        rate_sent: None,
+        rate_received: None,
+    }
+}
+
 /// combined snapshot payload: wicket-owned local forwards first,
 /// then read-only reverse forwards
 fn snapshot(
@@ -295,9 +329,15 @@ struct Loop {
     registry: BTreeMap<u16, Forward>,
     /// reverse forwards seen on the master, keyed by raw spec; read-only
     rev: BTreeMap<String, Forward>,
-    /// wicket-owned reverse forwards (from config `remote` allowlist),
-    /// keyed by raw spec
+    /// wicket-owned reverse forwards (config `remote` allowlist or
+    /// TUI-added), keyed by raw spec
     rev_owned: BTreeMap<String, Forward>,
+    /// reverse pairs added interactively (Command::AddReverse); kept up
+    /// across master restarts exactly like config `remote` entries
+    user_remote: Vec<(u16, u16)>,
+    /// config `remote` pairs the user dropped this session; not re-added
+    /// until un-dropped (AddReverse) or the watcher restarts
+    rev_suppressed: std::collections::BTreeSet<(u16, u16)>,
     master_failures: u32,
     next_master_attempt: Option<Instant>,
     /// previous throughput sample for rate computation
@@ -319,6 +359,8 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
         registry: BTreeMap::new(),
         rev: BTreeMap::new(),
         rev_owned: BTreeMap::new(),
+        user_remote: Vec::new(),
+        rev_suppressed: std::collections::BTreeSet::new(),
         master_failures: 0,
         next_master_attempt: None,
         last_throughput: None,
@@ -594,6 +636,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         error_since: None,
                         last_error: prev.and_then(|f| f.last_error),
                         reverse: false,
+                        owned: true,
                         raw_spec: None,
                         conns: None,
                         bytes_sent: prev.map_or(0, |f| f.bytes_sent),
@@ -730,10 +773,19 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
             }
         }
 
-        // --- wicket-owned reverse forwards (config `remote` allowlist) ---
-        // For each (remote_port, local_port) pair, ensure a -R forward exists.
-        // These are added after the local forwards so the master is up.
-        for &(remote_port, local_port) in &settings.remote {
+        // --- wicket-owned reverse forwards ---
+        // Desired pairs = config `remote` allowlist (minus pairs the user
+        // dropped this session) + interactively added pairs. Each is ensured
+        // active; failures retry every tick. Added after the local forwards
+        // so the master is up.
+        let desired: Vec<(u16, u16)> = settings
+            .remote
+            .iter()
+            .copied()
+            .filter(|p| !lp.rev_suppressed.contains(p))
+            .chain(lp.user_remote.iter().copied())
+            .collect();
+        for &(remote_port, local_port) in &desired {
             let spec = format!("0.0.0.0:{remote_port}:127.0.0.1:{local_port}");
             if lp.rev_owned.contains_key(&spec) {
                 continue; // already active
@@ -747,28 +799,8 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             "reverse fwd :{remote_port}   (0.0.0.0:{remote_port} -> 127.0.0.1:{local_port})"
                         ),
                     ));
-                    lp.rev_owned.insert(
-                        spec.clone(),
-                        Forward {
-                            port: remote_port,
-                            remote: local_port,
-                            bind: "0.0.0.0".into(),
-                            since: Instant::now(),
-                            error: None,
-                            conflict: false,
-                            alt_local: None,
-                            attempts: 1,
-                            error_since: None,
-                            last_error: None,
-                            reverse: true,
-                            raw_spec: Some(spec),
-                            conns: None,
-                            bytes_sent: 0,
-                            bytes_received: 0,
-                            rate_sent: None,
-                            rate_received: None,
-                        },
-                    );
+                    lp.rev_owned
+                        .insert(spec.clone(), owned_reverse(remote_port, local_port, spec));
                     let _ = tx.send(Event::Snapshot(
                         host.clone(),
                         snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
@@ -813,6 +845,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             error_since: None,
                             last_error: None,
                             reverse: true,
+                            owned: false,
                             raw_spec: Some(l.spec),
                             conns: None,
                             bytes_sent: 0,
@@ -1063,6 +1096,103 @@ fn process_command(
                 snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
             ));
         }
+        Command::AddReverse(target, remote_port, local_port) => {
+            if target != *host {
+                return false;
+            }
+            let pair = (remote_port, local_port);
+            if lp.rev_suppressed.remove(&pair) {
+                // un-drop a config-owned pair; the next tick re-adds it
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    format!(
+                        "reverse fwd :{remote_port}   re-enabled (dropped earlier this session)"
+                    ),
+                ));
+            } else if lp.rev_owned.values().any(|f| f.port == remote_port) {
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Warn,
+                    format!("reverse fwd :{remote_port}   already active"),
+                ));
+            } else {
+                if !settings.remote.contains(&pair) && !lp.user_remote.contains(&pair) {
+                    lp.user_remote.push(pair);
+                }
+                let spec = format!("0.0.0.0:{remote_port}:127.0.0.1:{local_port}");
+                match ssh.add_reverse_forward(&spec) {
+                    Ok(()) => {
+                        let _ = tx.send(Event::Log(
+                            host.clone(),
+                            Level::Info,
+                            format!(
+                                "reverse fwd :{remote_port}   (0.0.0.0:{remote_port} -> 127.0.0.1:{local_port})"
+                            ),
+                        ));
+                        lp.rev_owned
+                            .insert(spec.clone(), owned_reverse(remote_port, local_port, spec));
+                        let _ = tx.send(Event::Snapshot(
+                            host.clone(),
+                            snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                        ));
+                    }
+                    Err(e) => {
+                        // stays in user_remote: retried every tick, exactly
+                        // like a config `remote` pair
+                        let _ = tx.send(Event::Log(
+                            host.clone(),
+                            Level::Warn,
+                            format!("reverse fwd :{remote_port} failed: {e} (retrying)"),
+                        ));
+                    }
+                }
+            }
+        }
+        Command::DropReverse(target, remote_port) => {
+            if target != *host {
+                return false;
+            }
+            let Some(spec) = lp
+                .rev_owned
+                .iter()
+                .find(|(_, f)| f.port == remote_port)
+                .map(|(s, _)| s.clone())
+            else {
+                // unknown or external reverse forward — nothing to drop
+                return false;
+            };
+            let pair = lp
+                .rev_owned
+                .get(&spec)
+                .map(|f| (f.port, f.remote))
+                .unwrap_or((remote_port, remote_port));
+            let _ = ssh.cancel_reverse_forward(&spec);
+            lp.rev_owned.remove(&spec);
+            if settings.remote.contains(&pair) {
+                // config-owned: remember the drop so the next tick doesn't
+                // immediately re-add it; a restart restores it
+                lp.rev_suppressed.insert(pair);
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    format!(
+                        "dropped reverse :{remote_port}   (this session — config re-adds it on restart)"
+                    ),
+                ));
+            } else {
+                lp.user_remote.retain(|p| *p != pair);
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    format!("dropped reverse :{remote_port}   (manual)"),
+                ));
+            }
+            let _ = tx.send(Event::Snapshot(
+                host.clone(),
+                snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+            ));
+        }
         Command::Stop(target, drop_forwards) => {
             if target != *host {
                 return false;
@@ -1116,9 +1246,11 @@ fn process_command(
                     Level::Info,
                     format!("dropped     :{port}   (manual)"),
                 ));
+                // full snapshot: registry-only would hide the reverse
+                // forwards until the next tick
                 let _ = tx.send(Event::Snapshot(
                     host.clone(),
-                    lp.registry.values().cloned().collect(),
+                    snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
                 ));
             }
         }
@@ -1619,6 +1751,8 @@ exit 0
             registry: BTreeMap::new(),
             rev: BTreeMap::new(),
             rev_owned: BTreeMap::new(),
+            user_remote: Vec::new(),
+            rev_suppressed: std::collections::BTreeSet::new(),
             master_failures: 0,
             next_master_attempt: None,
             last_throughput: None,
@@ -1637,6 +1771,7 @@ exit 0
                 error_since: Some(Instant::now()),
                 last_error: None,
                 reverse: false,
+                owned: true,
                 conns: None,
                 bytes_sent: 0,
                 bytes_received: 0,
@@ -1703,6 +1838,8 @@ exit 0
             registry: BTreeMap::new(),
             rev: BTreeMap::new(),
             rev_owned: BTreeMap::new(),
+            user_remote: Vec::new(),
+            rev_suppressed: std::collections::BTreeSet::new(),
             master_failures: 0,
             next_master_attempt: None,
             last_throughput: None,
@@ -1716,6 +1853,130 @@ exit 0
             Command::RetryAlt("host-a".into(), 9999),
         ));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reverse_add_drop_lifecycle() {
+        use std::sync::mpsc::channel;
+
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wicket-fakessh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("ssh");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var("PATH").unwrap();
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
+
+        let ssh = crate::ssh::Ssh {
+            host: "host-a".into(),
+        };
+        let mut settings = Settings {
+            poll: Duration::from_millis(50),
+            opts: FwdOptions::default(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            forward_always: Vec::new(),
+            remote: vec![(7000, 4000)], // config-owned pair
+            notify: false,
+            cli_poll: None,
+        };
+        let (tx, rx) = channel::<Event>();
+        let mut lp = Loop {
+            paused: false,
+            registry: BTreeMap::new(),
+            rev: BTreeMap::new(),
+            rev_owned: BTreeMap::new(),
+            user_remote: Vec::new(),
+            rev_suppressed: std::collections::BTreeSet::new(),
+            master_failures: 0,
+            next_master_attempt: None,
+            last_throughput: None,
+        };
+        // the config pair is active (as the tick loop would have added it)
+        let spec = "0.0.0.0:7000:127.0.0.1:4000".to_string();
+        lp.rev_owned
+            .insert(spec.clone(), owned_reverse(7000, 4000, spec));
+
+        // dropping a config-owned pair cancels it and suppresses re-adds
+        assert!(!process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::DropReverse("host-a".into(), 7000),
+        ));
+        assert!(lp.rev_owned.is_empty());
+        assert!(lp.rev_suppressed.contains(&(7000, 4000)));
+
+        // adding the same pair again un-drops it (the next tick re-adds it)
+        assert!(!process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::AddReverse("host-a".into(), 7000, 4000),
+        ));
+        assert!(!lp.rev_suppressed.contains(&(7000, 4000)));
+
+        // a user pair is added immediately and recorded for re-adds across
+        // master restarts
+        assert!(!process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::AddReverse("host-a".into(), 9090, 3000),
+        ));
+        assert!(lp.user_remote.contains(&(9090, 3000)));
+        let f = &lp.rev_owned["0.0.0.0:9090:127.0.0.1:3000"];
+        assert!(f.reverse && f.owned);
+        assert_eq!((f.port, f.remote), (9090, 3000));
+        // the snapshot carried the new owned reverse forward
+        let saw = std::iter::from_fn(|| rx.try_recv().ok()).any(|ev| {
+            matches!(ev, Event::Snapshot(_, fs)
+                if fs.iter().any(|f| f.port == 9090 && f.reverse && f.owned))
+        });
+        assert!(saw, "no snapshot with the added reverse forward");
+
+        // adding the same remote port again is refused with a warning
+        assert!(!process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::AddReverse("host-a".into(), 9090, 1234),
+        ));
+        assert_eq!(lp.rev_owned.len(), 1);
+
+        // dropping a user pair removes it everywhere but never suppresses
+        // (suppression is only for config-owned pairs)
+        assert!(!process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::DropReverse("host-a".into(), 9090),
+        ));
+        assert!(lp.rev_owned.is_empty());
+        assert!(!lp.user_remote.contains(&(9090, 3000)));
+        assert!(!lp.rev_suppressed.contains(&(9090, 3000)));
+
+        // foreign host: ignored entirely
+        assert!(!process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::AddReverse("host-b".into(), 1234, 1234),
+        ));
+        assert!(lp.user_remote.is_empty());
+
+        std::env::set_var("PATH", old_path);
     }
 
     #[test]
@@ -1752,6 +2013,7 @@ exit 0
             error_since: None,
             last_error: None,
             reverse: false,
+            owned: true,
             conns: None,
             bytes_sent: 0,
             bytes_received: 0,

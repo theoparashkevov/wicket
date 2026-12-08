@@ -44,6 +44,7 @@ pub(super) enum PaletteId {
     Quit,
     HostBrowser,
     DropForward,
+    AddReverse,
     DisconnectHost,
     RetryAlt,
     RestartMaster,
@@ -83,6 +84,11 @@ pub(super) const PALETTE_COMMANDS: &[PaletteCmd] = &[
         name: "drop selected forward",
         key: "d",
         id: PaletteId::DropForward,
+    },
+    PaletteCmd {
+        name: "add reverse forward (-R)",
+        key: "R",
+        id: PaletteId::AddReverse,
     },
     PaletteCmd {
         name: "disconnect host",
@@ -265,8 +271,10 @@ pub(super) struct App {
     pub(super) log_level: Level,
     /// log scroll offset from the tail; 0 = follow new lines
     pub(super) log_scroll: u16,
-    /// pending drop confirmation: (host, port) awaiting a y/n answer
-    pub(super) confirm_drop: Option<(String, u16)>,
+    /// pending drop confirmation: (host, port, is-reverse) awaiting a y/n
+    pub(super) confirm_drop: Option<(String, u16, bool)>,
+    /// in-progress add-reverse (-R) prompt: (host, typed text)
+    pub(super) rev_input: Option<(String, String)>,
     /// pending disconnect confirmation: host awaiting y (drop) / n (keep)
     pub(super) confirm_stop: Option<String>,
     /// transient banner: (text, color, when it was set); auto-clears
@@ -702,6 +710,7 @@ pub(super) fn test_app() -> App {
         log_level: Level::Info,
         log_scroll: 0,
         confirm_drop: None,
+        rev_input: None,
         confirm_stop: None,
         flash: None,
         log_height_override: None,
@@ -754,6 +763,7 @@ pub(super) fn test_entry(host: &str, port: u16) -> Entry {
             error_since: None,
             last_error: None,
             reverse: false,
+            owned: true,
             conns: None,
             bytes_sent: 0,
             bytes_received: 0,

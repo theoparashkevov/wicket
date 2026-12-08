@@ -66,7 +66,8 @@ poll = 5           # seconds between listener scans
 dev-teo.poll = 2   # per-host poll override (alias must not contain dots)
 dev-teo.bind = "0.0.0.0"        # local bind address for forwards
 dev-teo.map = "8080=80"         # local=remote port pairs
-dev-teo.remote = "9090=3000"    # reverse: expose remote 9090 → local 3000 (-R)
+dev-teo.remote = "9090=3000"    # reverse: expose remote 9090 → local 3000 (-R);
+                                # also manageable live in the TUI (R adds, d drops)
 view = "normal"    # compact | normal | detailed
 log_level = "info" # debug | info | warn
 include = [3000, 8080]  # if set, forward ONLY these ports
@@ -88,6 +89,7 @@ Unknown keys or malformed lines are skipped with a stderr warning.
 | `q`      | quit (forwards survive)    |
 | `↑`/`↓`/`jk` | select forward         |
 | `d`      | drop selected forward      |
+| `R`      | add a reverse forward (`remote=local`) on the selected host |
 | `a`      | retry a port-conflicted forward on a free local port |
 | `o`      | open selected forward in browser |
 | `m`      | restart master + re-forward|

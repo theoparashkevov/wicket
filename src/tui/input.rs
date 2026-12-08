@@ -19,19 +19,35 @@ use std::time::{Duration, Instant};
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// shared by the 'd' key and mouse double-click: ask to drop the selected
-/// forward (reverse forwards are external and only get a flash)
+/// forward (external reverse forwards are display-only and get a flash;
+/// wicket-owned -R forwards confirm like any other drop)
 fn request_drop(app: &mut App) {
     if let Some(e) = app.selected_entry() {
-        if e.fwd.reverse {
+        if e.fwd.reverse && !e.fwd.owned {
             app.flash = Some((
-                "reverse forwards are external — not owned by wicket".into(),
+                "external reverse forward — not owned by wicket".into(),
                 Color::Yellow,
                 Instant::now(),
             ));
         } else {
-            app.confirm_drop = Some((e.host.clone(), e.fwd.port));
+            app.confirm_drop = Some((e.host.clone(), e.fwd.port, e.fwd.reverse));
         }
     }
+}
+
+/// parse the add-reverse prompt: `9090=3000` (remote=local, same syntax as
+/// the config `remote` key), `9090:3000`, or a bare port meaning the same
+/// port on both sides
+fn parse_reverse_spec(s: &str) -> Option<(u16, u16)> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((r, l)) = s.split_once(['=', ':']) {
+        return Some((r.trim().parse().ok()?, l.trim().parse().ok()?));
+    }
+    let p: u16 = s.parse().ok()?;
+    Some((p, p))
 }
 
 pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) {
@@ -230,6 +246,50 @@ pub(super) fn handle_key(
             }
             _ => {}
         },
+        // add-reverse prompt swallows keys until Enter/Esc
+        _ if app.rev_input.is_some() => match key.code {
+            KeyCode::Enter => {
+                if let Some((host, text)) = app.rev_input.take() {
+                    match parse_reverse_spec(&text) {
+                        Some((remote, local)) => {
+                            if tx
+                                .get(&host)
+                                .map(|s| {
+                                    s.send(Command::AddReverse(host.clone(), remote, local))
+                                        .is_ok()
+                                })
+                                .unwrap_or(false)
+                            {
+                                app.flash = Some((
+                                    format!("+ {host}: reverse :{remote} → local :{local}"),
+                                    Color::Green,
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+                        None => {
+                            app.flash = Some((
+                                format!("`{text}` is not a remote=local port pair"),
+                                Color::Yellow,
+                                Instant::now(),
+                            ))
+                        }
+                    }
+                }
+            }
+            KeyCode::Esc => app.rev_input = None,
+            KeyCode::Backspace => {
+                if let Some((_, s)) = app.rev_input.as_mut() {
+                    s.pop();
+                }
+            }
+            KeyCode::Char(c) => {
+                if let Some((_, s)) = app.rev_input.as_mut() {
+                    s.push(c);
+                }
+            }
+            _ => {}
+        },
         // command palette swallows keys while open; Enter re-dispatches
         // the chosen command as its key equivalent
         _ if app.palette.is_some() => {
@@ -372,12 +432,13 @@ pub(super) fn handle_key(
         }
         _ if app.confirm_drop.is_some() => {
             if key.code == KeyCode::Char('y') {
-                if let Some((host, port)) = app.confirm_drop.take() {
-                    if tx
-                        .get(&host)
-                        .map(|s| s.send(Command::Drop(host.clone(), port)).is_ok())
-                        .unwrap_or(false)
-                    {
+                if let Some((host, port, reverse)) = app.confirm_drop.take() {
+                    let cmd = if reverse {
+                        Command::DropReverse(host.clone(), port)
+                    } else {
+                        Command::Drop(host.clone(), port)
+                    };
+                    if tx.get(&host).map(|s| s.send(cmd).is_ok()).unwrap_or(false) {
                         app.pending.insert((host, port));
                     }
                 }
@@ -419,6 +480,27 @@ pub(super) fn handle_key(
             }
         }
         KeyCode::Char('d') => request_drop(app),
+        KeyCode::Char('R') if !app.show_hosts => {
+            // add a reverse forward; the host comes from the selected
+            // forward, or the only watched host when nothing is selected
+            let host = app.selected_entry().map(|e| e.host.clone()).or_else(|| {
+                if app.masters.len() == 1 {
+                    app.masters.keys().next().cloned()
+                } else {
+                    None
+                }
+            });
+            match host {
+                Some(h) => app.rev_input = Some((h, String::new())),
+                None => {
+                    app.flash = Some((
+                        "select a forward first — which host gets the -R?".into(),
+                        MUTED,
+                        Instant::now(),
+                    ))
+                }
+            }
+        }
         KeyCode::Char('c') | KeyCode::Char('y') => {
             if app.focus == Focus::Log {
                 let text = app
@@ -593,6 +675,7 @@ fn execute_palette(
         PaletteId::Quit => KeyCode::Char('q'),
         PaletteId::HostBrowser => KeyCode::Char('s'),
         PaletteId::DropForward => KeyCode::Char('d'),
+        PaletteId::AddReverse => KeyCode::Char('R'),
         PaletteId::DisconnectHost => KeyCode::Char('x'),
         PaletteId::RetryAlt => KeyCode::Char('a'),
         PaletteId::RestartMaster => KeyCode::Char('m'),
@@ -923,7 +1006,7 @@ mod tests {
         app.list_state.select(Some(0));
         let (quit, sent) = key(&mut app, KeyCode::Char('d'));
         assert!(!quit);
-        assert_eq!(app.confirm_drop, Some(("a".into(), 8080)));
+        assert_eq!(app.confirm_drop, Some(("a".into(), 8080, false)));
         assert!(sent.is_empty()); // nothing sent before confirmation
         let (_, sent) = key(&mut app, KeyCode::Char('y'));
         assert!(matches!(sent.as_slice(), [Command::Drop(h, 8080)] if h == "a"));
@@ -942,15 +1025,103 @@ mod tests {
     }
 
     #[test]
-    fn d_on_reverse_forward_flashes_instead_of_confirming() {
+    fn d_on_external_reverse_forward_flashes_instead_of_confirming() {
         let mut app = test_app();
         let mut e = test_entry("a", 8080);
         e.fwd.reverse = true;
+        e.fwd.owned = false; // external, display-only
         app.entries = vec![e];
         app.list_state.select(Some(0));
         key(&mut app, KeyCode::Char('d'));
         assert!(app.confirm_drop.is_none());
         assert!(app.flash.is_some());
+    }
+
+    #[test]
+    fn d_on_owned_reverse_forward_confirms_and_sends_drop_reverse() {
+        let mut app = test_app();
+        let mut e = test_entry("a", 9090);
+        e.fwd.reverse = true; // wicket-owned (test_entry default)
+        app.entries = vec![e];
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.confirm_drop, Some(("a".into(), 9090, true)));
+        let (_, sent) = key(&mut app, KeyCode::Char('y'));
+        assert!(matches!(sent.as_slice(), [Command::DropReverse(h, 9090)] if h == "a"));
+        assert!(app.pending.contains(&("a".to_string(), 9090)));
+    }
+
+    #[test]
+    fn capital_r_prompts_for_a_reverse_spec_and_enter_sends_it() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 8080)];
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Char('R'));
+        assert_eq!(app.rev_input.as_ref().map(|(h, _)| h.as_str()), Some("a"));
+        for c in ['9', '0', '9', '0', '=', '3', '0', '0', '0'] {
+            key(&mut app, KeyCode::Char(c));
+        }
+        let (quit, sent) = key(&mut app, KeyCode::Enter);
+        assert!(!quit);
+        assert!(app.rev_input.is_none());
+        assert!(
+            matches!(sent.as_slice(), [Command::AddReverse(h, 9090, 3000)] if h == "a"),
+            "sent: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn reverse_prompt_esc_cancels_and_garbage_flashes() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 8080)];
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Char('R'));
+        key(&mut app, KeyCode::Char('x'));
+        key(&mut app, KeyCode::Esc);
+        assert!(app.rev_input.is_none());
+        // garbage input closes the prompt with a flash, sends nothing
+        key(&mut app, KeyCode::Char('R'));
+        for c in ['b', 'o', 'g', 'u', 's'] {
+            key(&mut app, KeyCode::Char(c));
+        }
+        let (_, sent) = key(&mut app, KeyCode::Enter);
+        assert!(sent.is_empty());
+        assert!(app.rev_input.is_none());
+        assert!(app.flash.is_some());
+    }
+
+    #[test]
+    fn capital_r_without_selection_uses_the_only_watched_host() {
+        let mut app = test_app();
+        app.masters.insert("solo".into(), Health::Up);
+        key(&mut app, KeyCode::Char('R'));
+        assert_eq!(
+            app.rev_input.as_ref().map(|(h, _)| h.as_str()),
+            Some("solo")
+        );
+        // two hosts and no selection → ambiguous, flash instead
+        let mut app = test_app();
+        app.masters.insert("a".into(), Health::Up);
+        app.masters.insert("b".into(), Health::Up);
+        key(&mut app, KeyCode::Char('R'));
+        assert!(app.rev_input.is_none());
+        assert!(app.flash.is_some());
+    }
+
+    #[test]
+    fn parse_reverse_spec_variants() {
+        assert_eq!(super::parse_reverse_spec("9090=3000"), Some((9090, 3000)));
+        assert_eq!(super::parse_reverse_spec("9090:3000"), Some((9090, 3000)));
+        assert_eq!(
+            super::parse_reverse_spec(" 9090 = 3000 "),
+            Some((9090, 3000))
+        );
+        assert_eq!(super::parse_reverse_spec("9090"), Some((9090, 9090)));
+        assert_eq!(super::parse_reverse_spec(""), None);
+        assert_eq!(super::parse_reverse_spec("abc"), None);
+        assert_eq!(super::parse_reverse_spec("9090="), None);
+        assert_eq!(super::parse_reverse_spec("=3000"), None);
+        assert_eq!(super::parse_reverse_spec("70000=1"), None);
     }
 
     #[test]
@@ -1187,7 +1358,7 @@ mod tests {
         assert_eq!(app.list_state.selected(), Some(1));
         assert!(app.confirm_drop.is_none());
         click(&mut app, 2); // quick second click on the same row
-        assert_eq!(app.confirm_drop, Some(("a".into(), 443)));
+        assert_eq!(app.confirm_drop, Some(("a".into(), 443, false)));
         // a third click must not chain into another prompt
         app.confirm_drop = None;
         click(&mut app, 2);
