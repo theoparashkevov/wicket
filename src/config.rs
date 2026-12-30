@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct Config {
     pub host: Option<String>,
     /// multiple hosts to watch at once (overrides `host` when non-empty)
@@ -38,7 +38,7 @@ pub struct Config {
     pub forward_always: Vec<u16>,
     /// send desktop notifications on forward add/drop (default false)
     pub notify: bool,
-    /// render Nerd Font icons for process names (default false = text)
+    /// render Nerd Font icons for process names (default true; `icons = false` = text)
     pub icons: bool,
     /// glob of ~/.ssh/config Host aliases to also watch at startup
     /// (e.g. "dev-*"); composable with explicit hosts
@@ -46,6 +46,30 @@ pub struct Config {
     /// max password/passphrase popup attempts per host before further
     /// prompts are auto-cancelled (default 3, clamped to 1..=10)
     pub askpass_max: Option<u32>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            host: None,
+            hosts: Vec::new(),
+            poll_secs: None,
+            host_poll: BTreeMap::new(),
+            host_bind: BTreeMap::new(),
+            host_map: BTreeMap::new(),
+            host_remote: BTreeMap::new(),
+            host_dynamic: BTreeMap::new(),
+            view: None,
+            log_level: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            forward_always: Vec::new(),
+            notify: false,
+            icons: true,
+            import: None,
+            askpass_max: None,
+        }
+    }
 }
 
 /// default popup attempt limit when the config doesn't set one
@@ -558,6 +582,8 @@ a.remote = "9090=3000"
             vec!["1080".to_string(), "127.0.0.1:1081".to_string()]
         );
         let cfg = load_from_str("", "test");
+        assert!(cfg.icons); // icons are on by default
+        let cfg = load_from_str("icons = false\n", "test");
         assert!(!cfg.icons);
         assert!(cfg.host_dynamic.is_empty());
     }

@@ -19,6 +19,232 @@ pub struct ProcInfo {
     pub pid: Option<u32>,
 }
 
+/// everything we can learn about a pid beyond its name
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ProcDetails {
+    pub user: String,
+    pub ppid: Option<u32>,
+    pub exe: String,
+    pub cwd: String,
+    /// full command line, NULs turned into spaces
+    pub argv: String,
+    /// process start time in epoch seconds (0 = unknown)
+    pub started: u64,
+    /// first cgroup line (container/systemd hint)
+    pub cgroup: String,
+}
+
+impl ProcDetails {
+    /// short container/systemd hint derived from the cgroup path
+    pub fn container(&self) -> Option<String> {
+        if self.cgroup.is_empty() {
+            return None;
+        }
+        let trimmed = self.cgroup.trim();
+        // docker/podman/k8s paths look like `0::/docker/<id>` or
+        // `0::/kubepods/.../pod<pod-uid>/...` or `0::/system.slice/x.service`
+        if let Some(rest) = trimmed.rsplit('/').next() {
+            if rest.is_empty() || rest == "/" {
+                return None;
+            }
+            return Some(rest.to_string());
+        }
+        None
+    }
+}
+
+/// a process together with its details (local client lists)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownProc {
+    pub info: ProcInfo,
+    pub details: ProcDetails,
+}
+
+/// result of the combined remote scan: listeners plus detail records by pid
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ListenerScan {
+    pub listeners: Vec<Listener>,
+    pub details: BTreeMap<u32, ProcDetails>,
+}
+
+/// remote shell command: `ss -tlnHp` followed by per-pid `/proc` records
+pub const REMOTE_SCAN_CMD: &str = r#"ss -tlnHp
+echo '===WICKET-PROCS==='
+for p in $(ss -tlnHp | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u); do
+  echo "WICKET_PID $p"
+  echo "WICKET_USER $(ps -o user= -p $p 2>/dev/null | tr -d ' ')"
+  echo "WICKET_EXE $(readlink /proc/$p/exe 2>/dev/null)"
+  echo "WICKET_CWD $(readlink /proc/$p/cwd 2>/dev/null)"
+  echo "WICKET_PPID $(awk '{print $4}' /proc/$p/stat 2>/dev/null)"
+  echo "WICKET_START $(awk '{print $22}' /proc/$p/stat 2>/dev/null)"
+  echo "WICKET_CGROUP $(head -n1 /proc/$p/cgroup 2>/dev/null)"
+  printf 'WICKET_CMD '
+  tr '\0\n\t' '   ' < /proc/$p/cmdline 2>/dev/null
+  printf '
+'
+done"#;
+
+/// parse the combined remote scan output into listeners + pid details
+pub fn parse_listener_scan(out: &str) -> ListenerScan {
+    let (ss_part, detail_part) = match out.split_once("===WICKET-PROCS===") {
+        Some((a, b)) => (a, b),
+        None => (out, ""),
+    };
+    let listeners = parse_ss_listeners(ss_part);
+    let details = parse_proc_details(detail_part);
+    ListenerScan { listeners, details }
+}
+
+/// parse `WICKET_*` records emitted by `REMOTE_SCAN_CMD`
+pub fn parse_proc_details(out: &str) -> BTreeMap<u32, ProcDetails> {
+    let mut map: BTreeMap<u32, ProcDetails> = BTreeMap::new();
+    let mut current: Option<(u32, ProcDetails)> = None;
+    for line in out.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(rest) = line.strip_prefix("WICKET_PID ") {
+            if let Some((pid, d)) = current.take() {
+                map.insert(pid, d);
+            }
+            if let Ok(pid) = rest.trim().parse::<u32>() {
+                current = Some((pid, ProcDetails::default()));
+            } else {
+                current = None;
+            }
+            continue;
+        }
+        let Some((pid, d)) = current.as_mut() else {
+            continue;
+        };
+        let _ = pid;
+        let value = |prefix: &str| line.strip_prefix(prefix).map(str::trim);
+        if let Some(v) = value("WICKET_USER ") {
+            d.user = v.to_string();
+        } else if let Some(v) = value("WICKET_EXE ") {
+            d.exe = v.to_string();
+        } else if let Some(v) = value("WICKET_CWD ") {
+            d.cwd = v.to_string();
+        } else if let Some(v) = value("WICKET_PPID ") {
+            d.ppid = v.parse().ok();
+        } else if let Some(v) = value("WICKET_START ") {
+            d.started = v.parse().unwrap_or(0);
+        } else if let Some(v) = value("WICKET_CGROUP ") {
+            d.cgroup = v.to_string();
+        } else if let Some(v) = value("WICKET_CMD ") {
+            d.argv = v.to_string();
+        } else if line == "WICKET_CMD" {
+            d.argv = String::new();
+        }
+    }
+    if let Some((pid, d)) = current {
+        map.insert(pid, d);
+    }
+    map
+}
+
+/// convert a NUL-separated `/proc/<pid>/cmdline` payload into display text
+pub fn cmdline_to_string(bytes: &[u8]) -> String {
+    let s = String::from_utf8_lossy(bytes);
+    s.split('\0')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(['\n', '\t', '\r'], " ")
+}
+
+/// `(ppid, starttime)` from `/proc/<pid>/stat`, tolerating spaces in comm
+pub fn parse_proc_stat(stat: &str) -> (Option<u32>, u64) {
+    let Some(close) = stat.rfind(')') else {
+        return (None, 0);
+    };
+    let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    // rest[0] = state (field 3), rest[1] = ppid (4), rest[19] = starttime (22)
+    let ppid = rest.get(1).and_then(|v| v.parse().ok());
+    let start = rest.get(19).and_then(|v| v.parse().ok()).unwrap_or(0);
+    (ppid, start)
+}
+
+/// uid from `/proc/<pid>/status` (`Uid:\t1000\t...`)
+pub fn uid_from_status(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse().ok())
+}
+
+/// username for a uid from a passwd-format string
+pub fn user_from_passwd(passwd: &str, uid: u32) -> Option<String> {
+    passwd.lines().find_map(|l| {
+        let mut parts = l.split(':');
+        let name = parts.next()?;
+        let _pass = parts.next()?;
+        let id = parts.next()?.parse::<u32>().ok()?;
+        (id == uid).then(|| name.to_string())
+    })
+}
+
+/// best-effort local process details from `/proc` (Linux) or `ps` fallback
+pub fn local_details(pid: u32) -> ProcDetails {
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let read = |name: &str| std::fs::read(base.join(name)).unwrap_or_default();
+        let link = |name: &str| {
+            std::fs::read_link(base.join(name))
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        };
+        let status = String::from_utf8_lossy(&read("status")).into_owned();
+        let stat = String::from_utf8_lossy(&read("stat")).into_owned();
+        let (ppid, start) = parse_proc_stat(&stat);
+        let user = uid_from_status(&status)
+            .and_then(|uid| {
+                std::fs::read_to_string("/etc/passwd")
+                    .ok()
+                    .and_then(|p| user_from_passwd(&p, uid))
+            })
+            .unwrap_or_default();
+        let cgroup = String::from_utf8_lossy(&read("cgroup"))
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let argv = cmdline_to_string(&read("cmdline"));
+        ProcDetails {
+            user,
+            ppid,
+            exe: link("exe"),
+            cwd: link("cwd"),
+            argv,
+            started: start,
+            cgroup,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = Command::new("ps")
+            .args(["-o", "ppid=,user=,command=", "-p", &pid.to_string()])
+            .output()
+            .ok();
+        if let Some(o) = out {
+            if o.status.success() {
+                let text = String::from_utf8_lossy(&o.stdout);
+                let mut it = text.trim().splitn(3, char::is_whitespace);
+                let ppid = it.next().and_then(|v| v.parse().ok());
+                let user = it.next().unwrap_or("").to_string();
+                let argv = it.next().unwrap_or("").trim().to_string();
+                return ProcDetails {
+                    user,
+                    ppid,
+                    argv,
+                    ..Default::default()
+                };
+            }
+        }
+        ProcDetails::default()
+    }
+}
+
 /// One listening socket from `ss -tlnHp`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listener {
@@ -32,9 +258,27 @@ pub fn icon_for(name: &str) -> Option<&'static str> {
     let n = name.to_ascii_lowercase();
     let has = |prefix: &str| n == prefix || n.starts_with(&format!("{prefix}-"));
     let contains = |needle: &str| n.contains(needle);
-    if has("node") || contains("nodejs") || has("bun") || has("deno") || has("npm") {
+    if has("node")
+        || contains("nodejs")
+        || has("bun")
+        || has("deno")
+        || has("npm")
+        || has("vite")
+        || has("next-server")
+        || has("astro")
+        || has("svelte")
+        || has("vue")
+        || has("nuxt")
+    {
         Some("\u{e718}")
-    } else if n.starts_with("python") || has("uvicorn") || has("gunicorn") || has("flask") {
+    } else if n.starts_with("python")
+        || has("uvicorn")
+        || has("gunicorn")
+        || has("flask")
+        || has("fastapi")
+        || has("django")
+        || has("jupyter")
+    {
         Some("\u{e73c}")
     } else if has("ruby") || has("puma") || has("rails") || has("unicorn") {
         Some("\u{e739}")
@@ -48,17 +292,34 @@ pub fn icon_for(name: &str) -> Option<&'static str> {
         Some("\u{e73d}")
     } else if has("nginx") {
         Some("\u{e776}")
-    } else if has("docker") || has("docker-proxy") || has("containerd") {
+    } else if has("docker")
+        || has("docker-proxy")
+        || has("containerd")
+        || has("podman")
+        || has("kubectl")
+        || has("kind")
+        || has("kubelet")
+    {
         Some("\u{e7b0}")
+    } else if has("caddy") || has("traefik") || has("envoy") || has("haproxy") {
+        Some("\u{f0ac}")
     } else if n.starts_with("postgres") {
         Some("\u{e76e}")
     } else if n.starts_with("mysql") || n.starts_with("mariadb") {
         Some("\u{e704}")
     } else if n.starts_with("redis") || n.starts_with("valkey") {
         Some("\u{e76d}")
-    } else if n.starts_with("mongod") || n.starts_with("mongo") {
+    } else if n.starts_with("mongod")
+        || n.starts_with("mongo")
+        || n.starts_with("sqlite")
+        || has("clickhouse")
+        || has("kafka")
+        || has("rabbitmq")
+        || has("ollama")
+        || has("vllm")
+    {
         Some("\u{f1c0}")
-    } else if n.starts_with("sshd") {
+    } else if n.starts_with("sshd") || has("systemd") {
         Some("\u{f023}")
     } else if has("bash") || has("sh") || has("zsh") || has("fish") || has("tmux") {
         Some("\u{f489}")
@@ -248,18 +509,37 @@ pub fn parse_lsof_local_clients(out: &str) -> BTreeMap<u16, Vec<ProcInfo>> {
 /// Local processes with established connections, keyed by local port.
 /// Linux: `ss -tnpH` (needs root to see other users' sockets); macOS:
 /// `lsof`. None when neither tool is available.
-pub fn local_client_procs() -> Option<BTreeMap<u16, Vec<ProcInfo>>> {
-    let out = Command::new("ss")
-        .args(["-tnpH", "state", "established"])
-        .stdin(std::process::Stdio::null())
-        .output();
-    if let Ok(out) = out {
-        if out.status.success() {
-            return Some(parse_ss_local_clients(&String::from_utf8_lossy(
-                &out.stdout,
-            )));
+pub fn local_client_procs() -> Option<BTreeMap<u16, Vec<KnownProc>>> {
+    let raw = {
+        let out = Command::new("ss")
+            .args(["-tnpH", "state", "established"])
+            .stdin(std::process::Stdio::null())
+            .output();
+        if let Ok(out) = out {
+            if out.status.success() {
+                parse_ss_local_clients(&String::from_utf8_lossy(&out.stdout))
+            } else {
+                parse_lsof_fallback()?
+            }
+        } else {
+            parse_lsof_fallback()?
         }
+    };
+    let mut out: BTreeMap<u16, Vec<KnownProc>> = BTreeMap::new();
+    for (port, procs) in raw {
+        let known = procs
+            .into_iter()
+            .map(|info| {
+                let details = info.pid.map(local_details).unwrap_or_default();
+                KnownProc { info, details }
+            })
+            .collect();
+        out.insert(port, known);
     }
+    Some(out)
+}
+
+fn parse_lsof_fallback() -> Option<BTreeMap<u16, Vec<ProcInfo>>> {
     let out = Command::new("lsof")
         .args(["-iTCP", "-sTCP:ESTABLISHED", "-P", "-n"])
         .stdin(std::process::Stdio::null())
@@ -359,5 +639,70 @@ curl 200 teo 3u IPv4 0x2 0t0 TCP 127.0.0.1:51001->127.0.0.1:3000 (ESTABLISHED)
         assert!(icon_for("nginx").is_some());
         assert!(icon_for("totally-unknown-binary").is_none());
         assert_eq!(icon_for("NODE"), icon_for("node"));
+    }
+
+    #[test]
+    fn parses_remote_scan_details() {
+        let out = "LISTEN 0 128 127.0.0.1:3000 0.0.0.0:* users:((\"node\",pid=42,fd=20))\n===WICKET-PROCS===\nWICKET_PID 42\nWICKET_USER teo\nWICKET_EXE /usr/bin/node\nWICKET_CWD /home/teo/app\nWICKET_PPID 1\nWICKET_START 123456\nWICKET_CGROUP 0::/system.slice/app.service\nWICKET_CMD node server.js --port 3000\n";
+        let scan = parse_listener_scan(out);
+        assert_eq!(scan.listeners.len(), 1);
+        assert_eq!(scan.listeners[0].proc.as_ref().unwrap().pid, Some(42));
+        let d = scan.details.get(&42).unwrap();
+        assert_eq!(d.user, "teo");
+        assert_eq!(d.exe, "/usr/bin/node");
+        assert_eq!(d.cwd, "/home/teo/app");
+        assert_eq!(d.ppid, Some(1));
+        assert_eq!(d.started, 123456);
+        assert_eq!(d.argv, "node server.js --port 3000");
+        assert_eq!(d.container().as_deref(), Some("app.service"));
+    }
+
+    #[test]
+    fn remote_scan_handles_missing_sections_and_empty_cmd() {
+        let scan = parse_listener_scan("LISTEN 0 128 127.0.0.1:80 0.0.0.0:*\n");
+        assert_eq!(scan.listeners.len(), 1);
+        assert!(scan.details.is_empty());
+        let scan =
+            parse_listener_scan("===WICKET-PROCS===\nWICKET_PID 7\nWICKET_USER root\nWICKET_CMD\n");
+        let d = scan.details.get(&7).unwrap();
+        assert_eq!(d.user, "root");
+        assert_eq!(d.argv, "");
+    }
+
+    #[test]
+    fn proc_helpers_handle_comm_spaces_and_cmdlines() {
+        let mut fields = vec!["S", "1"];
+        fields.extend(std::iter::repeat_n("0", 17));
+        fields.push("9876");
+        fields.push("21");
+        let stat = format!("123 (my app) {}", fields.join(" "));
+        let (ppid, start) = parse_proc_stat(&stat);
+        assert_eq!(ppid, Some(1));
+        assert_eq!(start, 9876);
+        assert_eq!(
+            cmdline_to_string(b"node\0server.js\0--port\x003000\0"),
+            "node server.js --port 3000"
+        );
+        assert_eq!(
+            uid_from_status("Name:\tnode\nUid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
+        assert_eq!(
+            user_from_passwd(
+                "root:x:0:0::/root:/bin/sh\nteo:x:1000:1000::/home/teo:/bin/sh\n",
+                1000
+            )
+            .as_deref(),
+            Some("teo")
+        );
+    }
+
+    #[test]
+    fn icons_cover_more_services() {
+        for name in [
+            "uvicorn", "deno", "caddy", "kubectl", "ollama", "valkey", "jupyter",
+        ] {
+            assert!(icon_for(name).is_some(), "{name} should have an icon");
+        }
     }
 }

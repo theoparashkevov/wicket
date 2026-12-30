@@ -117,7 +117,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             table_chunk = horiz[1];
             let right = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(10), Constraint::Length(7)])
+                .constraints([Constraint::Min(10), Constraint::Length(6)])
                 .split(horiz[2]);
             card_chunk = Some(right[0]);
             actions_chunk = Some(right[1]);
@@ -717,6 +717,17 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     spans.push(Span::styled("? actions", Style::default().fg(MUTED)));
     f.render_widget(Paragraph::new(Line::from(spans)), chunks[2]);
 
+    if let Some(menu) = app.context_menu.clone() {
+        let (area, regs) = render_context_menu(f, &menu);
+        app.modal_area = area;
+        app.regions.extend(regs);
+    }
+    if app.show_details {
+        let (area, regs, max_scroll) = render_details_modal(f, app);
+        app.modal_area = area;
+        app.regions.extend(regs);
+        app.detail_scroll = app.detail_scroll.min(max_scroll);
+    }
     if let Some(form) = app.add_modal.clone() {
         let (area, regs) = render_add_modal(f, &form, app.hover);
         app.modal_area = area;
@@ -772,6 +783,432 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             *attempt,
             app.askpass_max,
         );
+    }
+}
+
+fn render_context_menu(
+    f: &mut ratatui::Frame,
+    menu: &super::app::ContextMenu,
+) -> (Rect, Vec<Region>) {
+    use ratatui::widgets::Clear;
+    let max_label = menu
+        .items
+        .iter()
+        .map(|i| Span::raw(i.label()).width())
+        .max()
+        .unwrap_or(10);
+    let width = (max_label as u16 + 6).max(22);
+    let height = (menu.items.len() as u16 + 2).max(3);
+    let x = menu.x.min(f.area().width.saturating_sub(width));
+    let y = menu.y.min(f.area().height.saturating_sub(height));
+    let area = Rect::new(x, y, width, height);
+    let mut lines = Vec::new();
+    let mut regs = Vec::new();
+    for (i, item) in menu.items.iter().enumerate() {
+        let sel = i == menu.sel;
+        lines.push(
+            Line::from(vec![
+                Span::styled(if sel { " › " } else { "   " }, Style::default().fg(ACCENT)),
+                Span::styled(
+                    item.label(),
+                    if sel {
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    },
+                ),
+            ])
+            .style(if sel {
+                Style::default().bg(Color::Rgb(30, 41, 59))
+            } else {
+                Style::default()
+            }),
+        );
+        regs.push(Region {
+            rect: Rect::new(
+                area.x + 1,
+                area.y + 1 + i as u16,
+                area.width.saturating_sub(2),
+                1,
+            ),
+            target: Target::ContextRow(i),
+        });
+    }
+    let block = Block::default()
+        .title(" actions ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    (area, regs)
+}
+
+/// wrap text to `width` display cells on whitespace where possible
+fn wrap_cells(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut used = 0usize;
+    for word in text.split_whitespace() {
+        let w = Span::raw(word).width();
+        if used > 0 && used + 1 + w > width {
+            out.push(std::mem::take(&mut cur));
+            used = 0;
+        }
+        if used > 0 {
+            cur.push(' ');
+            used += 1;
+        }
+        if w > width {
+            for c in word.chars() {
+                let cw = Span::raw(c.to_string()).width();
+                if used + cw > width {
+                    out.push(std::mem::take(&mut cur));
+                    used = 0;
+                }
+                cur.push(c);
+                used += cw;
+            }
+        } else {
+            cur.push_str(word);
+            used += w;
+        }
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn kv_line(label: &str, value: &str, width: usize) -> Line<'static> {
+    let val_width = width.saturating_sub(14);
+    Line::from(vec![
+        Span::styled(format!("  {label:<10}"), Style::default().fg(MUTED)),
+        Span::raw(ellipsize(value, val_width)),
+    ])
+}
+
+fn kv_wrapped(label: &str, value: &str, width: usize) -> Vec<Line<'static>> {
+    if value.trim().is_empty() {
+        return Vec::new();
+    }
+    let val_width = width.saturating_sub(14);
+    wrap_cells(value, val_width)
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            Line::from(vec![
+                Span::styled(
+                    if i == 0 {
+                        format!("  {label:<10}")
+                    } else {
+                        " ".repeat(12)
+                    },
+                    Style::default().fg(MUTED),
+                ),
+                Span::raw(chunk),
+            ])
+        })
+        .collect()
+}
+
+fn section_line(title: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        format!(" {title}"),
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+    ))
+}
+
+/// full port-details modal: process, clients, traffic, ssh command
+fn render_details_modal(f: &mut ratatui::Frame, app: &App) -> (Rect, Vec<Region>, u16) {
+    use ratatui::widgets::Clear;
+    let width = 80u16.min(f.area().width.saturating_sub(4)).max(40);
+    let max_inner = f.area().height.saturating_sub(6) as usize;
+    let inner_w = width.saturating_sub(4) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut copy_line: Option<usize> = None;
+
+    if let Some(e) = app.selected_entry() {
+        let fwd = &e.fwd;
+        let flag = if fwd.reverse {
+            "-R"
+        } else if fwd.dynamic {
+            "-D SOCKS5"
+        } else if fwd.manual {
+            "-L manual"
+        } else {
+            "-L"
+        };
+        let (status, color) = if fwd.conflict {
+            ("✖ port conflict", Color::Red)
+        } else if fwd.error.is_some() {
+            ("⚠ error", Color::Yellow)
+        } else if fwd.dynamic {
+            ("● SOCKS5 proxy", Color::Magenta)
+        } else if fwd.reverse && fwd.owned {
+            ("● reverse (wicket)", Color::LightBlue)
+        } else if fwd.reverse {
+            ("● reverse (external)", MUTED)
+        } else {
+            ("● healthy", Color::Green)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {status} "),
+                Style::default().fg(Color::Black).bg(color),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!(" {flag} "),
+                Style::default().fg(Color::Black).bg(ACCENT),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                e.host.clone(),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(kv_line(
+            "local",
+            &format!("{}:{}", fwd.bind, fwd.local_port()),
+            inner_w,
+        ));
+        lines.push(kv_line(
+            "remote",
+            &if fwd.dynamic {
+                format!("socks5h://{}:{}", fwd.bind, fwd.local_port())
+            } else {
+                format!("{}:{}", e.host, fwd.remote)
+            },
+            inner_w,
+        ));
+        lines.push(Line::from(""));
+
+        lines.push(section_line("REMOTE LISTENER"));
+        match &fwd.remote_proc {
+            Some(p) => {
+                let icon = if app.icons {
+                    crate::process::icon_for(&p.name).unwrap_or("")
+                } else {
+                    ""
+                };
+                let icon = if icon.is_empty() {
+                    String::new()
+                } else {
+                    format!("{icon} ")
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("  ", Style::default()),
+                    Span::styled(
+                        format!("{icon}{}", p.name),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(
+                            "  {}",
+                            p.pid.map(|i| format!("pid {i}")).unwrap_or_default()
+                        ),
+                        Style::default().fg(MUTED),
+                    ),
+                ]));
+                if let Some(d) = &fwd.remote_details {
+                    let mut meta = Vec::new();
+                    if !d.user.is_empty() {
+                        meta.push(format!("user {}", d.user));
+                    }
+                    if let Some(ppid) = d.ppid {
+                        meta.push(format!("ppid {ppid}"));
+                    }
+                    if d.started > 0 {
+                        meta.push(format!("started {}", fmt_epoch(d.started)));
+                    }
+                    if !meta.is_empty() {
+                        lines.push(kv_line("meta", &meta.join(" · "), inner_w));
+                    }
+                    if !d.exe.is_empty() {
+                        lines.push(kv_line("exe", &d.exe, inner_w));
+                    }
+                    if !d.cwd.is_empty() {
+                        lines.push(kv_line("cwd", &d.cwd, inner_w));
+                    }
+                    if let Some(c) = d.container() {
+                        lines.push(kv_line("container", &c, inner_w));
+                    }
+                    lines.extend(kv_wrapped("cmd", &d.argv, inner_w));
+                } else {
+                    lines.push(kv_line(
+                        "details",
+                        "unavailable (process owned by another user or no /proc)",
+                        inner_w,
+                    ));
+                }
+            }
+            None => lines.push(kv_line("listener", "—", inner_w)),
+        }
+        lines.push(Line::from(""));
+
+        let n = fwd.client_procs.len();
+        lines.push(section_line(&format!("LOCAL CLIENTS ({n})")));
+        if n == 0 {
+            lines.push(kv_line("clients", "none connected right now", inner_w));
+        } else {
+            for (idx, p) in fwd.client_procs.iter().take(5).enumerate() {
+                let d = fwd.client_details.get(idx);
+                let icon = if app.icons {
+                    crate::process::icon_for(&p.name).unwrap_or("")
+                } else {
+                    ""
+                };
+                let icon = if icon.is_empty() {
+                    String::new()
+                } else {
+                    format!("{icon} ")
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("  ", Style::default()),
+                    Span::styled(
+                        format!("{icon}{}", p.name),
+                        Style::default().fg(Color::White),
+                    ),
+                    Span::styled(
+                        format!(
+                            "  {}",
+                            p.pid.map(|i| format!("pid {i}")).unwrap_or_default()
+                        ),
+                        Style::default().fg(MUTED),
+                    ),
+                ]));
+                if let Some(d) = d {
+                    if !d.user.is_empty() {
+                        lines.push(kv_line("user", &d.user, inner_w));
+                    }
+                    lines.extend(kv_wrapped("cmd", &d.argv, inner_w));
+                }
+            }
+            if n > 5 {
+                lines.push(kv_line("more", &format!("+{} more", n - 5), inner_w));
+            }
+        }
+        lines.push(Line::from(""));
+
+        lines.push(section_line("TRAFFIC"));
+        lines.push(kv_line(
+            "conns",
+            &fwd.conns
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "—".into()),
+            inner_w,
+        ));
+        if let (Some(s), Some(r)) = (fwd.rate_sent, fwd.rate_received) {
+            lines.push(kv_line(
+                "rate",
+                &format!("↑ {}  ↓ {}", fmt_bytes(s), fmt_bytes(r)),
+                inner_w,
+            ));
+        }
+        lines.push(kv_line(
+            "total",
+            &format!(
+                "↑ {}  ↓ {}",
+                fmt_total(fwd.bytes_sent),
+                fmt_total(fwd.bytes_received)
+            ),
+            inner_w,
+        ));
+        if let Some(hist) = app.rates.get(&(e.host.clone(), fwd.port)) {
+            if hist.len() >= 2 {
+                let w = inner_w.saturating_sub(14).clamp(10, 50);
+                let rx: Vec<u64> = hist.iter().map(|&(_, r)| r).collect();
+                let tx: Vec<u64> = hist.iter().map(|&(s, _)| s).collect();
+                lines.push(kv_line("rx", &sparkline(&rx, w), inner_w));
+                lines.push(kv_line("tx", &sparkline(&tx, w), inner_w));
+            }
+        }
+        lines.push(Line::from(""));
+
+        lines.push(section_line("SSH"));
+        lines.extend(kv_wrapped("command", &fwd.ssh_command(&e.host), inner_w));
+        copy_line = Some(lines.len());
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                " c Copy ssh command ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  no forward selected",
+            Style::default().fg(MUTED),
+        )));
+    }
+
+    let inner_h = lines.len().min(max_inner).max(1);
+    let height = (inner_h as u16 + 2).min(f.area().height.saturating_sub(2));
+    let area = Rect {
+        x: f.area().width.saturating_sub(width) / 2,
+        y: f.area().height.saturating_sub(height) / 2,
+        width,
+        height,
+    };
+    let scroll = app.detail_scroll as usize;
+    let max_scroll = lines.len().saturating_sub(inner_h.saturating_sub(1));
+    let visible: Vec<Line> = lines
+        .iter()
+        .skip(scroll)
+        .take(height.saturating_sub(2) as usize)
+        .cloned()
+        .collect();
+    let title = if max_scroll > 0 {
+        format!(
+            " port details — j/k scroll ({}/{}) · c copy · Esc close ",
+            scroll + 1,
+            lines.len()
+        )
+    } else {
+        " port details — c copy · Esc close ".into()
+    };
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(visible).block(block), area);
+    let mut regs = Vec::new();
+    if let Some(ci) = copy_line {
+        if ci >= scroll && ci < scroll + height.saturating_sub(2) as usize {
+            regs.push(Region {
+                rect: Rect::new(
+                    area.x + 1,
+                    area.y + 1 + (ci - scroll) as u16,
+                    area.width.saturating_sub(2),
+                    1,
+                ),
+                target: Target::ModalButton(2),
+            });
+        }
+    }
+    (area, regs, max_scroll as u16)
+}
+
+fn fmt_epoch(epoch: u64) -> String {
+    if epoch == 0 {
+        return "—".into();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if now > epoch {
+        fmt_elapsed(Duration::from_secs(now - epoch)) + " ago"
+    } else {
+        format!("{epoch}")
     }
 }
 
@@ -1232,6 +1669,7 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
         Some(e) => {
             let fwd = &e.fwd;
             let mut lines = vec![
+                section_line("PORT"),
                 field(
                     "host",
                     vec![Span::styled(e.host.clone(), Style::default().fg(ACCENT))],
@@ -1279,6 +1717,9 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
                     Style::default().fg(Color::Red),
                 )));
             }
+            if fwd.remote_proc.is_some() || !fwd.client_procs.is_empty() {
+                lines.push(section_line("PROCESS"));
+            }
             if let Some(p) = &fwd.remote_proc {
                 lines.push(field(
                     "process",
@@ -1286,18 +1727,47 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
                         format!(
                             "{} {}",
                             proc_display(app, p),
-                            p.pid.map(|i| format!("(pid {i})")).unwrap_or_default()
+                            p.pid.map(|i| format!("pid {i}")).unwrap_or_default()
                         )
                         .trim()
                         .to_string(),
                     )],
                 ));
+                if let Some(d) = &fwd.remote_details {
+                    if !d.user.is_empty() {
+                        lines.push(field("user", vec![Span::raw(d.user.clone())]));
+                    }
+                    if !d.exe.is_empty() {
+                        lines.push(field(
+                            "exe",
+                            vec![Span::styled(
+                                ellipsize(&d.exe, 28),
+                                Style::default().fg(MUTED),
+                            )],
+                        ));
+                    }
+                    if !d.argv.is_empty() {
+                        lines.push(field(
+                            "cmd",
+                            vec![Span::styled(
+                                ellipsize(&d.argv, 28),
+                                Style::default().fg(MUTED),
+                            )],
+                        ));
+                    }
+                }
             }
             if !fwd.client_procs.is_empty() {
                 let names: Vec<String> = fwd
                     .client_procs
                     .iter()
-                    .map(|p| proc_display(app, p))
+                    .map(|p| {
+                        let mut s = proc_display(app, p);
+                        if let Some(pid) = p.pid {
+                            s.push_str(&format!(" ({pid})"));
+                        }
+                        s
+                    })
                     .collect();
                 lines.push(field("clients", vec![Span::raw(names.join(", "))]));
             }
@@ -1313,6 +1783,7 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
             if let Some(n) = fwd.conns {
                 lines.push(field("conns", vec![Span::raw(n.to_string())]));
             }
+            lines.push(section_line("TRAFFIC"));
             if let (Some(s), Some(r)) = (fwd.rate_sent, fwd.rate_received) {
                 lines.push(field(
                     "throughput",
@@ -2098,7 +2569,7 @@ mod tests {
         assert!(s.contains("SOCKS") || s.contains("→ dev-a:3000"));
         assert!(s.contains("process"));
         assert!(s.contains("firefox"));
-        assert!(s.contains("node (pid 42)"));
+        assert!(s.contains("node pid 42"));
         // opt-in icons replace the leading text with a Nerd Font glyph
         app.icons = true;
         let s = draw(&mut app, 120, 30);
@@ -2177,5 +2648,94 @@ mod tests {
         for row in narrow.lines() {
             assert!(row.chars().count() <= 100);
         }
+    }
+
+    #[test]
+    fn details_modal_lists_process_sections_and_full_command() {
+        let mut app = test_app();
+        let mut e = test_entry("dev-a", 8080);
+        e.fwd.remote_proc = Some(crate::process::ProcInfo {
+            name: "node".into(),
+            pid: Some(42),
+        });
+        e.fwd.remote_details = Some(crate::process::ProcDetails {
+            user: "teo".into(),
+            ppid: Some(1),
+            exe: "/usr/bin/node".into(),
+            cwd: "/home/teo/app".into(),
+            argv: "node server.js --port 8080 --watch".into(),
+            started: 0,
+            cgroup: "0::/system.slice/app.service".into(),
+        });
+        e.fwd.client_procs = vec![crate::process::ProcInfo {
+            name: "firefox".into(),
+            pid: Some(7),
+        }];
+        e.fwd.client_details = vec![crate::process::ProcDetails {
+            user: "teo".into(),
+            argv: "/usr/lib/firefox/firefox https://localhost:8080".into(),
+            ..Default::default()
+        }];
+        app.entries = vec![e];
+        app.list_state.select(Some(0));
+        app.show_details = true;
+        let s = draw(&mut app, 120, 34);
+        assert!(s.contains("REMOTE LISTENER"));
+        assert!(s.contains("LOCAL CLIENTS (1)"));
+        assert!(s.contains("TRAFFIC"));
+        assert!(s.contains("SSH"));
+        assert!(s.contains("user teo") || s.contains("meta"));
+        assert!(s.contains("/usr/bin/node"));
+        assert!(s.contains("node server.js --port 8080"));
+        assert!(s.contains("firefox"));
+        assert!(s.contains("Copy ssh command"));
+    }
+
+    #[test]
+    fn inspector_shows_listener_details_when_available() {
+        let mut app = test_app();
+        let mut e = test_entry("dev-a", 8080);
+        e.fwd.remote_proc = Some(crate::process::ProcInfo {
+            name: "python3".into(),
+            pid: Some(9),
+        });
+        e.fwd.remote_details = Some(crate::process::ProcDetails {
+            user: "teo".into(),
+            exe: "/usr/bin/python3".into(),
+            argv: "python3 -m http.server 8080".into(),
+            ..Default::default()
+        });
+        app.entries = vec![e];
+        app.list_state.select(Some(0));
+        let s = draw(&mut app, 130, 34);
+        assert!(s.contains("PROCESS"));
+        assert!(s.contains("pid 9"));
+        assert!(s.contains("user"));
+        assert!(s.contains("teo"));
+        assert!(s.contains("/usr/bin/python3"));
+    }
+
+    #[test]
+    fn context_menu_renders_items() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("dev-a", 8080)];
+        app.list_state.select(Some(0));
+        app.context_menu = Some(super::super::app::ContextMenu {
+            host: "dev-a".into(),
+            items: vec![
+                super::super::app::ContextItem::Details,
+                super::super::app::ContextItem::Drop,
+            ],
+            x: 5,
+            y: 5,
+            sel: 0,
+        });
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("Port details"));
+        assert!(s.contains("Drop forward"));
+        assert!(app
+            .regions
+            .iter()
+            .any(|r| matches!(r.target, Target::ContextRow(0))));
     }
 }
