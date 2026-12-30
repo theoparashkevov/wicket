@@ -1,7 +1,9 @@
 //! TUI application state: the `App` struct, view/sort modes, layout math,
 //! and the handler that folds watcher `Event`s into state.
 
+use super::actions::ActionId;
 use crate::watcher::{Event, Forward, Health, Level};
+use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::widgets::ListState;
 use std::collections::BTreeMap;
@@ -31,149 +33,9 @@ pub(super) enum Focus {
     Log,
 }
 
-/// command palette entries (Ctrl-K / `:`); executed by re-dispatching
-/// the equivalent key so every guard and prompt behaves identically
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum PaletteId {
-    Quit,
-    HostBrowser,
-    DropForward,
-    AddReverse,
-    DisconnectHost,
-    RetryAlt,
-    RestartMaster,
-    PauseHost,
-    CopyCommand,
-    OpenBrowser,
-    AddDynamic,
-    ToggleIcons,
-    ToggleFocus,
-    FilterForwards,
-    FilterLog,
-    SortNext,
-    VerbosityUp,
-    VerbosityDown,
-    Help,
-    Settings,
-}
-
-pub(super) struct PaletteCmd {
-    pub(super) name: &'static str,
-    pub(super) key: &'static str,
-    pub(super) id: PaletteId,
-}
-
-pub(super) const PALETTE_COMMANDS: &[PaletteCmd] = &[
-    PaletteCmd {
-        name: "quit",
-        key: "q",
-        id: PaletteId::Quit,
-    },
-    PaletteCmd {
-        name: "host browser (connect/disconnect)",
-        key: "s",
-        id: PaletteId::HostBrowser,
-    },
-    PaletteCmd {
-        name: "drop selected forward",
-        key: "d",
-        id: PaletteId::DropForward,
-    },
-    PaletteCmd {
-        name: "add reverse forward (-R)",
-        key: "R",
-        id: PaletteId::AddReverse,
-    },
-    PaletteCmd {
-        name: "disconnect host",
-        key: "x",
-        id: PaletteId::DisconnectHost,
-    },
-    PaletteCmd {
-        name: "retry conflicted forward on free port",
-        key: "a",
-        id: PaletteId::RetryAlt,
-    },
-    PaletteCmd {
-        name: "restart master connection",
-        key: "m",
-        id: PaletteId::RestartMaster,
-    },
-    PaletteCmd {
-        name: "pause / resume host",
-        key: "p",
-        id: PaletteId::PauseHost,
-    },
-    PaletteCmd {
-        name: "copy ssh command / log line",
-        key: "c",
-        id: PaletteId::CopyCommand,
-    },
-    PaletteCmd {
-        name: "open in browser",
-        key: "o",
-        id: PaletteId::OpenBrowser,
-    },
-    PaletteCmd {
-        name: "add dynamic SOCKS proxy",
-        key: "D",
-        id: PaletteId::AddDynamic,
-    },
-    PaletteCmd {
-        name: "toggle Nerd Font process icons",
-        key: "",
-        id: PaletteId::ToggleIcons,
-    },
-    PaletteCmd {
-        name: "switch focus list/log",
-        key: "Tab",
-        id: PaletteId::ToggleFocus,
-    },
-    PaletteCmd {
-        name: "filter forwards",
-        key: "/",
-        id: PaletteId::FilterForwards,
-    },
-    PaletteCmd {
-        name: "filter log messages",
-        key: "/ (log)",
-        id: PaletteId::FilterLog,
-    },
-    PaletteCmd {
-        name: "cycle sort order",
-        key: "S",
-        id: PaletteId::SortNext,
-    },
-    PaletteCmd {
-        name: "raise log verbosity",
-        key: "+",
-        id: PaletteId::VerbosityUp,
-    },
-    PaletteCmd {
-        name: "lower log verbosity",
-        key: "-",
-        id: PaletteId::VerbosityDown,
-    },
-    PaletteCmd {
-        name: "keybind help",
-        key: "?",
-        id: PaletteId::Help,
-    },
-    PaletteCmd {
-        name: "settings panel",
-        key: "F2",
-        id: PaletteId::Settings,
-    },
-];
-
-/// indices into PALETTE_COMMANDS matching the input (case-insensitive
-/// substring), in table order
-pub(super) fn palette_matches(input: &str) -> Vec<usize> {
-    let needle = input.to_lowercase();
-    (0..PALETTE_COMMANDS.len())
-        .filter(|&i| PALETTE_COMMANDS[i].name.to_lowercase().contains(&needle))
-        .collect()
-}
+pub(super) use super::actions::{
+    matches as palette_matches, ActionId as PaletteId, ACTIONS as PALETTE_COMMANDS,
+};
 
 /// which list the filter prompt (`/` / `f`) applies to
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +60,117 @@ impl SortMode {
             SortMode::PortGlobal => "port",
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum FwdKind {
+    Local,
+    Reverse,
+    Dynamic,
+}
+
+impl FwdKind {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            FwdKind::Local => "local (-L)",
+            FwdKind::Reverse => "reverse (-R)",
+            FwdKind::Dynamic => "dynamic (-D SOCKS5)",
+        }
+    }
+
+    pub(super) fn next(self) -> Self {
+        match self {
+            FwdKind::Local => FwdKind::Reverse,
+            FwdKind::Reverse => FwdKind::Dynamic,
+            FwdKind::Dynamic => FwdKind::Local,
+        }
+    }
+
+    pub(super) fn prev(self) -> Self {
+        match self {
+            FwdKind::Local => FwdKind::Dynamic,
+            FwdKind::Reverse => FwdKind::Local,
+            FwdKind::Dynamic => FwdKind::Reverse,
+        }
+    }
+}
+
+/// Add-forward dialog state (A / D / R).
+#[derive(Clone, Debug)]
+pub(super) struct AddForm {
+    pub host: String,
+    pub kind: FwdKind,
+    /// 0 type, 1 host, 2 bind, 3 local, 4 remote host, 5 remote port
+    pub field: usize,
+    pub bind: String,
+    pub local: String,
+    pub rhost: String,
+    pub rport: String,
+    pub error: Option<String>,
+}
+
+impl AddForm {
+    pub(super) fn new(host: String, kind: FwdKind) -> Self {
+        AddForm {
+            host,
+            kind,
+            field: 0,
+            bind: "127.0.0.1".into(),
+            local: if kind == FwdKind::Dynamic {
+                "1080".into()
+            } else {
+                String::new()
+            },
+            rhost: "127.0.0.1".into(),
+            rport: String::new(),
+            error: None,
+        }
+    }
+
+    /// fields visible for the current kind, in tab order
+    pub(super) fn fields(&self) -> Vec<usize> {
+        if self.kind == FwdKind::Dynamic {
+            vec![0, 1, 2, 3]
+        } else {
+            vec![0, 1, 2, 3, 4, 5]
+        }
+    }
+
+    pub(super) fn next_field(&mut self) {
+        let f = self.fields();
+        let pos = f.iter().position(|&x| x == self.field).unwrap_or(0);
+        self.field = f[(pos + 1) % f.len()];
+    }
+
+    pub(super) fn prev_field(&mut self) {
+        let f = self.fields();
+        let pos = f.iter().position(|&x| x == self.field).unwrap_or(0);
+        self.field = f[(pos + f.len() - 1) % f.len()];
+    }
+}
+
+/// a clickable screen region recorded during render
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Target {
+    HostsArea,
+    HostRail(usize),
+    TableArea,
+    ForwardRow(usize),
+    ActionsArea,
+    ActionEntry(usize),
+    FooterChip(usize),
+    LogArea,
+    ModalField(usize),
+    ModalButton(usize),
+    SettingsRow(usize),
+    PaletteRow(usize),
+    HelpRow(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Region {
+    pub rect: Rect,
+    pub target: Target,
 }
 
 /// A forward bound to the host it was discovered on.
@@ -226,6 +199,20 @@ pub(super) struct App {
     pub(super) polls: BTreeMap<String, u64>,
     pub(super) log: Vec<(Level, String, String)>,
     pub(super) list_state: ListState,
+    /// first visible row of the port table
+    pub(super) table_offset: usize,
+    /// action usage counts (persisted best-effort)
+    pub(super) usage: BTreeMap<ActionId, u32>,
+    /// clickable regions from the last frame
+    pub(super) regions: Vec<Region>,
+    /// target under the mouse (hover highlight)
+    pub(super) hover: Option<Target>,
+    /// selected row in the actions sheet (`?`)
+    pub(super) help_sel: usize,
+    /// geometry of the active modal dialog (click-outside cancels)
+    pub(super) modal_area: Rect,
+    /// scroll offset of the side actions panel
+    pub(super) actions_scroll: usize,
     /// host rail selection: 0 = all hosts, n = hosts[n-1]
     pub(super) hosts_state: ListState,
     /// host rail filter (None = all hosts)
@@ -236,15 +223,13 @@ pub(super) struct App {
     pub(super) icons: bool,
     /// narrow-layout inspector toggle (`i`)
     pub(super) inspect_overlay: bool,
-    /// add-dynamic (-D) prompt: (host, typed text)
-    pub(super) dyn_input: Option<(String, String)>,
     pub(super) log_level: Level,
     /// log scroll offset from the tail; 0 = follow new lines
     pub(super) log_scroll: u16,
     /// pending drop confirmation: (host, port, is-reverse) awaiting a y/n
     pub(super) confirm_drop: Option<(String, u16, bool)>,
-    /// in-progress add-reverse (-R) prompt: (host, typed text)
-    pub(super) rev_input: Option<(String, String)>,
+    /// add-forward modal (A/D/R)
+    pub(super) add_modal: Option<AddForm>,
     /// pending disconnect confirmation: host awaiting y (drop) / n (keep)
     pub(super) confirm_stop: Option<String>,
     /// transient banner: (text, color, when it was set); auto-clears
@@ -407,6 +392,37 @@ impl App {
             }
         }
         idx
+    }
+
+    /// action context for the focused panel
+    pub(super) fn action_context(&self) -> super::actions::Context {
+        if self.show_hosts {
+            return super::actions::Context::Hosts;
+        }
+        match self.focus {
+            Focus::Forwards => super::actions::Context::Forwards,
+            Focus::Hosts => super::actions::Context::Hosts,
+            Focus::Log => super::actions::Context::Log,
+        }
+    }
+
+    /// action indices shown in the side actions panel (context + usage)
+    pub(super) fn action_panel(&self) -> Vec<usize> {
+        let ctx = self.action_context();
+        super::actions::ranked(ctx, &self.usage)
+            .into_iter()
+            .filter(|&i| super::actions::relevant(&super::actions::ACTIONS[i], ctx))
+            .collect()
+    }
+
+    /// full action list for the `?` sheet (context + usage ordered)
+    pub(super) fn help_actions(&self) -> Vec<usize> {
+        super::actions::ranked(self.action_context(), &self.usage)
+    }
+
+    /// action indices suggested in the footer
+    pub(super) fn footer_suggestions(&self) -> Vec<usize> {
+        super::actions::suggestions(self.action_context(), &self.usage, 3)
     }
 
     /// watched hosts for the host rail, sorted by alias
@@ -743,16 +759,22 @@ pub(super) fn test_app() -> App {
         polls: BTreeMap::new(),
         log: Vec::new(),
         list_state: ListState::default(),
+        table_offset: 0,
+        usage: BTreeMap::new(),
+        regions: Vec::new(),
+        hover: None,
+        help_sel: 0,
+        modal_area: Rect::default(),
+        actions_scroll: 0,
         hosts_state: ListState::default(),
         host_filter: None,
         hosts_area: ratatui::layout::Rect::default(),
         icons: false,
         inspect_overlay: false,
-        dyn_input: None,
         log_level: Level::Info,
         log_scroll: 0,
         confirm_drop: None,
-        rev_input: None,
+        add_modal: None,
         confirm_stop: None,
         flash: None,
         log_height_override: None,
@@ -805,6 +827,7 @@ pub(super) fn test_entry(host: &str, port: u16) -> Entry {
             last_error: None,
             reverse: false,
             dynamic: false,
+            manual: false,
             remote_proc: None,
             client_procs: Vec::new(),
             owned: true,

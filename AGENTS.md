@@ -31,7 +31,9 @@ binary, and repo directory are all named `wicket`.
   ControlMaster/ControlPath/ControlPersist settings wicket validates.
   Used by the watcher (startup warnings) and the TUI (host browser).
 - `src/watcher.rs` — the state machine that owns the master connection and
-  the forward registry. Runs on its own thread; talks to the TUI only via
+  the forward registry. Manual `-L` forwards (`Command::AddLocal`) live in
+  `Loop::user_local` with `Forward.manual`, are re-added across master
+  restarts and are never culled by listener discovery. Runs on its own thread; talks to the TUI only via
   `Event`/`Command` channels (`watcher::Event`, `watcher::Command`). Owns
   `-L` forwards and the `-R` forwards from the config `remote` allowlist
   (plus ones added live from the TUI); external `-R` forwards seen on the
@@ -39,11 +41,15 @@ binary, and repo directory are all named `wicket`.
   two.
 - `src/tui/` — ratatui/crossterm frontend. Renders `Event` state, sends
   `Command`s. Must not call `ssh` directly. Split into submodules:
-  `mod.rs` (terminal lifecycle + main UI loop only), `app.rs` (App state,
-  sort/filter, host-rail filter, layout math, watcher-`Event` handling),
-  `input.rs` (keyboard/mouse → state + `Command`s), `render.rs` (all
-  drawing). The UI is a single dashboard: host rail (wide terminals) |
-  port table | inspector, with the log below.
+  `mod.rs` (terminal lifecycle + main UI loop only), `actions.rs`
+  (action registry, context/usage ranking, persisted usage counts),
+  `app.rs` (App state, sort/filter, host-rail filter, modal state, layout
+  math, watcher-`Event` handling), `input.rs` (keyboard/mouse → state +
+  `Command`s), `render.rs` (all drawing). The UI is a single dashboard:
+  host rail (wide terminals) | port table | inspector + actions panel, with
+  the log below. Render records clickable `Region`s each frame; mouse
+  handling resolves regions and returns `MouseOutcome`s (an action or a
+  key) so clicks go through the same guarded paths as keys.
 
 Dependency direction: `main → {tui, watcher} → watcher → ssh`. The TUI and
 watchers communicate over mpsc: one shared `Event` channel (every event is
@@ -100,9 +106,17 @@ watcher thread per host; the TUI routes commands by host).
   host rail (≥110 cols) filters the table by host; `/` filter and `S` sort
   still apply. `i` toggles the inspector on narrow terminals, `I` toggles
   Nerd Font process icons (`icons` config, default off, text fallback).
-- `D` adds a dynamic `-D` SOCKS5 proxy (`[bind:]port`, default 1080) on the
-  selected host; `d` drops it. The inspector shows the remote listener
-  process (name + pid), local client processes, and the exact ssh command.
+- `A` / `D` / `R` open the add-forward dialog (local `-L`, dynamic `-D`
+  SOCKS5, reverse `-R`) on the selected host; `Tab` moves fields, `↑↓`
+  changes type/host, `Enter` adds, `Esc` cancels. `d` drops the selected
+  forward (manual/dynamic/reverse included). The inspector shows the remote
+  listener process (name + pid), local client processes, and the exact ssh
+  command.
+- The footer is a status line with up to three clickable suggested actions
+  (context + usage ranked; counts persist in `<state dir>/wicket/actions`).
+  The wide layout has a clickable Actions panel under the inspector; `?`
+  opens the full action sheet and `Ctrl-K` the searchable palette. Remaining
+  prompts (filter, drop/disconnect confirm) are centered modals.
 - `Tab`/`Shift-Tab` switch focus between the forwards list and the log
   panel (only while the log is visible). The focused panel gets the accent
   border. With the log focused: `j`/`k` move a log cursor (`g`/`G` jump to

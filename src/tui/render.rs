@@ -1,15 +1,16 @@
 //! All drawing: list panel, log panel, footer, flash banner, and the
 //! help / settings / askpass popups.
 
+use super::actions::ACTIONS;
 use super::app::{
     effective_log_height, fmt_bytes, fmt_elapsed, fmt_total, palette_matches, resize_hover, App,
-    Focus, SortMode, ACCENT, MUTED, PALETTE_COMMANDS,
+    Focus, FwdKind, Region, SortMode, Target, ACCENT, MUTED, PALETTE_COMMANDS,
 };
 use crate::watcher::{Health, Level};
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table, TableState};
 use std::time::Duration;
 
 fn whoami() -> String {
@@ -29,13 +30,21 @@ fn spinner_frame() -> &'static str {
 
 /// shorten `s` to at most `max` display chars, ending with … when cut
 fn ellipsize(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
-        out
+    if Span::raw(s).width() <= max {
+        return s.to_string();
     }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in s.chars() {
+        let w = Span::raw(c.to_string()).width();
+        if used + w + 1 > max {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 /// cut a styled line to `width` cells, ending with … — terminal UIs
@@ -71,6 +80,7 @@ pub(super) fn level_color(level: Level) -> Color {
 }
 
 pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
+    app.regions.clear();
     app.term_height = f.area().height;
     app.term_width = f.area().width;
     let area = f.area();
@@ -89,9 +99,10 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
 
     // dashboard layout: host rail | port table | inspector, log underneath
     let wide = area.width >= 110 && !app.show_hosts && !small;
-    let mut hosts_chunk = ratatui::layout::Rect::default();
+    let mut hosts_chunk = Rect::default();
     let mut table_chunk = chunks[0];
     let mut card_chunk = None;
+    let mut actions_chunk = None;
     if !app.show_hosts {
         if wide {
             let horiz = Layout::default()
@@ -104,7 +115,12 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 .split(chunks[0]);
             hosts_chunk = horiz[0];
             table_chunk = horiz[1];
-            card_chunk = Some(horiz[2]);
+            let right = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(10), Constraint::Length(7)])
+                .split(horiz[2]);
+            card_chunk = Some(right[0]);
+            actions_chunk = Some(right[1]);
         } else if !small && app.inspect_overlay && area.width >= 72 {
             let horiz = Layout::default()
                 .direction(Direction::Horizontal)
@@ -115,22 +131,31 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         }
     }
     app.hosts_area = hosts_chunk;
-    let (head_chunk, list_chunk) = if app.show_hosts || small {
-        (ratatui::layout::Rect::default(), table_chunk)
-    } else {
-        let v = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(3)])
-            .split(table_chunk);
-        (v[0], v[1])
-    };
+    let list_chunk = table_chunk;
     app.list_area = list_chunk;
-    let row_width = (list_chunk.width as usize).saturating_sub(4);
     app.log_area = if show_log {
         chunks[1]
     } else {
         Default::default()
     };
+    if !hosts_chunk.is_empty() {
+        app.regions.push(Region {
+            rect: hosts_chunk,
+            target: Target::HostsArea,
+        });
+    }
+    if !table_chunk.is_empty() {
+        app.regions.push(Region {
+            rect: table_chunk,
+            target: Target::TableArea,
+        });
+    }
+    if show_log {
+        app.regions.push(Region {
+            rect: chunks[1],
+            target: Target::LogArea,
+        });
+    }
 
     // --- host rail ---
     if wide {
@@ -191,44 +216,23 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             app.hosts_state.select(Some(0));
         }
         f.render_stateful_widget(list, hosts_chunk, &mut app.hosts_state);
+        let inner_w = hosts_chunk.width.saturating_sub(2);
+        for i in 0..=hosts.len() {
+            let y = hosts_chunk.y + 1 + i as u16;
+            if y + 1 >= hosts_chunk.y + hosts_chunk.height {
+                break;
+            }
+            app.regions.push(Region {
+                rect: Rect::new(hosts_chunk.x + 1, y, inner_w, 1),
+                target: Target::HostRail(i),
+            });
+        }
     }
 
-    // --- port table ---
-    if !head_chunk.is_empty() {
-        let header = Line::from(vec![
-            Span::styled(
-                format!(" {:<15}", "APP"),
-                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{:<9}", "LOCAL"),
-                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{:<26}", "TARGET"),
-                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{:<5}", "CONN"),
-                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{:<11}", "RATE"),
-                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "AGE",
-                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
-            ),
-        ]);
-        f.render_widget(
-            Paragraph::new(truncate_line(header, table_chunk.width as usize)),
-            head_chunk,
-        );
-    }
-
-    let items: Vec<ListItem> = if app.show_hosts {
-        app.ssh_hosts
+    // --- port table / host browser ---
+    if app.show_hosts {
+        let items: Vec<ListItem> = app
+            .ssh_hosts
             .iter()
             .map(|h| {
                 let watched = app.masters.contains_key(&h.alias);
@@ -264,97 +268,177 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                         Style::default().fg(Color::Yellow),
                     ));
                 }
-                ListItem::new(truncate_line(Line::from(spans), row_width))
+                ListItem::new(truncate_line(
+                    Line::from(spans),
+                    (list_chunk.width as usize).saturating_sub(4),
+                ))
             })
-            .collect()
-    } else {
-        let vis = app.visible();
-        vis.iter()
-            .map(|&i| {
-                let e = &app.entries[i];
-                let host = &e.host;
-                let fwd = &e.fwd;
-                let waiting = app
-                    .pending
-                    .contains(&(e.host.clone(), fwd.port))
-                    .then(|| Span::styled("⏳ ", Style::default().fg(Color::Yellow)));
-                let warn = fwd.error.as_ref().map(|_| {
-                    if fwd.conflict {
-                        Span::styled("✖ ", Style::default().fg(Color::Red))
-                    } else {
-                        Span::styled("⚠ ", Style::default().fg(Color::Yellow))
-                    }
-                });
-                let rev = fwd.reverse.then(|| {
-                    if fwd.owned {
-                        Span::styled("⇤R ", Style::default().fg(Color::LightBlue))
-                    } else {
-                        Span::styled("⇤R ", Style::default().fg(MUTED))
-                    }
-                });
-                let dyn_tag = fwd
-                    .dynamic
-                    .then(|| Span::styled("D ", Style::default().fg(Color::Magenta)));
-                let app_name = process_cell(app, fwd);
-                let arrow = if fwd.dynamic {
-                    format!("SOCKS5 {}:{}", fwd.bind, fwd.local_port())
-                } else if fwd.reverse {
-                    format!("⇤R {host}:{}", fwd.port)
-                } else {
-                    format!("→ {host}:{}", fwd.remote)
-                };
-                let conns = fwd
-                    .conns
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "—".into());
-                let rate = match (fwd.rate_sent, fwd.rate_received) {
-                    (Some(s), Some(r)) if s > 0 || r > 0 => {
-                        format!("↑{} ↓{}", fmt_bytes(s), fmt_bytes(r))
-                    }
-                    _ => "—".into(),
-                };
-                let mut line = Line::from(vec![
-                    Span::styled(
-                        format!("{:<15}", ellipsize(&app_name, 15)),
-                        Style::default().fg(if app_name == "—" {
-                            MUTED
-                        } else {
-                            Color::White
-                        }),
-                    ),
-                    Span::styled(format!(":{:<7}", fwd.port), Style::default().fg(ACCENT)),
-                    Span::styled(
-                        format!("{:<26}", ellipsize(&arrow, 26)),
-                        Style::default().fg(MUTED),
-                    ),
-                    Span::raw(format!("{:<5}", ellipsize(&conns, 5))),
-                    Span::raw(format!("{:<11}", ellipsize(&rate, 11))),
-                    Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
-                ]);
-                if let Some(w) = warn {
-                    line.spans.insert(0, w);
-                }
-                if let Some(w) = waiting {
-                    line.spans.insert(0, w);
-                }
-                if let Some(r) = rev {
-                    line.spans.insert(0, r);
-                }
-                if let Some(d) = dyn_tag {
-                    line.spans.insert(0, d);
-                }
-                truncate_line(line, row_width)
-            })
-            .map(ListItem::new)
-            .collect()
-    };
-
-    let title = if app.show_hosts {
-        format!(
+            .collect();
+        let title = format!(
             " ssh hosts · {} in ~/.ssh/config · Enter connect/disconnect · s back ",
             app.ssh_hosts.len()
-        )
+        );
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(ACCENT)),
+            )
+            .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+            .highlight_symbol("  ");
+        f.render_stateful_widget(list, list_chunk, &mut app.list_state);
+        let inner_h = list_chunk.height.saturating_sub(2) as usize;
+        let start = app.list_state.offset().min(app.ssh_hosts.len());
+        for r in 0..inner_h.min(app.ssh_hosts.len().saturating_sub(start)) {
+            app.regions.push(Region {
+                rect: Rect::new(
+                    list_chunk.x + 1,
+                    list_chunk.y + 1 + r as u16,
+                    list_chunk.width.saturating_sub(2),
+                    1,
+                ),
+                target: Target::ForwardRow(start + r),
+            });
+        }
     } else {
+        let vis = app.visible();
+        let selected = app.list_state.selected();
+        let inner_h = list_chunk.height.saturating_sub(3) as usize; // borders + header
+        let offset = if inner_h == 0 {
+            0
+        } else {
+            let cur = app.table_offset.min(vis.len().saturating_sub(1));
+            match selected {
+                Some(sel) if sel >= cur + inner_h => sel + 1 - inner_h,
+                Some(sel) if sel < cur => sel,
+                _ => cur,
+            }
+        };
+        app.table_offset = offset;
+        let compact = list_chunk.width < 64;
+        let very_compact = list_chunk.width < 52;
+        let mut header_cells = vec![
+            Cell::from("  "),
+            Cell::from("APP"),
+            Cell::from("LOCAL"),
+            Cell::from("TARGET"),
+        ];
+        let mut widths = vec![
+            Constraint::Length(2),
+            Constraint::Length(16),
+            Constraint::Length(8),
+            Constraint::Min(12),
+        ];
+        if !very_compact {
+            header_cells.push(Cell::from("CONN"));
+            widths.push(Constraint::Length(5));
+        }
+        if !compact {
+            header_cells.push(Cell::from("RATE"));
+            header_cells.push(Cell::from("AGE"));
+            widths.push(Constraint::Length(12));
+            widths.push(Constraint::Length(6));
+        }
+        let head_style = Style::default().fg(MUTED).add_modifier(Modifier::BOLD);
+        let header = Row::new(header_cells).style(head_style);
+
+        let mut rows: Vec<Row> = Vec::new();
+        let sel_color = Style::default().add_modifier(Modifier::REVERSED);
+        for (r, &i) in vis.iter().enumerate().skip(offset).take(inner_h) {
+            let e = &app.entries[i];
+            let fwd = &e.fwd;
+            let waiting = app.pending.contains(&(e.host.clone(), fwd.port));
+            let (mark, mark_color) = if waiting {
+                ("⏳", Color::Yellow)
+            } else if fwd.error.is_some() {
+                if fwd.conflict {
+                    ("✖", Color::Red)
+                } else {
+                    ("⚠", Color::Yellow)
+                }
+            } else if fwd.reverse && fwd.owned {
+                ("R", Color::LightBlue)
+            } else if fwd.reverse {
+                ("R", MUTED)
+            } else if fwd.dynamic {
+                ("D", Color::Magenta)
+            } else if fwd.manual {
+                ("M", ACCENT)
+            } else {
+                (" ", MUTED)
+            };
+            let app_name = process_cell(app, fwd);
+            let target_text = if fwd.dynamic {
+                format!("SOCKS5 :{}", fwd.local_port())
+            } else if fwd.reverse {
+                format!("{}:{}", e.host, fwd.port)
+            } else {
+                format!("{}:{}", e.host, fwd.remote)
+            };
+            let target_color = if fwd.dynamic {
+                Color::Magenta
+            } else if fwd.reverse {
+                Color::LightBlue
+            } else {
+                MUTED
+            };
+            let conns = fwd
+                .conns
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "—".into());
+            let rate = match (fwd.rate_sent, fwd.rate_received) {
+                (Some(s), Some(r)) if s > 0 || r > 0 => {
+                    format!("↑{} ↓{}", fmt_bytes(s), fmt_bytes(r))
+                }
+                _ => "—".into(),
+            };
+            let mut cells = vec![
+                Cell::from(Span::styled(
+                    format!("{mark} "),
+                    Style::default().fg(mark_color),
+                )),
+                Cell::from(Span::styled(
+                    ellipsize(&app_name, 16),
+                    Style::default().fg(if app_name == "—" {
+                        MUTED
+                    } else {
+                        Color::White
+                    }),
+                )),
+                Cell::from(Span::styled(
+                    format!(":{}", fwd.port),
+                    Style::default().fg(ACCENT),
+                )),
+                Cell::from(Span::styled(
+                    ellipsize(&target_text, 40),
+                    Style::default().fg(target_color),
+                )),
+            ];
+            if !very_compact {
+                cells.push(Cell::from(conns));
+            }
+            if !compact {
+                cells.push(Cell::from(ellipsize(&rate, 11)));
+                cells.push(Cell::from(Span::styled(
+                    fmt_elapsed(fwd.since.elapsed()),
+                    Style::default().fg(MUTED),
+                )));
+            }
+            let mut row = Row::new(cells);
+            if selected == Some(i) {
+                row = row.style(sel_color);
+            }
+            rows.push(row);
+            // register the real entry index for mouse clicks
+            let y = list_chunk.y + 2 + r as u16;
+            if y + 1 < list_chunk.y + list_chunk.height {
+                app.regions.push(Region {
+                    rect: Rect::new(list_chunk.x + 1, y, list_chunk.width.saturating_sub(2), 1),
+                    target: Target::ForwardRow(i),
+                });
+            }
+        }
         let mut title = format!(
             " forwards · {} active across {} host(s) ",
             app.entries.len(),
@@ -372,87 +456,70 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         if app.filter.is_some() || app.sort != SortMode::Port || app.host_filter.is_some() {
             title.push_str("(Esc clear) ");
         }
-        title
-    };
-
-    let list_border =
-        if (app.focus == Focus::Hosts && wide) || (app.focus == Focus::Log && show_log) {
-            MUTED
-        } else {
-            ACCENT
-        };
-    let empty_hint: Option<Vec<Line>> = if items.is_empty() {
-        let lines = if app.show_hosts {
-            vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  no Host entries found in ~/.ssh/config",
-                    Style::default().fg(MUTED),
-                )),
-                Line::from(Span::styled(
-                    "  add one, or pass a host on the command line",
-                    Style::default().fg(MUTED),
-                )),
-            ]
-        } else if app.filter.is_some() || app.host_filter.is_some() {
-            vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  no forwards match the filter",
-                    Style::default().fg(MUTED),
-                )),
-                Line::from(Span::styled("  Esc clears it", Style::default().fg(MUTED))),
-            ]
-        } else if app.masters.is_empty() && app.polls.is_empty() {
-            vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  nothing watched yet",
-                    Style::default().fg(MUTED),
-                )),
-                Line::from(Span::styled(
-                    "  press s to pick a host from ~/.ssh/config",
-                    Style::default().fg(ACCENT),
-                )),
-            ]
-        } else {
-            vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  no forwards yet",
-                    Style::default().fg(MUTED),
-                )),
-                Line::from(Span::styled(
-                    "  start a listener on the remote host, or press D for a SOCKS proxy",
-                    Style::default().fg(MUTED),
-                )),
-            ]
-        };
-        Some(lines)
-    } else {
-        None
-    };
-    let list = List::new(items)
-        .block(
+        let list_border =
+            if (app.focus == Focus::Hosts && wide) || (app.focus == Focus::Log && show_log) {
+                MUTED
+            } else {
+                ACCENT
+            };
+        let table = Table::new(rows, widths).header(header).block(
             Block::default()
                 .title(title)
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(list_border)),
-        )
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
-        .highlight_symbol("  ");
-    f.render_stateful_widget(list, list_chunk, &mut app.list_state);
-    if let Some(lines) = empty_hint {
-        let inner = ratatui::layout::Rect {
-            x: list_chunk.x + 1,
-            y: list_chunk.y + 1,
-            width: list_chunk.width.saturating_sub(2),
-            height: list_chunk.height.saturating_sub(2),
-        };
-        f.render_widget(Paragraph::new(lines), inner);
+        );
+        let mut tstate = TableState::default().with_selected(selected.map(|s| s - offset));
+        f.render_stateful_widget(table, list_chunk, &mut tstate);
+
+        if vis.is_empty() {
+            let lines = if app.filter.is_some() || app.host_filter.is_some() {
+                vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "  no forwards match the filter",
+                        Style::default().fg(MUTED),
+                    )),
+                    Line::from(Span::styled("  Esc clears it", Style::default().fg(MUTED))),
+                ]
+            } else if app.masters.is_empty() && app.polls.is_empty() {
+                vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "  nothing watched yet",
+                        Style::default().fg(MUTED),
+                    )),
+                    Line::from(Span::styled(
+                        "  press s to pick a host from ~/.ssh/config",
+                        Style::default().fg(ACCENT),
+                    )),
+                ]
+            } else {
+                vec![
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        "  no forwards yet",
+                        Style::default().fg(MUTED),
+                    )),
+                    Line::from(Span::styled(
+                        "  start a listener on the remote host, or press A to add a forward",
+                        Style::default().fg(MUTED),
+                    )),
+                ]
+            };
+            let inner = Rect {
+                x: list_chunk.x + 1,
+                y: list_chunk.y + 2,
+                width: list_chunk.width.saturating_sub(2),
+                height: list_chunk.height.saturating_sub(3),
+            };
+            f.render_widget(Paragraph::new(lines), inner);
+        }
     }
     if let Some(card) = card_chunk {
         render_detail_card(f, card, app);
+    }
+    if let Some(act) = actions_chunk {
+        render_actions_panel(f, act, app);
     }
 
     // transient event banner; auto-clears after 3s
@@ -567,226 +634,124 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         f.render_widget(log, chunks[1]);
     }
 
-    if let Some(host) = &app.confirm_stop {
-        let n = app.entries.iter().filter(|e| e.host == *host).count();
-        let prompt = Line::from(vec![
-            Span::styled(
-                " disconnect ",
-                Style::default().fg(Color::Black).bg(Color::Yellow),
-            ),
-            Span::raw(format!(" {host} ?  ")),
-            Span::styled(" y ", Style::default().fg(ACCENT)),
-            Span::raw(format!("drop {n} forward(s) · ")),
-            Span::styled(" n ", Style::default().fg(ACCENT)),
-            Span::raw("keep them · "),
-            Span::styled(" Esc ", Style::default().fg(ACCENT)),
-            Span::raw("cancel"),
-        ]);
-        f.render_widget(Paragraph::new(prompt), chunks[2]);
-        return;
-    }
-
-    if let Some((host, port, reverse)) = &app.confirm_drop {
-        let what = if *reverse {
-            format!("reverse :{port}")
-        } else {
-            format!(":{port}")
-        };
-        let prompt = Line::from(vec![
-            Span::styled(
-                " drop ",
-                Style::default().fg(Color::Black).bg(Color::Yellow),
-            ),
-            Span::raw(format!(" {host} {what} ?  ")),
-            Span::styled(" y ", Style::default().fg(ACCENT)),
-            Span::raw("confirm · "),
-            Span::styled(" any other key ", Style::default().fg(ACCENT)),
-            Span::raw("cancel"),
-        ]);
-        f.render_widget(Paragraph::new(prompt), chunks[2]);
-        return;
-    }
-
-    if let Some((host, input)) = &app.rev_input {
-        let prompt = Line::from(vec![
-            Span::styled(" reverse -R ", Style::default().fg(Color::Black).bg(ACCENT)),
-            Span::raw(format!(" {host}  ")),
-            Span::raw(input.clone()),
-            Span::styled("▏", Style::default().fg(ACCENT)),
-            Span::raw("  remote=local · "),
-            Span::styled(" Enter ", Style::default().fg(ACCENT)),
-            Span::raw("add · "),
-            Span::styled(" Esc ", Style::default().fg(ACCENT)),
-            Span::raw("cancel"),
-        ]);
-        f.render_widget(Paragraph::new(prompt), chunks[2]);
-        return;
-    }
-
-    if let Some((host, input)) = &app.dyn_input {
-        let prompt = Line::from(vec![
-            Span::styled(" dynamic -D ", Style::default().fg(Color::Black).bg(ACCENT)),
-            Span::raw(format!(" {host}  ")),
-            Span::raw(input.clone()),
-            Span::styled("▏", Style::default().fg(ACCENT)),
-            Span::raw("  [bind:]port (empty = 1080) · "),
-            Span::styled(" Enter ", Style::default().fg(ACCENT)),
-            Span::raw("add · "),
-            Span::styled(" Esc ", Style::default().fg(ACCENT)),
-            Span::raw("cancel"),
-        ]);
-        f.render_widget(Paragraph::new(prompt), chunks[2]);
-        return;
-    }
-
-    if let Some(input) = &app.filter_input {
-        let prompt = Line::from(vec![
-            Span::styled(" filter ", Style::default().fg(Color::Black).bg(ACCENT)),
-            Span::raw(format!(" {input}")),
-            Span::styled("▏", Style::default().fg(ACCENT)),
-            Span::raw("  "),
-            Span::styled(" Enter ", Style::default().fg(ACCENT)),
-            Span::raw("apply · "),
-            Span::styled(" Esc ", Style::default().fg(ACCENT)),
-            Span::raw("cancel"),
-        ]);
-        f.render_widget(Paragraph::new(prompt), chunks[2]);
-        return;
-    }
-
-    // footer: one dot + label per host (with poll interval), then global state
-    // (view/verbosity/filter), then keybinds
+    // footer: compact host health + a few clickable suggested actions; the
+    // full list lives behind `?` and Ctrl-K
     let mut spans: Vec<Span> = Vec::new();
-    // hosts that reported metadata but no health yet are still connecting
     for host in app.polls.keys() {
         if !app.masters.contains_key(host) {
             spans.push(Span::styled(
                 spinner_frame(),
                 Style::default().fg(Color::Yellow),
             ));
-            spans.push(Span::raw(format!(" {host} connecting ")));
+            spans.push(Span::raw(format!(" {host} ")));
         }
     }
-    for (host, health) in &app.masters {
+    let width = f.area().width as usize;
+    let host_budget = width.saturating_sub(30);
+    for (i, (host, health)) in app.masters.iter().enumerate() {
+        let used_now: usize = spans.iter().map(|s| s.width()).sum();
+        if used_now > host_budget {
+            let left = app.masters.len().saturating_sub(i);
+            spans.push(Span::styled(
+                format!("+{left} hosts "),
+                Style::default().fg(MUTED),
+            ));
+            break;
+        }
         let (dot, color) = if app.pending_master.contains(host) {
-            (spinner_frame(), Color::Yellow) // restart in flight
+            (spinner_frame(), Color::Yellow)
         } else {
             match health {
                 Health::Up => ("●", Color::Green),
                 Health::Degraded => ("●", Color::Yellow),
-                // down = master restart loop with backoff: show activity
                 Health::Down => (spinner_frame(), Color::Red),
             }
         };
         spans.push(Span::styled(dot, Style::default().fg(color)));
-        let poll = app
-            .polls
-            .get(host)
-            .map(|s| format!(" {s}s"))
-            .unwrap_or_default();
-        let mut label = format!(" {host}{poll} ");
-        if app.paused.get(host).copied().unwrap_or(false) {
-            label = format!("{label}⏸ ");
-        }
-        spans.push(Span::raw(label));
+        let paused = app.paused.get(host).copied().unwrap_or(false);
+        spans.push(Span::raw(format!(
+            " {host}{} ",
+            if paused { "⏸" } else { "" }
+        )));
     }
-    spans.extend([
-        Span::styled(" · ", Style::default().fg(MUTED)),
-        Span::raw(format!(
-            "[{}]",
-            format!("{:?}", app.log_level).to_lowercase()
-        )),
-    ]);
+    spans.push(Span::styled("· ", Style::default().fg(MUTED)));
+    if let Some(h) = &app.host_filter {
+        spans.push(Span::raw(format!("host:{h} ")));
+    }
     if let Some(f) = &app.filter {
-        spans.extend([
-            Span::raw(" filter:"),
-            Span::styled(
-                format!("\"{}\"", ellipsize(f, 16)),
-                Style::default().fg(ACCENT),
-            ),
-        ]);
+        spans.push(Span::raw(format!("filter:\"{}\" ", ellipsize(f, 12))));
     }
-    // keybind hints for the CURRENT context (browser / log focus /
-    // forwards list), in priority order; on narrow terminals the tail is
-    // dropped (never clipped mid-word) and the help hint closes the line
-    const HINTS_BROWSER: &[(&str, &str)] = &[
-        ("Enter ", "connect/disconnect"),
-        (" s ", "back"),
-        ("↑↓/jk", "select"),
-        (" ? ", "help"),
-        (" q ", "quit"),
-    ];
-    const HINTS_LOG: &[(&str, &str)] = &[
-        ("j/k ", "line"),
-        ("Enter ", "open"),
-        (" y ", "copy"),
-        (" / ", "filter"),
-        (" G ", "follow"),
-        (" Tab ", "focus"),
-        (" ? ", "help"),
-        (" q ", "quit"),
-    ];
-    const HINTS_FORWARDS: &[(&str, &str)] = &[
-        (" q ", "quit"),
-        (" s ", "hosts"),
-        ("↑↓/jk", "select"),
-        (" Tab ", "focus"),
-        (" d ", "drop"),
-        (" D ", "SOCKS"),
-        (" R ", "add -R"),
-        (" i ", "inspector"),
-        (" x ", "disconnect"),
-        (" c ", "copy"),
-        (" I ", "icons"),
-        (" m ", "master"),
-        (" p ", "pause"),
-        (" / ", "filter"),
-        (" S ", "sort"),
-        (" +/- ", "verbosity"),
-        (" ? ", "help"),
-    ];
-    let hints = if app.show_hosts {
-        HINTS_BROWSER
-    } else if app.focus == Focus::Log && show_log {
-        HINTS_LOG
-    } else {
-        HINTS_FORWARDS
-    };
-    spans.push(Span::raw(" · "));
+    spans.push(Span::raw(format!(
+        "[{}] ",
+        format!("{:?}", app.log_level).to_lowercase()
+    )));
     let mut used: usize = spans.iter().map(|s| s.width()).sum();
-    let width = f.area().width as usize;
-    // reserve room for the closing "… · ? help" fallback
-    let reserve = 11;
-    let mut shown = 0;
-    for (key, desc) in hints {
-        // display width, not byte length (↑↓ are multibyte)
-        let w = Span::raw(*key).width() + desc.len() + 3; // "key desc · "
+    let reserve = 11usize;
+    let suggestions = app.footer_suggestions();
+    for (i, &ai) in suggestions.iter().enumerate() {
+        let a = &ACTIONS[ai];
+        let label = ellipsize(a.name, 24);
+        let chip = format!("{} {}", a.key, label);
+        let w = Span::raw(&chip).width() + 2;
         if used + w + reserve > width {
             break;
         }
-        spans.push(Span::styled(key.to_string(), Style::default().fg(ACCENT)));
-        spans.push(Span::raw(format!("{desc} · ")));
+        let x = used as u16;
+        let hovered = app.hover == Some(Target::FooterChip(i));
+        let style = if hovered {
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(ACCENT)
+        };
+        spans.push(Span::styled(chip, style));
+        spans.push(Span::raw("  "));
+        app.regions.push(Region {
+            rect: Rect::new(x, chunks[2].y, w as u16, 1),
+            target: Target::FooterChip(i),
+        });
         used += w;
-        shown += 1;
     }
-    if shown < hints.len() {
-        spans.push(Span::styled("… · ", Style::default().fg(MUTED)));
-        spans.push(Span::styled(" ? ", Style::default().fg(ACCENT)));
-        spans.push(Span::raw("help"));
-    } else if let Some(last) = spans.last_mut() {
-        // drop the trailing separator after the final hint
-        *last = Span::raw(last.content.trim_end_matches(" · ").to_string());
-    }
+    spans.push(Span::styled("? actions", Style::default().fg(MUTED)));
     f.render_widget(Paragraph::new(Line::from(spans)), chunks[2]);
 
-    if let Some((input, sel)) = &app.palette {
-        render_palette(f, input, *sel);
+    if let Some(form) = app.add_modal.clone() {
+        let (area, regs) = render_add_modal(f, &form, app.hover);
+        app.modal_area = area;
+        app.regions.extend(regs);
+    }
+    if let Some((host, port, reverse)) = app.confirm_drop.clone() {
+        let (area, regs) = render_confirm_drop(f, &host, port, reverse, app.hover);
+        app.modal_area = area;
+        app.regions.extend(regs);
+    }
+    if let Some(host) = app.confirm_stop.clone() {
+        let n = app.entries.iter().filter(|e| e.host == host).count();
+        let (area, regs) = render_confirm_stop(f, &host, n, app.hover);
+        app.modal_area = area;
+        app.regions.extend(regs);
+    }
+    if let Some(input) = app.filter_input.clone() {
+        let (area, regs) = render_filter_modal(f, &input, app.filter_target);
+        app.modal_area = area;
+        app.regions.extend(regs);
+    }
+    if let Some((input, sel)) = app.palette.clone() {
+        let (area, regs) = render_palette(f, &input, sel);
+        app.modal_area = area;
+        app.regions.extend(regs);
     }
     if app.show_help {
-        render_help(f);
+        let (area, regs) = render_help(f, app);
+        app.modal_area = area;
+        app.regions.extend(regs);
     }
     if app.show_settings {
-        render_settings(f, app);
+        let (area, regs) = render_settings(f, app);
+        app.modal_area = area;
+        app.regions.extend(regs);
     }
     if app.show_log_detail {
         if let Some(c) = app.log_cursor {
@@ -810,10 +775,261 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     }
 }
 
+fn centered_modal(f: &ratatui::Frame, width: u16, height: u16) -> Rect {
+    let width = width.min(f.area().width.saturating_sub(4));
+    let height = height.min(f.area().height.saturating_sub(2));
+    Rect {
+        x: f.area().width.saturating_sub(width) / 2,
+        y: f.area().height.saturating_sub(height) / 2,
+        width,
+        height,
+    }
+}
+
+fn button_spans(label: &str, hovered: bool) -> Span<'static> {
+    let style = if hovered {
+        Style::default()
+            .fg(Color::Black)
+            .bg(ACCENT)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(ACCENT)
+    };
+    Span::styled(format!(" {label} "), style)
+}
+
+/// shared two-button modal footer (Cancel / Confirm) with clickable regions
+fn render_confirm_buttons(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    cancel: &str,
+    confirm: &str,
+    hover: Option<Target>,
+    regs: &mut Vec<Region>,
+) {
+    let y = area.y + area.height.saturating_sub(2);
+    let cw = 14u16;
+    let left = Rect::new(area.x + 2, y, cw, 1);
+    let right = Rect::new(area.x + area.width.saturating_sub(cw + 2), y, cw, 1);
+    // render each button at its registered column so clicks match
+    let para = Paragraph::new(Line::from(vec![
+        Span::raw(" ".repeat(2)),
+        button_spans(cancel, hover == Some(Target::ModalButton(0))),
+        Span::raw(" ".repeat(area.width.saturating_sub(2 * cw + 4) as usize)),
+        button_spans(confirm, hover == Some(Target::ModalButton(1))),
+    ]));
+    f.render_widget(para, Rect::new(area.x, y, area.width, 1));
+    regs.push(Region {
+        rect: left,
+        target: Target::ModalButton(0),
+    });
+    regs.push(Region {
+        rect: right,
+        target: Target::ModalButton(1),
+    });
+}
+
+fn render_add_modal(
+    f: &mut ratatui::Frame,
+    form: &super::app::AddForm,
+    hover: Option<Target>,
+) -> (Rect, Vec<Region>) {
+    use ratatui::widgets::Clear;
+    let area = centered_modal(f, 62, 15);
+    let mut regs = Vec::new();
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    let label = |i: usize| -> &'static str {
+        match i {
+            0 => "type",
+            1 => "host",
+            2 => {
+                if form.kind == FwdKind::Reverse {
+                    "remote bind"
+                } else {
+                    "bind"
+                }
+            }
+            3 => "local port",
+            4 => "remote host",
+            5 => "remote port",
+            _ => "",
+        }
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    let fields = form.fields();
+    for (row, &fi) in fields.iter().enumerate() {
+        let focused = form.field == fi;
+        let (value, editable): (String, bool) = match fi {
+            0 => (format!("‹ {} ›", form.kind.label()), false),
+            1 => (format!("‹ {} ›", form.host), false),
+            2 => (form.bind.clone(), true),
+            3 => (form.local.clone(), true),
+            4 => (form.rhost.clone(), true),
+            5 => (form.rport.clone(), true),
+            _ => (String::new(), false),
+        };
+        let mut spans = vec![Span::styled(
+            if focused { " › " } else { "   " },
+            Style::default().fg(ACCENT),
+        )];
+        spans.push(Span::styled(
+            format!("{:<12}", label(fi)),
+            Style::default().fg(MUTED),
+        ));
+        let value_style = if focused {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        spans.push(Span::styled(ellipsize(&value, 34), value_style));
+        if focused && editable {
+            spans.push(Span::styled("▏", Style::default().fg(ACCENT)));
+        }
+        lines.push(Line::from(spans));
+        regs.push(Region {
+            rect: Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
+            target: Target::ModalField(fi),
+        });
+    }
+    if let Some(err) = &form.error {
+        lines.push(Line::from(Span::styled(
+            format!("   ⚠ {err}"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "   {}",
+            match form.kind {
+                FwdKind::Local => "local :port → remote host:port (kept for this session)",
+                FwdKind::Reverse => "expose remote :port → local :port (-R)",
+                FwdKind::Dynamic => "SOCKS5 proxy on local bind:port (-D)",
+            }
+        ),
+        Style::default().fg(MUTED),
+    )));
+    let block = Block::default()
+        .title(" add forward — Tab fields · ↑↓ change · Enter add · Esc cancel ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    render_confirm_buttons(f, area, "Esc Cancel", "Enter Add", hover, &mut regs);
+    (area, regs)
+}
+
+fn render_confirm_drop(
+    f: &mut ratatui::Frame,
+    host: &str,
+    port: u16,
+    reverse: bool,
+    hover: Option<Target>,
+) -> (Rect, Vec<Region>) {
+    use ratatui::widgets::Clear;
+    let area = centered_modal(f, 52, 8);
+    let mut regs = Vec::new();
+    let what = if reverse {
+        format!("reverse :{port}")
+    } else {
+        format!(":{port}")
+    };
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  drop {host} {what} ?"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            "  the forward stops immediately",
+            Style::default().fg(MUTED),
+        )),
+    ];
+    let block = Block::default()
+        .title(" confirm drop ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    render_confirm_buttons(f, area, "Esc Cancel", "y Drop", hover, &mut regs);
+    (area, regs)
+}
+
+fn render_confirm_stop(
+    f: &mut ratatui::Frame,
+    host: &str,
+    n: usize,
+    hover: Option<Target>,
+) -> (Rect, Vec<Region>) {
+    use ratatui::widgets::Clear;
+    let area = centered_modal(f, 56, 8);
+    let mut regs = Vec::new();
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  disconnect {host} ?"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!("  y drops {n} forward(s) · n keeps them via ControlPersist"),
+            Style::default().fg(MUTED),
+        )),
+    ];
+    let block = Block::default()
+        .title(" confirm disconnect ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    render_confirm_buttons(f, area, "Esc Cancel", "y Disconnect", hover, &mut regs);
+    (area, regs)
+}
+
+fn render_filter_modal(
+    f: &mut ratatui::Frame,
+    input: &str,
+    target: super::app::FilterTarget,
+) -> (Rect, Vec<Region>) {
+    use ratatui::widgets::Clear;
+    let area = centered_modal(f, 56, 7);
+    let title = match target {
+        super::app::FilterTarget::Forwards => " filter forwards — Enter apply · Esc cancel ",
+        super::app::FilterTarget::Log => " filter log — Enter apply · Esc cancel ",
+    };
+    let lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  ⌕ ", Style::default().fg(ACCENT)),
+            Span::raw(input.to_string()),
+            Span::styled("▏", Style::default().fg(ACCENT)),
+        ]),
+        Line::from(Span::styled(
+            "  substring match; leave empty to clear",
+            Style::default().fg(MUTED),
+        )),
+    ];
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    (area, Vec::new())
+}
+
 #[allow(clippy::too_many_arguments)]
 /// fuzzy command palette (Ctrl-K / `:`): filter input + matching commands
-fn render_palette(f: &mut ratatui::Frame, input: &str, sel: usize) {
-    use ratatui::layout::{Alignment, Rect};
+fn render_palette(f: &mut ratatui::Frame, input: &str, sel: usize) -> (Rect, Vec<Region>) {
+    use ratatui::layout::Alignment;
     use ratatui::widgets::Clear;
 
     let matches = palette_matches(input);
@@ -871,6 +1087,19 @@ fn render_palette(f: &mut ratatui::Frame, input: &str, sel: usize) {
         .alignment(Alignment::Left);
     f.render_widget(Clear, area);
     f.render_widget(para, area);
+    let mut regs = Vec::new();
+    for (j, row) in (top..matches.len().min(top + visible)).enumerate() {
+        regs.push(Region {
+            rect: Rect::new(
+                area.x + 1,
+                area.y + 3 + j as u16,
+                area.width.saturating_sub(2),
+                1,
+            ),
+            target: Target::PaletteRow(row),
+        });
+    }
+    (area, regs)
 }
 
 const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -915,12 +1144,78 @@ fn process_cell(app: &App, fwd: &crate::watcher::Forward) -> String {
     }
 }
 
+/// side actions panel: context actions, most-used first, clickable rows
+fn render_actions_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    let items = app.action_panel();
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let max_scroll = items.len().saturating_sub(inner_h);
+    app.actions_scroll = app.actions_scroll.min(max_scroll);
+    let mut lines: Vec<Line> = Vec::new();
+    for (r, &ai) in items
+        .iter()
+        .enumerate()
+        .skip(app.actions_scroll)
+        .take(inner_h)
+    {
+        let a = &ACTIONS[ai];
+        let hovered = app.hover == Some(Target::ActionEntry(r));
+        let style = if hovered {
+            Style::default().fg(Color::Black).bg(ACCENT)
+        } else {
+            Style::default()
+        };
+        lines.push(
+            Line::from(vec![
+                Span::styled(format!(" {:<4}", a.key), Style::default().fg(ACCENT)),
+                Span::raw(ellipsize(a.name, area.width.saturating_sub(8) as usize)),
+            ])
+            .style(style),
+        );
+        app.regions.push(Region {
+            rect: Rect::new(
+                area.x + 1,
+                area.y + 1 + (r - app.actions_scroll) as u16,
+                area.width.saturating_sub(2),
+                1,
+            ),
+            target: Target::ActionEntry(r),
+        });
+    }
+    if items.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " no actions",
+            Style::default().fg(MUTED),
+        )));
+    }
+    let scroll_mark = if max_scroll > 0 {
+        format!(
+            " actions {}-{}/{} ",
+            app.actions_scroll + 1,
+            (app.actions_scroll + inner_h).min(items.len()),
+            items.len()
+        )
+    } else {
+        " actions ".into()
+    };
+    let para = Paragraph::new(lines).block(
+        Block::default()
+            .title(scroll_mark)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(MUTED)),
+    );
+    f.render_widget(para, area);
+    app.regions.push(Region {
+        rect: area,
+        target: Target::ActionsArea,
+    });
+}
+
 fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App) {
     use ratatui::widgets::Wrap;
 
     fn field(name: &str, spans: Vec<Span<'static>>) -> Line<'static> {
         let mut v = vec![Span::styled(
-            format!(" {name:<9}"),
+            format!(" {name:<12}"),
             Style::default().fg(MUTED),
         )];
         v.extend(spans);
@@ -978,6 +1273,12 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
                 ),
                 field("uptime", vec![Span::raw(fmt_elapsed(fwd.since.elapsed()))]),
             ];
+            if fwd.conflict {
+                lines.push(Line::from(Span::styled(
+                    " press a to retry on a free local port",
+                    Style::default().fg(Color::Red),
+                )));
+            }
             if let Some(p) = &fwd.remote_proc {
                 lines.push(field(
                     "process",
@@ -1055,13 +1356,6 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
                         Style::default().fg(Color::Yellow),
                     )],
                 ));
-            }
-            if fwd.conflict {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    " press a to retry on a free local port",
-                    Style::default().fg(Color::Red),
-                )));
             }
             lines
         }
@@ -1182,66 +1476,10 @@ fn render_askpass(
     f.render_widget(para, area);
 }
 
-const HELP_ROWS: &[(&str, &str)] = &[
-    ("↑/↓ or j/k", "select a forward"),
-    (
-        "F2 / Ctrl-s",
-        "settings panel (icons, log level, notifications, pause all)",
-    ),
-    ("d", "drop selected forward (asks y/n)"),
-    (
-        "R",
-        "add a reverse forward (-R remote=local) on the selected host",
-    ),
-    (
-        "x",
-        "disconnect the selected forward's host (y drops its forwards, n keeps them)",
-    ),
-    ("a", "retry a port-conflicted forward on a free local port"),
-    ("c or y", "copy selected forward's ssh -L/-R command"),
-    ("o", "open selected forward in browser"),
-    ("m", "restart selected host's master connection"),
-    ("p", "pause/resume polling the selected host"),
-    (
-        "Tab / Shift-Tab",
-        "switch focus between hosts, the forward list and the log",
-    ),
-    ("j/k (log focused)", "move the log cursor"),
-    (
-        "Enter (log focused)",
-        "open the full log line in an overlay",
-    ),
-    ("y (log focused)", "copy the selected log line"),
-    ("/ (log focused)", "filter log messages"),
-    ("+ / -", "raise/lower log verbosity (debug/info/warn)"),
-    ("PgUp/PgDown", "scroll the log"),
-    ("g / G", "jump to oldest/newest log line"),
-    ("[ / ]", "shrink/grow the log panel"),
-    (
-        "drag (mouse)",
-        "resize the log panel (border glows yellow, green while dragging)",
-    ),
-    ("click / wheel", "select + scroll the list and log"),
-    ("double-click", "drop the clicked forward (asks y/n)"),
-    ("s", "toggle the ~/.ssh/config host browser"),
-    ("S", "cycle sort order (host/port → age → port)"),
-    ("/ or f", "filter forwards (host/port/substring)"),
-    ("Esc (with filter)", "clear the active filter"),
-    (
-        "Enter (in browser)",
-        "connect / disconnect the selected host",
-    ),
-    ("Esc", "reset panel size, cancel prompts, close help"),
-    ("Ctrl-K or :", "command palette (search + run any action)"),
-    ("?", "toggle this help"),
-    ("q", "quit (forwards survive via ControlPersist)"),
-];
-
-/// number of editable rows in the settings panel
 pub(super) const SETTINGS_ROWS: usize = 4;
 
-fn render_settings(f: &mut ratatui::Frame, app: &App) {
-    use ratatui::layout::{Alignment, Rect};
+fn render_settings(f: &mut ratatui::Frame, app: &App) -> (Rect, Vec<Region>) {
+    use ratatui::layout::Alignment;
     use ratatui::widgets::Clear;
 
     let width = 46u16.min(f.area().width.saturating_sub(4));
@@ -1312,41 +1550,78 @@ fn render_settings(f: &mut ratatui::Frame, app: &App) {
         .alignment(Alignment::Left);
     f.render_widget(Clear, area);
     f.render_widget(para, area);
+    let mut regs = Vec::new();
+    for i in 0..SETTINGS_ROWS {
+        regs.push(Region {
+            rect: Rect::new(
+                area.x + 1,
+                area.y + 1 + i as u16,
+                area.width.saturating_sub(2),
+                1,
+            ),
+            target: Target::SettingsRow(i),
+        });
+    }
+    (area, regs)
 }
 
-fn render_help(f: &mut ratatui::Frame) {
-    use ratatui::layout::{Alignment, Rect};
-    use ratatui::widgets::{Clear, Wrap};
+/// centered action sheet (`?`): the full action list, context + usage ordered
+fn render_help(f: &mut ratatui::Frame, app: &App) -> (Rect, Vec<Region>) {
+    use ratatui::layout::Alignment;
+    use ratatui::widgets::Clear;
 
-    let width = 56u16.min(f.area().width.saturating_sub(4));
-    let height = (HELP_ROWS.len() as u16 + 4).min(f.area().height.saturating_sub(2));
+    let items = app.help_actions();
+    let visible = items.len().min(14);
+    let width = 66u16.min(f.area().width.saturating_sub(4));
+    let height = (visible as u16 + 4).min(f.area().height.saturating_sub(2));
     let area = Rect {
         x: f.area().width.saturating_sub(width) / 2,
         y: f.area().height.saturating_sub(height) / 2,
         width,
         height,
     };
-
-    let lines: Vec<Line> = HELP_ROWS
-        .iter()
-        .map(|(k, desc)| {
+    let sel = app.help_sel.min(items.len().saturating_sub(1));
+    let top = sel.saturating_sub(visible.saturating_sub(1));
+    let mut lines = Vec::new();
+    let mut regs = Vec::new();
+    for (j, &ai) in items.iter().enumerate().skip(top).take(visible) {
+        let a = &ACTIONS[ai];
+        let selected = j == sel;
+        lines.push(
             Line::from(vec![
-                Span::styled(format!(" {k:<16} "), Style::default().fg(ACCENT)),
-                Span::raw(*desc),
+                Span::styled(
+                    if selected { " › " } else { "   " },
+                    Style::default().fg(ACCENT),
+                ),
+                Span::styled(format!("{:<5}", a.key), Style::default().fg(ACCENT)),
+                Span::raw(ellipsize(a.name, width.saturating_sub(12) as usize)),
             ])
-        })
-        .collect();
-
+            .style(if selected {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            }),
+        );
+        regs.push(Region {
+            rect: Rect::new(
+                area.x + 1,
+                area.y + 1 + (j - top) as u16,
+                area.width.saturating_sub(2),
+                1,
+            ),
+            target: Target::HelpRow(j),
+        });
+    }
     let block = Block::default()
-        .title(" keybinds — ? or Esc to close ")
+        .title(" actions — Enter runs · ? or Esc closes ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(ACCENT));
     let para = Paragraph::new(lines)
         .block(block)
-        .alignment(Alignment::Left)
-        .wrap(Wrap { trim: false });
+        .alignment(Alignment::Left);
     f.render_widget(Clear, area);
     f.render_widget(para, area);
+    (area, regs)
 }
 
 #[cfg(test)]
@@ -1381,8 +1656,9 @@ mod tests {
         assert!(s.contains("forwards · 2 active across 2 host(s)"));
         assert!(s.contains("dev-a"));
         assert!(s.contains(":8080"));
-        assert!(s.contains("→"));
-        assert!(s.contains(" q quit"));
+        assert!(s.contains("dev-a:8080"));
+        assert!(s.contains("APP"));
+        assert!(s.contains("? actions"));
         assert!(s.contains("log [info]"));
     }
 
@@ -1471,8 +1747,10 @@ mod tests {
         let mut e = test_entry("dev-a", 9090);
         e.fwd.reverse = true;
         app.entries = vec![e];
-        let s = draw(&mut app, 100, 30);
-        assert!(s.contains("⇤R"));
+        app.list_state.select(Some(0));
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains(" R "));
+        assert!(s.contains("⇤R reverse (wicket)"));
         assert!(s.contains("dev-a:9090"));
     }
 
@@ -1491,30 +1769,39 @@ mod tests {
     }
 
     #[test]
-    fn reverse_prompt_and_reverse_drop_confirmation_render() {
+    fn add_modal_and_reverse_drop_confirmation_render() {
         let mut app = test_app();
-        app.rev_input = Some(("dev-a".into(), "9090=30".into()));
-        let s = draw(&mut app, 100, 30);
-        assert!(s.contains("reverse -R"));
-        assert!(s.contains("dev-a  9090=30"));
-        assert!(s.contains("remote=local"));
-        // dropping a reverse forward says so in the confirmation
+        let mut form = super::super::app::AddForm::new("dev-a".into(), FwdKind::Reverse);
+        form.local = "3000".into();
+        form.rport = "9090".into();
+        app.add_modal = Some(form);
+        let s = draw(&mut app, 110, 30);
+        assert!(s.contains("add forward"));
+        assert!(s.contains("reverse (-R)"));
+        assert!(s.contains("dev-a"));
+        assert!(s.contains("3000"));
+        assert!(s.contains("9090"));
+        assert!(s.contains("Esc Cancel"));
+        assert!(s.contains("Enter Add"));
+        // dropping a reverse forward says so in the confirmation dialog
         let mut app = test_app();
         app.confirm_drop = Some(("dev-a".into(), 9090, true));
-        let s = draw(&mut app, 100, 30);
+        let s = draw(&mut app, 110, 30);
+        assert!(s.contains("confirm drop"));
         assert!(s.contains("dev-a reverse :9090 ?"));
+        assert!(s.contains("y Drop"));
     }
 
     #[test]
-    fn drop_confirmation_replaces_footer() {
+    fn drop_confirmation_is_a_modal_over_the_dashboard() {
         let mut app = test_app();
         app.entries = vec![test_entry("dev-a", 8080)];
         app.confirm_drop = Some(("dev-a".into(), 8080, false));
-        let s = draw(&mut app, 100, 30);
-        assert!(s.contains("drop"));
-        assert!(s.contains("dev-a :8080 ?"));
-        assert!(s.contains("confirm"));
-        assert!(!s.contains(" q quit")); // footer swapped for the prompt
+        let s = draw(&mut app, 110, 30);
+        assert!(s.contains("confirm drop"));
+        assert!(s.contains("drop dev-a :8080 ?"));
+        assert!(s.contains("y Drop"));
+        assert!(s.contains("forwards ·")); // dashboard still visible behind it
     }
 
     #[test]
@@ -1524,8 +1811,8 @@ mod tests {
         app.confirm_stop = Some("dev-a".into());
         let s = draw(&mut app, 100, 30);
         assert!(s.contains("disconnect"));
-        assert!(s.contains("drop 2 forward(s)"));
-        assert!(s.contains("keep them"));
+        assert!(s.contains("y drops 2 forward(s)"));
+        assert!(s.contains("keeps them"));
     }
 
     #[test]
@@ -1554,8 +1841,8 @@ mod tests {
         let mut app = test_app();
         app.show_help = true;
         let s = draw(&mut app, 100, 40);
-        assert!(s.contains("keybinds — ? or Esc to close"));
-        assert!(s.contains("drop selected forward"));
+        assert!(s.contains("actions — Enter runs"));
+        assert!(s.contains("add local forward"));
     }
 
     #[test]
@@ -1647,15 +1934,27 @@ mod tests {
     }
 
     #[test]
-    fn footer_drops_hints_on_narrow_terminals_but_keeps_help() {
+    fn footer_shows_status_and_clickable_suggestions_without_overflow() {
         let mut app = test_app();
-        let wide = draw(&mut app, 300, 30);
-        assert!(wide.contains("verbosity"));
-        assert!(!wide.contains("… ·"));
+        app.masters.insert("dev-a".into(), Health::Up);
+        let wide = draw(&mut app, 200, 30);
+        assert!(wide.contains("? actions"));
+        assert!(wide.contains("add local forward"));
+        for row in wide.lines() {
+            assert!(row.chars().count() <= 200);
+        }
         let narrow = draw(&mut app, 70, 30);
-        assert!(!narrow.contains("verbosity"));
-        assert!(narrow.contains("… ·"));
-        assert!(narrow.contains("?  help") || narrow.contains(" ? help"));
+        assert!(narrow.contains("? actions"));
+        // suggestion chips carry click regions on the wide footer
+        assert!(app
+            .regions
+            .iter()
+            .any(|r| matches!(r.target, Target::FooterChip(0))));
+        // a used action outranks the defaults
+        app.usage
+            .insert(super::super::actions::ActionId::AddDynamic, 9);
+        let s = draw(&mut app, 200, 30);
+        assert!(s.contains("D add dynamic SOCKS proxy"));
     }
 
     #[test]
@@ -1706,42 +2005,29 @@ mod tests {
         let mut app = test_app();
         app.polls.insert("dev-a".into(), 5);
         let s = draw(&mut app, 100, 30);
-        assert!(s.contains("dev-a connecting"));
+        assert!(s.contains("dev-a"));
+        assert!(s.chars().any(|c| "◐◓◑◒".contains(c)));
         // a down host spins instead of a static red dot
         let mut app = test_app();
         app.masters.insert("dev-a".into(), Health::Down);
         app.polls.insert("dev-a".into(), 5);
         let s = draw(&mut app, 100, 30);
-        assert!(s.contains("dev-a 5s"));
-        assert!(!s.contains("dev-a connecting"));
+        assert!(s.contains("dev-a"));
+        assert!(s.chars().any(|c| "◐◓◑◒".contains(c)));
     }
 
     #[test]
-    fn footer_hints_follow_the_focused_context() {
-        // host browser: connect/disconnect front and center
+    fn footer_suggestions_follow_the_focused_context() {
         let mut app = test_app();
-        app.show_hosts = true;
-        app.ssh_hosts = vec![crate::sshconfig::HostEntry {
-            alias: "dev-a".into(),
-            hostname: None,
-            user: None,
-            port: None,
-            control_master: None,
-            control_path: None,
-            control_persist: None,
-        }];
-        let s = draw(&mut app, 120, 30);
-        assert!(s.contains("Enter connect/disconnect"));
-        assert!(!s.contains("verbosity"));
-        // log focused: line-level actions
+        let s = draw(&mut app, 200, 30);
+        assert!(s.contains("add local forward"));
         let mut app = test_app();
-        app.term_width = 120;
+        app.term_width = 200;
         app.term_height = 30;
         app.focus = super::super::app::Focus::Log;
-        let s = draw(&mut app, 120, 30);
-        assert!(s.contains("Enter open"));
-        assert!(s.contains("G follow"));
-        assert!(!s.contains("disconnect"));
+        let s = draw(&mut app, 200, 30);
+        assert!(s.contains("filter log messages"));
+        assert!(s.contains("raise log verbosity"));
     }
 
     #[test]
@@ -1785,7 +2071,7 @@ mod tests {
         app.paused.insert("dev-a".into(), true);
         app.polls.insert("dev-a".into(), 5);
         let s = draw(&mut app, 100, 30);
-        assert!(s.contains("dev-a 5s ⏸"));
+        assert!(s.contains("dev-a⏸"));
     }
 
     #[test]
@@ -1828,8 +2114,68 @@ mod tests {
         app.entries = vec![e];
         app.list_state.select(Some(0));
         let s = draw(&mut app, 120, 30);
-        assert!(s.contains("SOCKS5 127.0.0.1:1080"));
+        assert!(s.contains("SOCKS5 :1080"));
         assert!(s.contains("ssh -D 127.0.0.1:1080 dev-a"));
         assert!(s.contains("socks5h://127.0.0.1:1080"));
+    }
+
+    #[test]
+    fn table_columns_align_across_rows_and_markers() {
+        let mut app = test_app();
+        app.masters.insert("dev-a".into(), Health::Up);
+        let mut a = test_entry("dev-a", 8080);
+        a.fwd.remote_proc = Some(crate::process::ProcInfo {
+            name: "node".into(),
+            pid: Some(1),
+        });
+        let mut b = test_entry("dev-b", 9090);
+        b.fwd.dynamic = true;
+        b.fwd.remote = 0;
+        let mut c = test_entry("dev-c", 3000);
+        c.fwd.reverse = true;
+        app.entries = vec![a, b, c];
+        app.list_state.select(Some(1));
+        let s = draw(&mut app, 130, 30);
+        let char_col = |l: &str, needle: &str| {
+            let byte = l.find(needle).unwrap();
+            l[..byte].chars().count()
+        };
+        let header = s.lines().find(|l| l.contains("APP")).expect("header");
+        let app_col = char_col(header, "APP");
+        let local_col = char_col(header, "LOCAL");
+        let target_col = char_col(header, "TARGET");
+        let lines: Vec<&str> = s
+            .lines()
+            .filter(|l| {
+                l.contains("dev-a:8080") || l.contains("SOCKS5 :9090") || l.contains("dev-c:3000")
+            })
+            .collect();
+        assert_eq!(lines.len(), 3, "rows: {lines:#?}");
+        for l in &lines {
+            // every row's LOCAL cell starts at the same column as the header
+            assert_eq!(
+                l.chars().position(|ch| ch == ':'),
+                Some(local_col),
+                "row: {l}"
+            );
+        }
+        assert!(app_col < local_col && local_col < target_col);
+    }
+
+    #[test]
+    fn narrow_table_drops_trailing_columns_cleanly() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("dev-a", 8080)];
+        app.list_state.select(Some(0));
+        let wide = draw(&mut app, 120, 30);
+        assert!(wide.contains("CONN") || wide.contains("RATE"));
+        app.inspect_overlay = true;
+        let narrow = draw(&mut app, 100, 30);
+        assert!(narrow.contains("APP"));
+        assert!(narrow.contains("TARGET"));
+        assert!(!narrow.contains("RATE"));
+        for row in narrow.lines() {
+            assert!(row.chars().count() <= 100);
+        }
     }
 }
