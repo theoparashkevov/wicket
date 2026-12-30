@@ -1,7 +1,9 @@
 //! TUI application state: the `App` struct, view/sort modes, layout math,
 //! and the handler that folds watcher `Event`s into state.
 
+use super::actions::ActionId;
 use crate::watcher::{Event, Forward, Health, Level};
+use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::widgets::ListState;
 use std::collections::BTreeMap;
@@ -12,13 +14,6 @@ use std::time::{Duration, Instant};
 
 pub(super) const ACCENT: Color = Color::Rgb(94, 234, 212); // #5eead4
 pub(super) const MUTED: Color = Color::Rgb(120, 128, 138);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ViewMode {
-    Compact,
-    Normal,
-    Detailed,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SortMode {
@@ -34,152 +29,13 @@ pub(super) enum SortMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Focus {
     Forwards,
+    Hosts,
     Log,
 }
 
-/// command palette entries (Ctrl-K / `:`); executed by re-dispatching
-/// the equivalent key so every guard and prompt behaves identically
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum PaletteId {
-    Quit,
-    HostBrowser,
-    DropForward,
-    AddReverse,
-    DisconnectHost,
-    RetryAlt,
-    RestartMaster,
-    PauseHost,
-    CopyCommand,
-    OpenBrowser,
-    NextView,
-    PrevView,
-    ToggleFocus,
-    FilterForwards,
-    FilterLog,
-    SortNext,
-    VerbosityUp,
-    VerbosityDown,
-    Help,
-    Settings,
-}
-
-pub(super) struct PaletteCmd {
-    pub(super) name: &'static str,
-    pub(super) key: &'static str,
-    pub(super) id: PaletteId,
-}
-
-pub(super) const PALETTE_COMMANDS: &[PaletteCmd] = &[
-    PaletteCmd {
-        name: "quit",
-        key: "q",
-        id: PaletteId::Quit,
-    },
-    PaletteCmd {
-        name: "host browser (connect/disconnect)",
-        key: "s",
-        id: PaletteId::HostBrowser,
-    },
-    PaletteCmd {
-        name: "drop selected forward",
-        key: "d",
-        id: PaletteId::DropForward,
-    },
-    PaletteCmd {
-        name: "add reverse forward (-R)",
-        key: "R",
-        id: PaletteId::AddReverse,
-    },
-    PaletteCmd {
-        name: "disconnect host",
-        key: "x",
-        id: PaletteId::DisconnectHost,
-    },
-    PaletteCmd {
-        name: "retry conflicted forward on free port",
-        key: "a",
-        id: PaletteId::RetryAlt,
-    },
-    PaletteCmd {
-        name: "restart master connection",
-        key: "m",
-        id: PaletteId::RestartMaster,
-    },
-    PaletteCmd {
-        name: "pause / resume host",
-        key: "p",
-        id: PaletteId::PauseHost,
-    },
-    PaletteCmd {
-        name: "copy ssh command / log line",
-        key: "c",
-        id: PaletteId::CopyCommand,
-    },
-    PaletteCmd {
-        name: "open in browser",
-        key: "o",
-        id: PaletteId::OpenBrowser,
-    },
-    PaletteCmd {
-        name: "next view mode",
-        key: "v",
-        id: PaletteId::NextView,
-    },
-    PaletteCmd {
-        name: "previous view mode",
-        key: "V",
-        id: PaletteId::PrevView,
-    },
-    PaletteCmd {
-        name: "switch focus list/log",
-        key: "Tab",
-        id: PaletteId::ToggleFocus,
-    },
-    PaletteCmd {
-        name: "filter forwards",
-        key: "/",
-        id: PaletteId::FilterForwards,
-    },
-    PaletteCmd {
-        name: "filter log messages",
-        key: "/ (log)",
-        id: PaletteId::FilterLog,
-    },
-    PaletteCmd {
-        name: "cycle sort order",
-        key: "S",
-        id: PaletteId::SortNext,
-    },
-    PaletteCmd {
-        name: "raise log verbosity",
-        key: "+",
-        id: PaletteId::VerbosityUp,
-    },
-    PaletteCmd {
-        name: "lower log verbosity",
-        key: "-",
-        id: PaletteId::VerbosityDown,
-    },
-    PaletteCmd {
-        name: "keybind help",
-        key: "?",
-        id: PaletteId::Help,
-    },
-    PaletteCmd {
-        name: "settings panel",
-        key: "F2",
-        id: PaletteId::Settings,
-    },
-];
-
-/// indices into PALETTE_COMMANDS matching the input (case-insensitive
-/// substring), in table order
-pub(super) fn palette_matches(input: &str) -> Vec<usize> {
-    let needle = input.to_lowercase();
-    (0..PALETTE_COMMANDS.len())
-        .filter(|&i| PALETTE_COMMANDS[i].name.to_lowercase().contains(&needle))
-        .collect()
-}
+pub(super) use super::actions::{
+    matches as palette_matches, ActionId as PaletteId, ACTIONS as PALETTE_COMMANDS,
+};
 
 /// which list the filter prompt (`/` / `f`) applies to
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,39 +62,150 @@ impl SortMode {
     }
 }
 
-impl ViewMode {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum FwdKind {
+    Local,
+    Reverse,
+    Dynamic,
+}
+
+impl FwdKind {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            FwdKind::Local => "local (-L)",
+            FwdKind::Reverse => "reverse (-R)",
+            FwdKind::Dynamic => "dynamic (-D SOCKS5)",
+        }
+    }
+
     pub(super) fn next(self) -> Self {
         match self {
-            ViewMode::Compact => ViewMode::Normal,
-            ViewMode::Normal => ViewMode::Detailed,
-            ViewMode::Detailed => ViewMode::Compact,
+            FwdKind::Local => FwdKind::Reverse,
+            FwdKind::Reverse => FwdKind::Dynamic,
+            FwdKind::Dynamic => FwdKind::Local,
         }
     }
 
     pub(super) fn prev(self) -> Self {
         match self {
-            ViewMode::Compact => ViewMode::Detailed,
-            ViewMode::Normal => ViewMode::Compact,
-            ViewMode::Detailed => ViewMode::Normal,
+            FwdKind::Local => FwdKind::Dynamic,
+            FwdKind::Reverse => FwdKind::Local,
+            FwdKind::Dynamic => FwdKind::Reverse,
+        }
+    }
+}
+
+/// Add-forward dialog state (A / D / R).
+#[derive(Clone, Debug)]
+pub(super) struct AddForm {
+    pub host: String,
+    pub kind: FwdKind,
+    /// 0 type, 1 host, 2 bind, 3 local, 4 remote host, 5 remote port
+    pub field: usize,
+    pub bind: String,
+    pub local: String,
+    pub rhost: String,
+    pub rport: String,
+    pub error: Option<String>,
+}
+
+impl AddForm {
+    pub(super) fn new(host: String, kind: FwdKind) -> Self {
+        AddForm {
+            host,
+            kind,
+            field: 0,
+            bind: "127.0.0.1".into(),
+            local: if kind == FwdKind::Dynamic {
+                "1080".into()
+            } else {
+                String::new()
+            },
+            rhost: "127.0.0.1".into(),
+            rport: String::new(),
+            error: None,
         }
     }
 
+    /// fields visible for the current kind, in tab order
+    pub(super) fn fields(&self) -> Vec<usize> {
+        if self.kind == FwdKind::Dynamic {
+            vec![0, 1, 2, 3]
+        } else {
+            vec![0, 1, 2, 3, 4, 5]
+        }
+    }
+
+    pub(super) fn next_field(&mut self) {
+        let f = self.fields();
+        let pos = f.iter().position(|&x| x == self.field).unwrap_or(0);
+        self.field = f[(pos + 1) % f.len()];
+    }
+
+    pub(super) fn prev_field(&mut self) {
+        let f = self.fields();
+        let pos = f.iter().position(|&x| x == self.field).unwrap_or(0);
+        self.field = f[(pos + f.len() - 1) % f.len()];
+    }
+}
+
+/// a clickable screen region recorded during render
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Target {
+    HostsArea,
+    HostRail(usize),
+    TableArea,
+    ForwardRow(usize),
+    ActionsArea,
+    ActionEntry(usize),
+    FooterChip(usize),
+    LogArea,
+    ModalField(usize),
+    ModalButton(usize),
+    SettingsRow(usize),
+    PaletteRow(usize),
+    HelpRow(usize),
+    ContextRow(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ContextItem {
+    Details,
+    Copy,
+    Open,
+    Add(FwdKind),
+    Drop,
+    Disconnect,
+}
+
+impl ContextItem {
     pub(super) fn label(self) -> &'static str {
         match self {
-            ViewMode::Compact => "compact",
-            ViewMode::Normal => "normal",
-            ViewMode::Detailed => "detailed",
+            ContextItem::Details => "Port details",
+            ContextItem::Copy => "Copy ssh command",
+            ContextItem::Open => "Open in browser",
+            ContextItem::Add(FwdKind::Local) => "Add local forward (-L)",
+            ContextItem::Add(FwdKind::Dynamic) => "Add SOCKS proxy (-D)",
+            ContextItem::Add(FwdKind::Reverse) => "Add reverse forward (-R)",
+            ContextItem::Drop => "Drop forward",
+            ContextItem::Disconnect => "Disconnect host",
         }
     }
+}
 
-    pub(super) fn parse(s: &str) -> Option<Self> {
-        match s {
-            "compact" => Some(ViewMode::Compact),
-            "normal" | "" => Some(ViewMode::Normal),
-            "detailed" => Some(ViewMode::Detailed),
-            _ => None,
-        }
-    }
+#[derive(Clone, Debug)]
+pub(super) struct ContextMenu {
+    pub host: String,
+    pub items: Vec<ContextItem>,
+    pub x: u16,
+    pub y: u16,
+    pub sel: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Region {
+    pub rect: Rect,
+    pub target: Target,
 }
 
 /// A forward bound to the host it was discovered on.
@@ -267,14 +234,42 @@ pub(super) struct App {
     pub(super) polls: BTreeMap<String, u64>,
     pub(super) log: Vec<(Level, String, String)>,
     pub(super) list_state: ListState,
-    pub(super) view: ViewMode,
+    /// first visible row of the port table
+    pub(super) table_offset: usize,
+    /// action usage counts (persisted best-effort)
+    pub(super) usage: BTreeMap<ActionId, u32>,
+    /// clickable regions from the last frame
+    pub(super) regions: Vec<Region>,
+    /// target under the mouse (hover highlight)
+    pub(super) hover: Option<Target>,
+    /// selected row in the actions sheet (`?`)
+    pub(super) help_sel: usize,
+    /// right-click context menu
+    pub(super) context_menu: Option<ContextMenu>,
+    /// full port-details modal (Enter on a forward)
+    pub(super) show_details: bool,
+    pub(super) detail_scroll: u16,
+    /// geometry of the active modal dialog (click-outside cancels)
+    pub(super) modal_area: Rect,
+    /// scroll offset of the side actions panel
+    pub(super) actions_scroll: usize,
+    /// host rail selection: 0 = all hosts, n = hosts[n-1]
+    pub(super) hosts_state: ListState,
+    /// host rail filter (None = all hosts)
+    pub(super) host_filter: Option<String>,
+    /// geometry of the host rail at last render
+    pub(super) hosts_area: ratatui::layout::Rect,
+    /// Nerd Font process icons (config `icons`)
+    pub(super) icons: bool,
+    /// narrow-layout inspector toggle (`i`)
+    pub(super) inspect_overlay: bool,
     pub(super) log_level: Level,
     /// log scroll offset from the tail; 0 = follow new lines
     pub(super) log_scroll: u16,
     /// pending drop confirmation: (host, port, is-reverse) awaiting a y/n
     pub(super) confirm_drop: Option<(String, u16, bool)>,
-    /// in-progress add-reverse (-R) prompt: (host, typed text)
-    pub(super) rev_input: Option<(String, String)>,
+    /// add-forward modal (A/D/R)
+    pub(super) add_modal: Option<AddForm>,
     /// pending disconnect confirmation: host awaiting y (drop) / n (keep)
     pub(super) confirm_stop: Option<String>,
     /// transient banner: (text, color, when it was set); auto-clears
@@ -326,10 +321,6 @@ pub(super) struct App {
     pub(super) palette: Option<(String, usize)>,
     /// terminal width at last layout (with term_height, gates focus)
     pub(super) term_width: u16,
-    /// compact-grid geometry at last render: columns (>1 = grid active)
-    /// and cell width; mouse hit-testing maps clicks to cells
-    pub(super) compact_cols: usize,
-    pub(super) compact_col_w: usize,
     /// (host, port) pairs with an in-flight drop/retry command; rows show
     /// ⏳ until the host's next snapshot confirms the change
     pub(super) pending: std::collections::BTreeSet<(String, u16)>,
@@ -354,11 +345,7 @@ pub(super) struct App {
 pub(super) const RATE_HISTORY_CAP: usize = 120;
 
 pub(super) fn effective_log_height(app: &App) -> u16 {
-    app.log_height_override.unwrap_or(match app.view {
-        ViewMode::Compact => 0,
-        ViewMode::Normal => 8,
-        ViewMode::Detailed => 16,
-    })
+    app.log_height_override.unwrap_or(8)
 }
 
 /// row of the draggable border between list and log panels, if any
@@ -407,6 +394,9 @@ impl App {
         let mut idx: Vec<usize> = (0..self.entries.len())
             .filter(|&i| {
                 let e = &self.entries[i];
+                if self.host_filter.as_deref().is_some_and(|h| e.host != h) {
+                    return false;
+                }
                 match &self.filter {
                     None => true,
                     Some(f) => {
@@ -442,6 +432,70 @@ impl App {
             }
         }
         idx
+    }
+
+    /// action context for the focused panel
+    pub(super) fn action_context(&self) -> super::actions::Context {
+        if self.show_hosts {
+            return super::actions::Context::Hosts;
+        }
+        match self.focus {
+            Focus::Forwards => super::actions::Context::Forwards,
+            Focus::Hosts => super::actions::Context::Hosts,
+            Focus::Log => super::actions::Context::Log,
+        }
+    }
+
+    /// action indices shown in the side actions panel (context + usage)
+    pub(super) fn action_panel(&self) -> Vec<usize> {
+        let ctx = self.action_context();
+        super::actions::ranked(ctx, &self.usage)
+            .into_iter()
+            .filter(|&i| super::actions::relevant(&super::actions::ACTIONS[i], ctx))
+            .collect()
+    }
+
+    /// full action list for the `?` sheet (context + usage ordered)
+    pub(super) fn help_actions(&self) -> Vec<usize> {
+        super::actions::ranked(self.action_context(), &self.usage)
+    }
+
+    /// action indices suggested in the footer
+    pub(super) fn footer_suggestions(&self) -> Vec<usize> {
+        super::actions::suggestions(self.action_context(), &self.usage, 3)
+    }
+
+    /// watched hosts for the host rail, sorted by alias
+    pub(super) fn hosts_list(&self) -> Vec<String> {
+        let mut hosts: Vec<String> = self.masters.keys().cloned().collect();
+        for e in &self.entries {
+            if !hosts.contains(&e.host) {
+                hosts.push(e.host.clone());
+            }
+        }
+        hosts.sort();
+        hosts
+    }
+
+    /// set the host filter from the rail selection (index 0 = all hosts)
+    pub(super) fn select_host_rail(&mut self, idx: usize) {
+        let hosts = self.hosts_list();
+        if idx == 0 || idx > hosts.len() {
+            self.host_filter = None;
+            self.hosts_state.select(Some(0));
+        } else {
+            self.host_filter = Some(hosts[idx - 1].clone());
+            self.hosts_state.select(Some(idx));
+        }
+        // keep the forward selection valid after the filter changes
+        let n = self.visible().len();
+        match self.list_state.selected() {
+            Some(i) if i >= n => self
+                .list_state
+                .select(if n == 0 { None } else { Some(n - 1) }),
+            None if n > 0 => self.list_state.select(Some(0)),
+            _ => {}
+        }
     }
 
     /// length of whichever list the main panel is showing
@@ -675,10 +729,8 @@ pub(super) fn handle_event(
             app.polls.insert(host, secs);
         }
         Event::Config(update) => {
-            if let Some(v) = update.view {
-                if let Some(mode) = ViewMode::parse(&v) {
-                    app.view = mode;
-                }
+            if let Some(i) = update.icons {
+                app.icons = i;
             }
             if let Some(l) = update.log_level {
                 if let Some(level) = parse_level(&l) {
@@ -747,11 +799,25 @@ pub(super) fn test_app() -> App {
         polls: BTreeMap::new(),
         log: Vec::new(),
         list_state: ListState::default(),
-        view: ViewMode::Normal,
+        table_offset: 0,
+        usage: BTreeMap::new(),
+        regions: Vec::new(),
+        hover: None,
+        help_sel: 0,
+        context_menu: None,
+        show_details: false,
+        detail_scroll: 0,
+        modal_area: Rect::default(),
+        actions_scroll: 0,
+        hosts_state: ListState::default(),
+        host_filter: None,
+        hosts_area: ratatui::layout::Rect::default(),
+        icons: false,
+        inspect_overlay: false,
         log_level: Level::Info,
         log_scroll: 0,
         confirm_drop: None,
-        rev_input: None,
+        add_modal: None,
         confirm_stop: None,
         flash: None,
         log_height_override: None,
@@ -763,8 +829,6 @@ pub(super) fn test_app() -> App {
         ssh_hosts: Vec::new(),
         term_height: 0,
         term_width: 0,
-        compact_cols: 0,
-        compact_col_w: 0,
         pending: std::collections::BTreeSet::new(),
         pending_master: std::collections::BTreeSet::new(),
         mouse: None,
@@ -805,6 +869,12 @@ pub(super) fn test_entry(host: &str, port: u16) -> Entry {
             error_since: None,
             last_error: None,
             reverse: false,
+            dynamic: false,
+            manual: false,
+            remote_proc: None,
+            client_procs: Vec::new(),
+            remote_details: None,
+            client_details: Vec::new(),
             owned: true,
             conns: None,
             bytes_sent: 0,
@@ -819,30 +889,6 @@ pub(super) fn test_entry(host: &str, port: u16) -> Entry {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn view_mode_cycles_through_all_three() {
-        let mut v = ViewMode::Compact;
-        v = v.next();
-        assert!(matches!(v, ViewMode::Normal));
-        v = v.next();
-        assert!(matches!(v, ViewMode::Detailed));
-        v = v.next();
-        assert!(matches!(v, ViewMode::Compact));
-        // prev is the inverse of next
-        for start in [ViewMode::Compact, ViewMode::Normal, ViewMode::Detailed] {
-            assert_eq!(start.next().prev(), start);
-        }
-    }
-
-    #[test]
-    fn view_mode_parse() {
-        assert_eq!(ViewMode::parse("compact"), Some(ViewMode::Compact));
-        assert_eq!(ViewMode::parse("normal"), Some(ViewMode::Normal));
-        assert_eq!(ViewMode::parse(""), Some(ViewMode::Normal));
-        assert_eq!(ViewMode::parse("detailed"), Some(ViewMode::Detailed));
-        assert_eq!(ViewMode::parse("bogus"), None);
-    }
 
     #[test]
     fn sort_mode_cycles() {
@@ -1005,14 +1051,9 @@ mod tests {
     }
 
     #[test]
-    fn effective_log_height_follows_view_then_override() {
+    fn effective_log_height_is_the_default_then_override() {
         let mut app = test_app();
-        app.view = ViewMode::Compact;
-        assert_eq!(effective_log_height(&app), 0);
-        app.view = ViewMode::Normal;
         assert_eq!(effective_log_height(&app), 8);
-        app.view = ViewMode::Detailed;
-        assert_eq!(effective_log_height(&app), 16);
         app.log_height_override = Some(5);
         assert_eq!(effective_log_height(&app), 5);
     }
@@ -1041,7 +1082,6 @@ mod tests {
         let mut app = test_app();
         app.term_height = 24;
         app.log_area = ratatui::layout::Rect::new(0, 15, 80, 8);
-        app.view = ViewMode::Normal; // height 8 → border row 23-8 = 15
         assert!(in_resize_grab_zone(&app, 14));
         assert!(in_resize_grab_zone(&app, 15));
         assert!(in_resize_grab_zone(&app, 16));
@@ -1195,19 +1235,20 @@ mod tests {
     }
 
     #[test]
-    fn config_event_updates_view_level_notify_and_askpass_max() {
+    fn config_event_updates_icons_level_notify_and_askpass_max() {
         let mut app = test_app();
         handle_event(
             &mut app,
             Event::Config(crate::watcher::ConfigUpdate {
-                view: Some("detailed".into()),
+                icons: Some(true),
                 log_level: Some("debug".into()),
                 notify: Some(true),
                 askpass_max: Some(7),
+                ..Default::default()
             }),
             &mut None,
         );
-        assert_eq!(app.view, ViewMode::Detailed);
+        assert!(app.icons);
         assert_eq!(app.log_level, Level::Debug);
         assert!(app.notify);
         assert_eq!(app.askpass_max, 7);
@@ -1215,13 +1256,11 @@ mod tests {
         handle_event(
             &mut app,
             Event::Config(crate::watcher::ConfigUpdate {
-                view: Some("bogus".into()),
                 log_level: Some("trace".into()),
                 ..Default::default()
             }),
             &mut None,
         );
-        assert_eq!(app.view, ViewMode::Detailed);
         assert_eq!(app.log_level, Level::Debug);
         assert!(app.notify);
         assert_eq!(app.askpass_max, 7);

@@ -1,7 +1,6 @@
-# fmt + test + clippy on every PR and push to development.
-# Requires a Forgejo Actions runner on the instance; until one is
-# available this workflow simply won't execute — run the same commands
-# locally: cargo fmt --check && cargo test --release && cargo clippy -- -D warnings
+# CI: fmt + test + clippy on every PR and push to development/main.
+# Runs on Forgejo Actions runners (self-hosted or ubuntu-latest).
+# Local equivalent: cargo fmt --check && cargo test --release && cargo clippy --all-targets -- -D warnings
 name: ci
 
 on:
@@ -10,22 +9,57 @@ on:
   pull_request:
     branches: [development, main]
 
+env:
+  RUSTFLAGS: "-D warnings"
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   check:
+    name: "fmt / test / clippy"
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Install Rust
+      - name: Install Rust toolchain (stable)
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+          rustup component add clippy
 
-      - name: fmt
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check formatting
         run: cargo fmt --check
 
-      - name: test
-        run: cargo test --release
+      - name: Run unit and integration tests (release profile)
+        run: cargo test --release --all-targets
 
-      - name: clippy
+      - name: Run clippy (all targets, deny warnings)
         run: cargo clippy --all-targets -- -D warnings
+
+  # Optional: publish test results as JUnit XML for visibility in Forgejo UI
+  # (requires cargo-test-xunit or similar; disabled by default)
+  # test-report:
+  #   needs: check
+  #   if: always()
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: actions/setup-rust@v1
+  #     - run: cargo install cargo-test-xunit
+  #     - run: cargo test --release --all-targets -- --format=junit > test-results.xml
+  #     - uses: actions/upload-artifact@v4
+  #       with:
+  #         name: test-results
+  #         path: test-results.xml

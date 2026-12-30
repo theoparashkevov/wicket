@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct Config {
     pub host: Option<String>,
     /// multiple hosts to watch at once (overrides `host` when non-empty)
@@ -24,6 +24,8 @@ pub struct Config {
     /// per-host reverse forward allowlist: `dev-teo.remote = "9090=3000"`
     /// means "expose remote port 9090 to local port 3000" (-R)
     pub host_remote: BTreeMap<String, Vec<(u16, u16)>>,
+    /// per-host dynamic SOCKS forwards: `dev-teo.dynamic = "1080"` (-D)
+    pub host_dynamic: BTreeMap<String, Vec<String>>,
     /// compact | normal | detailed
     pub view: Option<String>,
     /// debug | info | warn
@@ -36,12 +38,38 @@ pub struct Config {
     pub forward_always: Vec<u16>,
     /// send desktop notifications on forward add/drop (default false)
     pub notify: bool,
+    /// render Nerd Font icons for process names (default true; `icons = false` = text)
+    pub icons: bool,
     /// glob of ~/.ssh/config Host aliases to also watch at startup
     /// (e.g. "dev-*"); composable with explicit hosts
     pub import: Option<String>,
     /// max password/passphrase popup attempts per host before further
     /// prompts are auto-cancelled (default 3, clamped to 1..=10)
     pub askpass_max: Option<u32>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            host: None,
+            hosts: Vec::new(),
+            poll_secs: None,
+            host_poll: BTreeMap::new(),
+            host_bind: BTreeMap::new(),
+            host_map: BTreeMap::new(),
+            host_remote: BTreeMap::new(),
+            host_dynamic: BTreeMap::new(),
+            view: None,
+            log_level: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
+            forward_always: Vec::new(),
+            notify: false,
+            icons: true,
+            import: None,
+            askpass_max: None,
+        }
+    }
 }
 
 /// default popup attempt limit when the config doesn't set one
@@ -221,8 +249,16 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
                         eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1)
                     }
                 },
+                "dynamic" => match parse_string_list(value) {
+                    Ok(m) => {
+                        cfg.host_dynamic.insert(h, m);
+                    }
+                    Err(msg) => {
+                        eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1)
+                    }
+                },
                 other => eprintln!(
-                    "wicket: {}:{}: unknown per-host key `{other}` (expected poll, bind, map, or remote) — skipping",
+                    "wicket: {}:{}: unknown per-host key `{other}` (expected poll, bind, map, remote, or dynamic) — skipping",
                     src,
                     lineno + 1
                 ),
@@ -246,6 +282,7 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
             "view" => cfg.view = Some(value.to_string()),
             "log_level" => cfg.log_level = Some(value.to_string()),
             "notify" => cfg.notify = matches!(value, "true" | "yes" | "1" | "on"),
+            "icons" => cfg.icons = matches!(value, "true" | "yes" | "1" | "on"),
             "import" => cfg.import = Some(value.to_string()),
             "askpass_max" => match value.parse::<u32>() {
                 Ok(n) => cfg.askpass_max = Some(n),
@@ -272,7 +309,7 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
                 Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1),
             },
             other => eprintln!(
-                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, forward_always, notify, import, askpass_max) — skipping",
+                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, forward_always, notify, icons, import, askpass_max) — skipping",
                 src,
                 lineno + 1
             ),
@@ -531,5 +568,23 @@ a.remote = "9090=3000"
         let big = format!("host = \"{}\"\r\n", "x".repeat(100_000));
         let cfg = load_from_str(&big, "test");
         assert_eq!(cfg.host.map(|h| h.len()), Some(100_000));
+    }
+
+    #[test]
+    fn dynamic_and_icons_parse() {
+        let cfg = load_from_str(
+            "icons = true\na.dynamic = \"1080, 127.0.0.1:1081\"\n",
+            "test",
+        );
+        assert!(cfg.icons);
+        assert_eq!(
+            cfg.host_dynamic.get("a").cloned().unwrap_or_default(),
+            vec!["1080".to_string(), "127.0.0.1:1081".to_string()]
+        );
+        let cfg = load_from_str("", "test");
+        assert!(cfg.icons); // icons are on by default
+        let cfg = load_from_str("icons = false\n", "test");
+        assert!(!cfg.icons);
+        assert!(cfg.host_dynamic.is_empty());
     }
 }

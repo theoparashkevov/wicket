@@ -4,6 +4,7 @@
 //! `input` (keyboard/mouse), `render` (all drawing). This file owns the
 //! terminal lifecycle and the main UI loop only.
 
+mod actions;
 mod app;
 mod input;
 mod render;
@@ -11,7 +12,7 @@ mod render;
 pub(crate) use app::fmt_time;
 
 use crate::watcher::{Command, Event, Level};
-use app::{parse_level, App, SortMode, ViewMode, ACCENT};
+use app::{parse_level, App, SortMode, ACCENT};
 use crossterm::event::{self, Event as TermEvent};
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
@@ -27,7 +28,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 pub fn run(
-    default_view: Option<String>,
+    _default_view: Option<String>,
     default_level: Option<String>,
     start_in_browser: bool,
     rx: Receiver<Event>,
@@ -40,11 +41,6 @@ pub fn run(
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
 
-    if let Some(v) = &default_view {
-        if ViewMode::parse(v).is_none() {
-            eprintln!("wicket: unknown view mode `{v}` (compact|normal|detailed), using normal");
-        }
-    }
     if let Some(l) = &default_level {
         if parse_level(l).is_none() {
             eprintln!("wicket: unknown log level `{l}` (debug|info|warn), using info");
@@ -61,17 +57,28 @@ pub fn run(
         polls: BTreeMap::new(),
         log: Vec::new(),
         list_state: Default::default(),
-        view: default_view
-            .as_deref()
-            .and_then(ViewMode::parse)
-            .unwrap_or(ViewMode::Normal),
+        table_offset: 0,
+        usage: actions::load_usage(),
+        regions: Vec::new(),
+        hover: None,
+        help_sel: 0,
+        context_menu: None,
+        show_details: false,
+        detail_scroll: 0,
+        modal_area: Default::default(),
+        actions_scroll: 0,
+        hosts_state: Default::default(),
+        host_filter: None,
+        hosts_area: ratatui::layout::Rect::default(),
+        icons: cfg.icons,
+        inspect_overlay: false,
         log_level: default_level
             .as_deref()
             .and_then(parse_level)
             .unwrap_or(Level::Info),
         log_scroll: 0,
         confirm_drop: None,
-        rev_input: None,
+        add_modal: None,
         confirm_stop: None,
         flash: None,
         log_height_override: None,
@@ -85,8 +92,6 @@ pub fn run(
         ssh_hosts: crate::sshconfig::parse(),
         term_height: 0,
         term_width: 0,
-        compact_cols: 0,
-        compact_col_w: 0,
         pending: std::collections::BTreeSet::new(),
         pending_master: std::collections::BTreeSet::new(),
         mouse: None,
@@ -163,7 +168,23 @@ pub fn run(
             dirty = true;
             while event::poll(Duration::from_millis(0)).unwrap_or(false) {
                 match event::read() {
-                    Ok(TermEvent::Mouse(m)) => input::handle_mouse(&mut app, m),
+                    Ok(TermEvent::Mouse(m)) => match input::handle_mouse(&mut app, m) {
+                        Some(input::MouseOutcome::Action(id)) => {
+                            if input::execute_palette(&mut app, &mut tx, &mut spawn_host, id) {
+                                break 'ui;
+                            }
+                        }
+                        Some(input::MouseOutcome::Key(code)) => {
+                            let key = crossterm::event::KeyEvent::new(
+                                code,
+                                crossterm::event::KeyModifiers::NONE,
+                            );
+                            if input::handle_key(&mut app, key, &mut tx, &mut spawn_host) {
+                                break 'ui;
+                            }
+                        }
+                        None => {}
+                    },
                     Ok(TermEvent::Key(key))
                         if input::handle_key(&mut app, key, &mut tx, &mut spawn_host) =>
                     {

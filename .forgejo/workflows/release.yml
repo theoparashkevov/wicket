@@ -1,7 +1,14 @@
-# Builds and publishes release binaries when a v* tag is pushed.
-# Requires a Forgejo Actions runner on the instance and a GITEA_TOKEN secret
-# with release-write permission. The local `scripts/release.sh` path works
-# without any of this and is the primary release mechanism.
+# Release: build and publish v* tags to Forgejo releases.
+#
+# Primary release path is the local `scripts/release.sh` (it also merges
+# development -> main, bumps Cargo.toml, tags, builds, tests and publishes
+# via `tea`). This workflow is a secondary Forgejo Actions job that builds
+# and publishes the same artifact when a tag matching `v*` is pushed,
+# publishing only if GITEA_TOKEN is configured.
+#
+# Required runner: Forgejo Actions with Rust available (or `rustup` pre-installed).
+# Required secret: GITEA_TOKEN (release-write scope).
+# Required variable: GITEA_SERVER_URL (e.g. http://forgejo.internal.binary-rise/).
 name: release
 
 on:
@@ -10,36 +17,82 @@ on:
       - "v*"
 
 jobs:
-  build:
+  build-and-publish:
+    name: "build & publish"
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Cache cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+
+      - name: Verify the binary runs (smoke test)
+        run: cargo run --release -- --version
 
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package
+      - name: Package artifact
         run: |
           name="wicket-${{ github.ref_name }}-linux-x86_64"
           cp target/release/wicket "target/release/$name"
           strip "target/release/$name" || true
-          tar -C target/release -czf "$name.tar.gz" "$name"
+          tar -C target/release -czf "target/release/${name}.tar.gz" "$name"
+          rm -f "target/release/$name"
+          sha256sum "target/release/${name}.tar.gz" | cut -d' ' -f1 > "target/release/${name}.sha256"
 
-      - name: Create release with assets
+      - name: Publish release (if GITEA_TOKEN is configured)
+        if: env.GITEA_TOKEN != ''
         env:
           GITEA_SERVER_URL: ${{ vars.GITEA_SERVER_URL }}
           GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
         run: |
-          name="wicket-${{ github.ref_name }}-linux-x86_64.tar.gz"
+          set -euo pipefail
+          if [ -z "$GITEA_SERVER_URL" ]; then
+            echo "error: GITEA_SERVER_URL variable is required to publish via Actions" >&2
+            exit 1
+          fi
+
           tag="${{ github.ref_name }}"
-          notes="Release $tag (built by Forgejo Actions)."
-          curl -sf -X POST "$GITEA_SERVER_URL/api/v1/repos/${{ github.repository }}/releases" \
-            -H "Authorization: token $GITEA_TOKEN" \
-            -H "Content-Type: application/json" \
-            -d "{\"tag_name\": \"$tag\", \"title\": \"wicket $tag\", \"body\": \"$notes\"}"
+          archive="wicket-${tag}-linux-x86_64.tar.gz"
+          sha="target/release/${archive}.sha256"
+
+          # Create release if it does not exist yet (idempotent)
           release_id=$(curl -sf "$GITEA_SERVER_URL/api/v1/repos/${{ github.repository }}/releases/tags/$tag" \
-            -H "Authorization: token $GITEA_TOKEN" | jq -r .id)
-          curl -sf -X POST "$GITEA_SERVER_URL/api/v1/repos/${{ github.repository }}/releases/$release_id/assets?name=$name" \
-            -H "Authorization: token $GITEA_TOKEN" \
-            -H "Content-Type: application/gzip" \
-            --data-binary "@$name"
+            -H "Authorization: token $GITEA_TOKEN" | jq -r '.id // empty')
+          if [ -z "$release_id" ]; then
+            release_id=$(curl -sf -X POST "$GITEA_SERVER_URL/api/v1/repos/${{ github.repository }}/releases" \
+              -H "Authorization: token $GITEA_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d "{\"tag_name\":\"$tag\",\"title\":\"wicket $tag\",\"body\":\"Release $tag (built by Forgejo Actions).\"}" \
+              | jq -r .id)
+          fi
+
+          # Upload assets
+          for asset in "$archive" "${archive}.sha256"; do
+            curl -sf -X POST "$GITEA_SERVER_URL/api/v1/repos/${{ github.repository }}/releases/$release_id/assets?name=$asset" \
+              -H "Authorization: token $GITEA_TOKEN" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@target/release/$asset"
+          done
+
+      - name: Attach release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wicket-release-${{ github.ref_name }}
+          path: target/release/*.tar.gz target/release/*.sha256
