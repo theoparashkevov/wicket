@@ -14,9 +14,11 @@ use std::process::Command;
 /// One forward entry as reported by `ssh -O forward`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedForward {
-    /// true for `-R` (remote) forwards, false for `-L`
+    /// true for `-R` (remote) forwards, false for `-L`/`-D`
     pub reverse: bool,
-    /// full spec usable with `ssh -O cancel -L/-R`
+    /// true for `-D` (dynamic SOCKS) forwards
+    pub dynamic: bool,
+    /// full spec usable with `ssh -O cancel -L/-R/-D`
     pub spec: String,
     /// bind address of the listening side ("" when not shown)
     pub bind: String,
@@ -34,18 +36,21 @@ pub fn parse_forward_listing(out: &str) -> Vec<ListedForward> {
     let mut out_list = Vec::new();
     for line in out.lines() {
         let line = line.trim();
-        let (reverse, rest) = match line.strip_prefix("-R ") {
-            Some(r) => (true, r),
+        let (reverse, dynamic, rest) = match line.strip_prefix("-R ") {
+            Some(r) => (true, false, r),
             None => match line.strip_prefix("-L ") {
-                Some(r) => (false, r),
-                None => continue,
+                Some(r) => (false, false, r),
+                None => match line.strip_prefix("-D ") {
+                    Some(r) => (false, true, r),
+                    None => continue,
+                },
             },
         };
-        let Some((left, right)) = rest.split_once(" -> ") else {
-            continue;
+        let (left, right) = match rest.split_once(" -> ") {
+            Some((l, r)) => (l.trim(), r.trim()),
+            None if dynamic => (rest.trim(), ""),
+            None => continue,
         };
-        let left = left.trim();
-        let right = right.trim();
         let (bind, port) = match left.rsplit_once(':') {
             Some((b, p)) => (b.to_string(), p),
             None => (String::new(), left),
@@ -55,7 +60,12 @@ pub fn parse_forward_listing(out: &str) -> Vec<ListedForward> {
         };
         out_list.push(ListedForward {
             reverse,
-            spec: format!("{left}:{right}"),
+            dynamic,
+            spec: if dynamic {
+                left.to_string()
+            } else {
+                format!("{left}:{right}")
+            },
             bind,
             port,
             target: right.to_string(),
@@ -138,27 +148,24 @@ impl Ssh {
         }
     }
 
-    /// Listening TCP sockets on the remote as `addr:port` strings.
-    pub fn remote_listeners(&self) -> Option<Vec<String>> {
+    /// Listening TCP sockets on the remote, with owning process when the
+    /// SSH user can see it (`ss -tlnHp`). The address strings keep the same
+    /// `addr:port` format the port parser already understands.
+    pub fn remote_listeners(&self) -> Option<Vec<crate::process::Listener>> {
         let out = self.run(&[
             "-o".into(),
             "BatchMode=yes".into(),
             "-o".into(),
             "ConnectTimeout=5".into(),
             self.host.clone(),
-            "ss -tlnH | awk '{print $4}'".into(),
+            "ss -tlnHp".into(),
         ])?;
         if !out.status.success() {
             return None;
         }
-        Some(
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(|l| l.to_string())
-                .collect(),
-        )
+        Some(crate::process::parse_ss_listeners(
+            &String::from_utf8_lossy(&out.stdout),
+        ))
     }
 
     /// All forwards registered on the master (`ssh -O forward`).
@@ -220,6 +227,33 @@ impl Ssh {
             "-O".into(),
             "cancel".into(),
             "-R".into(),
+            spec.to_string(),
+            self.host.clone(),
+        ])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    }
+
+    /// Add a dynamic (-D) SOCKS5 forward on the master.
+    pub fn add_dynamic_forward(&self, spec: &str) -> Result<(), String> {
+        match self.run(&[
+            "-O".into(),
+            "forward".into(),
+            "-D".into(),
+            spec.to_string(),
+            self.host.clone(),
+        ]) {
+            Some(o) if o.status.success() => Ok(()),
+            Some(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+            None => Err("failed to spawn ssh".into()),
+        }
+    }
+
+    pub fn cancel_dynamic_forward(&self, spec: &str) -> bool {
+        self.run(&[
+            "-O".into(),
+            "cancel".into(),
+            "-D".into(),
             spec.to_string(),
             self.host.clone(),
         ])
@@ -434,6 +468,17 @@ mod tests {
         assert_eq!(list[0].bind, "");
         assert_eq!(list[0].port, 9090);
         assert_eq!(list[0].spec, "9090:localhost:9090");
+    }
+
+    #[test]
+    fn parses_dynamic_forward_listing() {
+        let list = parse_forward_listing("-D 127.0.0.1:1080\n");
+        assert_eq!(list.len(), 1);
+        assert!(list[0].dynamic);
+        assert!(!list[0].reverse);
+        assert_eq!(list[0].bind, "127.0.0.1");
+        assert_eq!(list[0].port, 1080);
+        assert_eq!(list[0].spec, "127.0.0.1:1080");
     }
 
     #[test]

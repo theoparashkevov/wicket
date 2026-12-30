@@ -68,7 +68,9 @@ dev-teo.bind = "0.0.0.0"        # local bind address for forwards
 dev-teo.map = "8080=80"         # local=remote port pairs
 dev-teo.remote = "9090=3000"    # reverse: expose remote 9090 → local 3000 (-R);
                                 # also manageable live in the TUI (R adds, d drops)
-view = "normal"    # compact | normal | detailed
+dev-teo.dynamic = "1080"        # dynamic SOCKS5 proxy (-D) on local :1080;
+                                # also addable live from the TUI (D adds, d drops)
+icons = false      # Nerd Font icons for process names (default: plain text)
 log_level = "info" # debug | info | warn
 include = [3000, 8080]  # if set, forward ONLY these ports
 exclude = [5432]        # otherwise forward all except these (and sshd :22)
@@ -96,6 +98,10 @@ apply without a restart. Changing `host`/`hosts`/`import` still needs one.
 | `↑`/`↓`/`jk` | select forward         |
 | `d`      | drop selected forward      |
 | `R`      | add a reverse forward (`remote=local`) on the selected host |
+| `D`      | add a dynamic SOCKS5 proxy (`[bind:]port`) on the selected host |
+| `I`      | toggle Nerd Font process icons |
+| `i`      | toggle the inspector on narrow terminals |
+| `Tab`    | cycle focus: hosts → forwards → log (host rail on wide screens) |
 | `a`      | retry a port-conflicted forward on a free local port |
 | `o`      | open selected forward in browser |
 | `m`      | restart master + re-forward|
@@ -119,6 +125,9 @@ apply without a restart. Changing `host`/`hosts`/`import` still needs one.
 2. Poll remote listening sockets (`ss -tlnH`).
 3. Diff against registry; `ssh -O forward` for new ports, `-O cancel` for gone ones.
 4. Repeat; survive death of terminals, TUI, and network.
+5. Each row also shows the remote process listening on the port (via
+   `ss -tlnHp`, when your SSH user can see it) and local clients currently
+   using the tunnel. Processes owned by other users show as unknown.
 
 ## Headless / systemd
 
@@ -135,3 +144,5 @@ stop via ControlPersist.
 - [x] Config file (~/.config/wicket.toml): per-host poll interval, skip/allow lists
 - [x] Throughput counters per forward (like tunnel9) — `ss -tni` byte counters, rates + history sparklines in detailed view
 - [x] Pinned forwards (`forward_always`) — keep local listeners up before the remote app starts
+- [x] Dashboard UI with host rail, port table, inspector, and process attribution
+- [x] Dynamic forwarding (`-D` SOCKS5) on demand and via config
