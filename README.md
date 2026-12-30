@@ -97,8 +97,9 @@ apply without a restart. Changing `host`/`hosts`/`import` still needs one.
 | `q`      | quit (forwards survive)    |
 | `↑`/`↓`/`jk` | select forward         |
 | `d`      | drop selected forward      |
-| `R`      | add a reverse forward (`remote=local`) on the selected host |
-| `D`      | add a dynamic SOCKS5 proxy (`[bind:]port`) on the selected host |
+| `A`      | add a local forward (`-L`) from a dialog on the selected host |
+| `R`      | add a reverse forward (`remote=local`) from a dialog on the selected host |
+| `D`      | add a dynamic SOCKS5 proxy (`-D`) from a dialog on the selected host |
 | `I`      | toggle Nerd Font process icons |
 | `i`      | toggle the inspector on narrow terminals |
 | `Tab`    | cycle focus: hosts → forwards → log (host rail on wide screens) |
@@ -106,6 +107,15 @@ apply without a restart. Changing `host`/`hosts`/`import` still needs one.
 | `o`      | open selected forward in browser |
 | `m`      | restart master + re-forward|
 | `p`      | pause / resume watching    |
+| `?`      | actions sheet (every action, ordered by context + usage) |
+| `Ctrl-K` | searchable command palette |
+| mouse    | click rows, host rail, action panels, footer suggestions and modal buttons; wheel scrolls the panel under the cursor |
+
+The footer shows host health and up to three clickable suggested actions.
+Suggestions are ranked by the current focus and by how often you use each
+action (counts are kept best-effort in `<state dir>/wicket/actions`). The
+right-hand Actions panel lists the current context's actions and is
+scrollable/clickable; `?` shows the full list.
 
 ## How it works
 

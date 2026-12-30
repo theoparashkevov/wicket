@@ -4,6 +4,7 @@
 //! `input` (keyboard/mouse), `render` (all drawing). This file owns the
 //! terminal lifecycle and the main UI loop only.
 
+mod actions;
 mod app;
 mod input;
 mod render;
@@ -56,19 +57,25 @@ pub fn run(
         polls: BTreeMap::new(),
         log: Vec::new(),
         list_state: Default::default(),
+        table_offset: 0,
+        usage: actions::load_usage(),
+        regions: Vec::new(),
+        hover: None,
+        help_sel: 0,
+        modal_area: Default::default(),
+        actions_scroll: 0,
         hosts_state: Default::default(),
         host_filter: None,
         hosts_area: ratatui::layout::Rect::default(),
         icons: cfg.icons,
         inspect_overlay: false,
-        dyn_input: None,
         log_level: default_level
             .as_deref()
             .and_then(parse_level)
             .unwrap_or(Level::Info),
         log_scroll: 0,
         confirm_drop: None,
-        rev_input: None,
+        add_modal: None,
         confirm_stop: None,
         flash: None,
         log_height_override: None,
@@ -158,7 +165,23 @@ pub fn run(
             dirty = true;
             while event::poll(Duration::from_millis(0)).unwrap_or(false) {
                 match event::read() {
-                    Ok(TermEvent::Mouse(m)) => input::handle_mouse(&mut app, m),
+                    Ok(TermEvent::Mouse(m)) => match input::handle_mouse(&mut app, m) {
+                        Some(input::MouseOutcome::Action(id)) => {
+                            if input::execute_palette(&mut app, &mut tx, &mut spawn_host, id) {
+                                break 'ui;
+                            }
+                        }
+                        Some(input::MouseOutcome::Key(code)) => {
+                            let key = crossterm::event::KeyEvent::new(
+                                code,
+                                crossterm::event::KeyModifiers::NONE,
+                            );
+                            if input::handle_key(&mut app, key, &mut tx, &mut spawn_host) {
+                                break 'ui;
+                            }
+                        }
+                        None => {}
+                    },
                     Ok(TermEvent::Key(key))
                         if input::handle_key(&mut app, key, &mut tx, &mut spawn_host) =>
                     {

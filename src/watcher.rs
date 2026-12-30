@@ -37,6 +37,8 @@ pub struct Forward {
     pub reverse: bool,
     /// `-D` SOCKS forward (addressed by its local port only)
     pub dynamic: bool,
+    /// manually added `-L` forward (not culled by listener discovery)
+    pub manual: bool,
     /// process listening on the target port, when the remote SSH user can
     /// see it (local forwards only)
     pub remote_proc: Option<crate::process::ProcInfo>,
@@ -209,6 +211,8 @@ pub enum Command {
     DropReverse(String, u16),
     /// add a dynamic (-D) SOCKS forward on `[bind:]local-port`
     AddDynamic(String, String),
+    /// add a manual (-L) forward: `[bind:]local:remote-host:remote-port`
+    AddLocal(String, String),
     /// drop a dynamic forward by its local port
     DropDynamic(String, u16),
     /// stop watching the host: the watcher logs, optionally cancels its
@@ -241,6 +245,36 @@ pub fn parse_dynamic_spec(spec: &str) -> Option<(String, u16)> {
         return None;
     }
     Some((bind.to_string(), port))
+}
+
+/// Parse a manual -L spec: `[bind:]local:remote-host:remote-port`.
+pub fn parse_local_spec(spec: &str) -> Option<(String, u16, String, u16)> {
+    let spec = spec.trim();
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let (bind, rest) = if parts.len() == 3 {
+        ("127.0.0.1", &parts[..])
+    } else {
+        (parts[0].trim(), &parts[1..])
+    };
+    let local = rest.first()?.parse::<u16>().ok().filter(|p| *p > 0)?;
+    let rport = rest.last()?.parse::<u16>().ok().filter(|p| *p > 0)?;
+    let rhost = rest[1..rest.len() - 1].join(":");
+    if rhost.is_empty() {
+        return None;
+    }
+    Some((
+        if bind.is_empty() {
+            "127.0.0.1".into()
+        } else {
+            bind.to_string()
+        },
+        local,
+        rhost,
+        rport,
+    ))
 }
 
 fn is_port_conflict(stderr: &str) -> bool {
@@ -357,6 +391,7 @@ fn owned_reverse(remote_port: u16, local_port: u16, spec: String) -> Forward {
         last_error: None,
         reverse: true,
         dynamic: false,
+        manual: false,
         remote_proc: None,
         client_procs: Vec::new(),
         owned: true,
@@ -394,6 +429,8 @@ struct Loop {
     dynamic: BTreeMap<u16, Forward>,
     /// dynamic specs added interactively this session
     user_dynamic: Vec<String>,
+    /// manual -L specs added interactively this session
+    user_local: Vec<String>,
     /// config dynamic specs the user dropped this session
     dynamic_suppressed: std::collections::BTreeSet<String>,
     /// reverse forwards seen on the master, keyed by raw spec; read-only
@@ -433,6 +470,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
         registry: BTreeMap::new(),
         dynamic: BTreeMap::new(),
         user_dynamic: Vec::new(),
+        user_local: Vec::new(),
         dynamic_suppressed: std::collections::BTreeSet::new(),
         rev: BTreeMap::new(),
         rev_owned: BTreeMap::new(),
@@ -786,6 +824,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 candidates.sort_unstable();
                 candidates.dedup();
                 gone.retain(|p| !settings.forward_always.contains(p));
+                gone.retain(|p| !lp.registry.get(p).is_some_and(|f| f.manual));
                 let mut changed = false;
 
                 for p in candidates {
@@ -812,6 +851,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         last_error: prev.and_then(|f| f.last_error),
                         reverse: false,
                         dynamic: false,
+                        manual: false,
                         remote_proc: None,
                         client_procs: Vec::new(),
                         owned: true,
@@ -1053,6 +1093,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             last_error: None,
                             reverse: true,
                             dynamic: false,
+                            manual: false,
                             remote_proc: None,
                             client_procs: Vec::new(),
                             owned: false,
@@ -1156,6 +1197,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 last_error: None,
                 reverse: false,
                 dynamic: true,
+                manual: false,
                 remote_proc: None,
                 client_procs: Vec::new(),
                 owned: true,
@@ -1214,6 +1256,93 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                     snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
                 ));
             }
+        }
+
+        // --- manual -L forwards added this session ---
+        for spec in lp.user_local.clone() {
+            let Some((bind, local, _rhost, rport)) = parse_local_spec(&spec) else {
+                continue;
+            };
+            if let Some(existing) = lp.registry.get_mut(&local) {
+                if !existing.manual {
+                    continue;
+                }
+                if existing.error.is_some()
+                    && !existing.conflict
+                    && existing.error_since.unwrap_or(existing.since).elapsed() >= RETRY_AFTER
+                {
+                    existing.attempts += 1;
+                    match ssh.add_forward(&existing.spec()) {
+                        Ok(()) => {
+                            existing.error = None;
+                            existing.error_since = None;
+                            let _ = tx.send(Event::Log(
+                                host.clone(),
+                                Level::Info,
+                                format!("manual forward :{local} recovered"),
+                            ));
+                            let _ = tx.send(Event::Snapshot(
+                                host.clone(),
+                                snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
+                            ));
+                        }
+                        Err(e) => {
+                            existing.conflict = is_port_conflict(&e);
+                            existing.error = Some(e);
+                            existing.error_since = Some(Instant::now());
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut fwd = Forward {
+                port: local,
+                remote: rport,
+                bind: bind.clone(),
+                since: Instant::now(),
+                error: None,
+                conflict: false,
+                alt_local: None,
+                attempts: 1,
+                error_since: None,
+                last_error: None,
+                reverse: false,
+                dynamic: false,
+                manual: true,
+                remote_proc: None,
+                client_procs: Vec::new(),
+                owned: true,
+                raw_spec: None,
+                conns: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                rate_sent: None,
+                rate_received: None,
+            };
+            match ssh.add_forward(&fwd.spec()) {
+                Ok(()) => {
+                    let _ = tx.send(Event::Log(
+                        host.clone(),
+                        Level::Info,
+                        format!("forwarded   :{local}   (manual -L {spec})"),
+                    ));
+                }
+                Err(e) => {
+                    fwd.conflict = is_port_conflict(&e);
+                    fwd.error = Some(e.clone());
+                    fwd.error_since = Some(Instant::now());
+                    let _ = tx.send(Event::Log(
+                        host.clone(),
+                        Level::Warn,
+                        format!("manual forward :{local} failed: {e}"),
+                    ));
+                }
+            }
+            lp.registry.insert(local, fwd);
+            let _ = tx.send(Event::Snapshot(
+                host.clone(),
+                snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
+            ));
         }
 
         // --- connection counts per local forward (throttled: every 5s) ---
@@ -1309,6 +1438,34 @@ fn process_command(
 ) -> bool {
     let host = &ssh.host;
     match cmd {
+        Command::AddLocal(target, spec) => {
+            if target != *host {
+                return false;
+            }
+            let Some((bind, local, rhost, rport)) = parse_local_spec(&spec) else {
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Warn,
+                    format!("add forward: invalid spec `{spec}` (expected [bind:]local:host:port)"),
+                ));
+                return false;
+            };
+            let normalized = format!("{bind}:{local}:{rhost}:{rport}");
+            if lp.user_local.contains(&normalized) {
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Warn,
+                    format!("forward :{local} already active"),
+                ));
+            } else {
+                lp.user_local.push(normalized);
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    format!("forward :{local} requested"),
+                ));
+            }
+        }
         Command::AddDynamic(target, spec) => {
             if target != *host {
                 return false;
@@ -1644,6 +1801,10 @@ fn process_command(
                 .get(&port)
                 .and_then(|f| f.error.as_ref())
                 .is_some();
+            if lp.registry.get(&port).is_some_and(|f| f.manual) {
+                lp.user_local
+                    .retain(|s| parse_local_spec(s).is_none_or(|(_, l, _, _)| l != port));
+            }
             let spec = lp.registry.get(&port).map(|f| f.spec());
             let cancelled = spec
                 .as_deref()
@@ -2166,6 +2327,7 @@ exit 0
             registry: BTreeMap::new(),
             dynamic: BTreeMap::new(),
             user_dynamic: Vec::new(),
+            user_local: Vec::new(),
             dynamic_suppressed: std::collections::BTreeSet::new(),
             rev: BTreeMap::new(),
             rev_owned: BTreeMap::new(),
@@ -2190,6 +2352,7 @@ exit 0
                 last_error: None,
                 reverse: false,
                 dynamic: false,
+                manual: false,
                 remote_proc: None,
                 client_procs: Vec::new(),
                 owned: true,
@@ -2260,6 +2423,7 @@ exit 0
             registry: BTreeMap::new(),
             dynamic: BTreeMap::new(),
             user_dynamic: Vec::new(),
+            user_local: Vec::new(),
             dynamic_suppressed: std::collections::BTreeSet::new(),
             rev: BTreeMap::new(),
             rev_owned: BTreeMap::new(),
@@ -2317,6 +2481,7 @@ exit 0
             registry: BTreeMap::new(),
             dynamic: BTreeMap::new(),
             user_dynamic: Vec::new(),
+            user_local: Vec::new(),
             dynamic_suppressed: std::collections::BTreeSet::new(),
             rev: BTreeMap::new(),
             rev_owned: BTreeMap::new(),
@@ -2567,6 +2732,7 @@ exit 0
             last_error: None,
             reverse: false,
             dynamic: false,
+            manual: false,
             remote_proc: None,
             client_procs: Vec::new(),
             owned: true,
@@ -2594,6 +2760,109 @@ exit 0
         assert_eq!(parse_dynamic_spec("0"), None);
         assert_eq!(parse_dynamic_spec("nope"), None);
         assert_eq!(parse_dynamic_spec(""), None);
+    }
+
+    #[test]
+    fn local_spec_parses_and_drops_session_state() {
+        assert_eq!(
+            parse_local_spec("9000:127.0.0.1:8080"),
+            Some(("127.0.0.1".into(), 9000, "127.0.0.1".into(), 8080))
+        );
+        assert_eq!(
+            parse_local_spec("0.0.0.0:9000:10.0.0.5:80"),
+            Some(("0.0.0.0".into(), 9000, "10.0.0.5".into(), 80))
+        );
+        assert_eq!(parse_local_spec("nope:1:2"), None);
+        assert_eq!(parse_local_spec("0:1:2"), None);
+        use std::sync::mpsc::channel;
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wicket-fakessh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("ssh");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var("PATH").unwrap();
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
+        let ssh = crate::ssh::Ssh {
+            host: "host-a".into(),
+        };
+        let mut settings = Settings {
+            poll: Duration::from_millis(50),
+            opts: FwdOptions::default(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            forward_always: Vec::new(),
+            remote: Vec::new(),
+            dynamic: Vec::new(),
+            notify: false,
+            cli_poll: None,
+        };
+        let (tx, _rx) = channel::<Event>();
+        let mut lp = Loop {
+            paused: false,
+            registry: BTreeMap::new(),
+            dynamic: BTreeMap::new(),
+            user_dynamic: Vec::new(),
+            user_local: Vec::new(),
+            dynamic_suppressed: std::collections::BTreeSet::new(),
+            rev: BTreeMap::new(),
+            rev_owned: BTreeMap::new(),
+            user_remote: Vec::new(),
+            rev_suppressed: std::collections::BTreeSet::new(),
+            master_failures: 0,
+            next_master_attempt: None,
+            last_throughput: None,
+        };
+        process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::AddLocal("host-a".into(), "9000:127.0.0.1:8080".into()),
+        );
+        assert_eq!(
+            lp.user_local,
+            vec!["127.0.0.1:9000:127.0.0.1:8080".to_string()]
+        );
+        let mut fwd = Forward {
+            port: 9000,
+            remote: 8080,
+            bind: "127.0.0.1".into(),
+            since: Instant::now(),
+            error: None,
+            conflict: false,
+            alt_local: None,
+            attempts: 1,
+            error_since: None,
+            last_error: None,
+            reverse: false,
+            dynamic: false,
+            manual: true,
+            remote_proc: None,
+            client_procs: Vec::new(),
+            owned: true,
+            raw_spec: None,
+            conns: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+            rate_sent: None,
+            rate_received: None,
+        };
+        fwd.manual = true;
+        lp.registry.insert(9000, fwd);
+        process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::Drop("host-a".into(), 9000),
+        );
+        assert!(lp.registry.is_empty());
+        assert!(lp.user_local.is_empty());
     }
 
     #[test]
@@ -2632,6 +2901,7 @@ exit 0
             registry: BTreeMap::new(),
             dynamic: BTreeMap::new(),
             user_dynamic: Vec::new(),
+            user_local: Vec::new(),
             dynamic_suppressed: std::collections::BTreeSet::new(),
             rev: BTreeMap::new(),
             rev_owned: BTreeMap::new(),
@@ -2654,6 +2924,7 @@ exit 0
             last_error: None,
             reverse: false,
             dynamic: true,
+            manual: false,
             remote_proc: None,
             client_procs: Vec::new(),
             owned: true,
