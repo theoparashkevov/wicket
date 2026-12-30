@@ -13,9 +13,11 @@ binary, and repo directory are all named `wicket`.
   over the OpenSSH CLI; transport must stay OpenSSH (ControlMaster etc.).
   Spawns every ssh with `SSH_ASKPASS=<wicket itself>` +
   `SSH_ASKPASS_REQUIRE=force` when the askpass socket env is set.
-- `src/process.rs` — process attribution and icons: parses `ss -tlnHp` /
-  `ss -tnpH` / `lsof` into remote-listener and local-client process names,
-  and maps common runtimes to Nerd Font glyphs (opt-in via `icons`).
+- `src/process.rs` — process attribution and icons: parses the combined
+  remote scan (`ss -tlnHp` + per-pid `/proc` records) and local
+  `ss -tnpH`/`lsof` + `/proc`/`ps` details into `ProcInfo`/`ProcDetails`
+  (user, ppid, exe, cwd, argv, start, cgroup), and maps common runtimes to
+  Nerd Font glyphs (on by default; `icons = false` opts out).
 - `src/clipboard.rs` — the clipboard helper (`copy_to_clipboard`); spawns
   `wl-copy`/`xclip`/`pbcopy`. Nothing to do with SSH — it lives apart from
   `ssh.rs` for that reason.

@@ -151,19 +151,19 @@ impl Ssh {
     /// Listening TCP sockets on the remote, with owning process when the
     /// SSH user can see it (`ss -tlnHp`). The address strings keep the same
     /// `addr:port` format the port parser already understands.
-    pub fn remote_listeners(&self) -> Option<Vec<crate::process::Listener>> {
+    pub fn remote_listeners(&self) -> Option<crate::process::ListenerScan> {
         let out = self.run(&[
             "-o".into(),
             "BatchMode=yes".into(),
             "-o".into(),
             "ConnectTimeout=5".into(),
             self.host.clone(),
-            "ss -tlnHp".into(),
+            crate::process::REMOTE_SCAN_CMD.into(),
         ])?;
         if !out.status.success() {
             return None;
         }
-        Some(crate::process::parse_ss_listeners(
+        Some(crate::process::parse_listener_scan(
             &String::from_utf8_lossy(&out.stdout),
         ))
     }

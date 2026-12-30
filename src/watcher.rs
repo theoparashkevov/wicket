@@ -44,6 +44,9 @@ pub struct Forward {
     pub remote_proc: Option<crate::process::ProcInfo>,
     /// local processes with established connections through this forward
     pub client_procs: Vec<crate::process::ProcInfo>,
+    /// details for the remote listener / local clients, index-aligned
+    pub remote_details: Option<crate::process::ProcDetails>,
+    pub client_details: Vec<crate::process::ProcDetails>,
     /// wicket manages this forward's lifecycle; false only for external
     /// `-R` forwards seen on the master, which are display-only
     pub owned: bool,
@@ -394,6 +397,8 @@ fn owned_reverse(remote_port: u16, local_port: u16, spec: String) -> Forward {
         manual: false,
         remote_proc: None,
         client_procs: Vec::new(),
+        remote_details: None,
+        client_details: Vec::new(),
         owned: true,
         raw_spec: Some(spec),
         conns: None,
@@ -778,13 +783,16 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
 
         // --- settings.poll listeners, diff, act ---
         match ssh.remote_listeners() {
-            Some(listeners) => {
+            Some(scan) => {
+                let listeners = scan.listeners;
                 last_poll_error = None;
                 // health is Up only when the settings.poll succeeds; a healthy master
                 // with a failing settings.poll is Degraded (set in the None arm)
                 let _ = tx.send(Event::Master(host.clone(), Health::Up));
                 let socks: Vec<String> = listeners.iter().map(|l| l.addr_port.clone()).collect();
                 let mut listener_procs: BTreeMap<u16, crate::process::ProcInfo> = BTreeMap::new();
+                let mut listener_details: BTreeMap<u16, crate::process::ProcDetails> =
+                    BTreeMap::new();
                 for l in &listeners {
                     if let Some(proc) = &l.proc {
                         if let Some(port) =
@@ -793,6 +801,9 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                                 .copied()
                         {
                             listener_procs.entry(port).or_insert_with(|| proc.clone());
+                            if let Some(detail) = proc.pid.and_then(|pid| scan.details.get(&pid)) {
+                                listener_details.insert(port, detail.clone());
+                            }
                         }
                     }
                 }
@@ -854,6 +865,8 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         manual: false,
                         remote_proc: None,
                         client_procs: Vec::new(),
+                        remote_details: None,
+                        client_details: Vec::new(),
                         owned: true,
                         raw_spec: None,
                         conns: None,
@@ -977,6 +990,11 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         fwd.remote_proc = want;
                         changed = true;
                     }
+                    let want = listener_details.get(&fwd.remote).cloned();
+                    if fwd.remote_details != want {
+                        fwd.remote_details = want;
+                        changed = true;
+                    }
                 }
                 if changed {
                     let _ = tx.send(Event::Snapshot(
@@ -1096,6 +1114,8 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             manual: false,
                             remote_proc: None,
                             client_procs: Vec::new(),
+                            remote_details: None,
+                            client_details: Vec::new(),
                             owned: false,
                             raw_spec: Some(l.spec),
                             conns: None,
@@ -1200,6 +1220,8 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 manual: false,
                 remote_proc: None,
                 client_procs: Vec::new(),
+                remote_details: None,
+                client_details: Vec::new(),
                 owned: true,
                 raw_spec: None,
                 conns: None,
@@ -1311,6 +1333,8 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 manual: true,
                 remote_proc: None,
                 client_procs: Vec::new(),
+                remote_details: None,
+                client_details: Vec::new(),
                 owned: true,
                 raw_spec: None,
                 conns: None,
@@ -1357,12 +1381,20 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         fwd.conns = Some(n);
                         changed = true;
                     }
-                    let want = procs
+                    let known = procs
                         .as_ref()
                         .and_then(|m| m.get(&fwd.local_port()).cloned())
                         .unwrap_or_default();
+                    let want: Vec<crate::process::ProcInfo> =
+                        known.iter().map(|k| k.info.clone()).collect();
+                    let want_details: Vec<crate::process::ProcDetails> =
+                        known.iter().map(|k| k.details.clone()).collect();
                     if fwd.client_procs != want {
                         fwd.client_procs = want;
+                        changed = true;
+                    }
+                    if fwd.client_details != want_details {
+                        fwd.client_details = want_details;
                         changed = true;
                     }
                 }
@@ -2355,6 +2387,8 @@ exit 0
                 manual: false,
                 remote_proc: None,
                 client_procs: Vec::new(),
+                remote_details: None,
+                client_details: Vec::new(),
                 owned: true,
                 conns: None,
                 bytes_sent: 0,
@@ -2735,6 +2769,8 @@ exit 0
             manual: false,
             remote_proc: None,
             client_procs: Vec::new(),
+            remote_details: None,
+            client_details: Vec::new(),
             owned: true,
             conns: None,
             bytes_sent: 0,
@@ -2844,6 +2880,8 @@ exit 0
             manual: true,
             remote_proc: None,
             client_procs: Vec::new(),
+            remote_details: None,
+            client_details: Vec::new(),
             owned: true,
             raw_spec: None,
             conns: None,
@@ -2927,6 +2965,8 @@ exit 0
             manual: false,
             remote_proc: None,
             client_procs: Vec::new(),
+            remote_details: None,
+            client_details: Vec::new(),
             owned: true,
             raw_spec: None,
             conns: None,
@@ -3073,7 +3113,8 @@ exit 0
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Event::Snapshot(_, fs)) => return fs,
                 Ok(_) => {}
-                Err(_) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         panic!("no snapshot within {wait:?}");

@@ -165,6 +165,41 @@ pub(super) enum Target {
     SettingsRow(usize),
     PaletteRow(usize),
     HelpRow(usize),
+    ContextRow(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ContextItem {
+    Details,
+    Copy,
+    Open,
+    Add(FwdKind),
+    Drop,
+    Disconnect,
+}
+
+impl ContextItem {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            ContextItem::Details => "Port details",
+            ContextItem::Copy => "Copy ssh command",
+            ContextItem::Open => "Open in browser",
+            ContextItem::Add(FwdKind::Local) => "Add local forward (-L)",
+            ContextItem::Add(FwdKind::Dynamic) => "Add SOCKS proxy (-D)",
+            ContextItem::Add(FwdKind::Reverse) => "Add reverse forward (-R)",
+            ContextItem::Drop => "Drop forward",
+            ContextItem::Disconnect => "Disconnect host",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ContextMenu {
+    pub host: String,
+    pub items: Vec<ContextItem>,
+    pub x: u16,
+    pub y: u16,
+    pub sel: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -209,6 +244,11 @@ pub(super) struct App {
     pub(super) hover: Option<Target>,
     /// selected row in the actions sheet (`?`)
     pub(super) help_sel: usize,
+    /// right-click context menu
+    pub(super) context_menu: Option<ContextMenu>,
+    /// full port-details modal (Enter on a forward)
+    pub(super) show_details: bool,
+    pub(super) detail_scroll: u16,
     /// geometry of the active modal dialog (click-outside cancels)
     pub(super) modal_area: Rect,
     /// scroll offset of the side actions panel
@@ -764,6 +804,9 @@ pub(super) fn test_app() -> App {
         regions: Vec::new(),
         hover: None,
         help_sel: 0,
+        context_menu: None,
+        show_details: false,
+        detail_scroll: 0,
         modal_area: Rect::default(),
         actions_scroll: 0,
         hosts_state: ListState::default(),
@@ -830,6 +873,8 @@ pub(super) fn test_entry(host: &str, port: u16) -> Entry {
             manual: false,
             remote_proc: None,
             client_procs: Vec::new(),
+            remote_details: None,
+            client_details: Vec::new(),
             owned: true,
             conns: None,
             bytes_sent: 0,

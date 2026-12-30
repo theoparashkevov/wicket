@@ -70,7 +70,7 @@ dev-teo.remote = "9090=3000"    # reverse: expose remote 9090 → local 3000 (-R
                                 # also manageable live in the TUI (R adds, d drops)
 dev-teo.dynamic = "1080"        # dynamic SOCKS5 proxy (-D) on local :1080;
                                 # also addable live from the TUI (D adds, d drops)
-icons = false      # Nerd Font icons for process names (default: plain text)
+icons = true       # Nerd Font icons for process names (default on; `false` = text)
 log_level = "info" # debug | info | warn
 include = [3000, 8080]  # if set, forward ONLY these ports
 exclude = [5432]        # otherwise forward all except these (and sshd :22)
@@ -102,6 +102,8 @@ apply without a restart. Changing `host`/`hosts`/`import` still needs one.
 | `D`      | add a dynamic SOCKS5 proxy (`-D`) from a dialog on the selected host |
 | `I`      | toggle Nerd Font process icons |
 | `i`      | toggle the inspector on narrow terminals |
+| `Enter`  | open the full port-details modal for the selected forward |
+| right-click | context menu on a forward or host (details, copy, add, drop, disconnect) |
 | `Tab`    | cycle focus: hosts → forwards → log (host rail on wide screens) |
 | `a`      | retry a port-conflicted forward on a free local port |
 | `o`      | open selected forward in browser |
@@ -137,7 +139,10 @@ scrollable/clickable; `?` shows the full list.
 4. Repeat; survive death of terminals, TUI, and network.
 5. Each row also shows the remote process listening on the port (via
    `ss -tlnHp`, when your SSH user can see it) and local clients currently
-   using the tunnel. Processes owned by other users show as unknown.
+   using the tunnel. `Enter` opens a port-details modal with the listener's
+   user, pid, ppid, executable, cwd, start time, container/cgroup hint and
+   full command line, plus each local client's command. Processes owned by
+   other users show name/pid only.
 
 ## Headless / systemd
 

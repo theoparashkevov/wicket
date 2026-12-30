@@ -4,7 +4,8 @@
 use super::actions::ACTIONS;
 use super::app::{
     effective_log_height, in_resize_grab_zone, palette_matches, set_log_height_at, AddForm, App,
-    FilterTarget, Focus, FwdKind, PaletteId, Target, MUTED, PALETTE_COMMANDS,
+    ContextItem, ContextMenu, FilterTarget, Focus, FwdKind, PaletteId, Target, MUTED,
+    PALETTE_COMMANDS,
 };
 use super::render::SETTINGS_ROWS;
 use crate::watcher::{Command, Level};
@@ -178,9 +179,25 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
         || app.show_settings
         || app.palette.is_some()
         || app.show_help
-        || app.show_log_detail;
+        || app.show_log_detail
+        || app.show_details
+        || app.context_menu.is_some();
 
     if modal {
+        if app.show_details
+            && matches!(
+                m.kind,
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+            )
+        {
+            let up = matches!(m.kind, MouseEventKind::ScrollUp);
+            app.detail_scroll = if up {
+                app.detail_scroll.saturating_sub(3)
+            } else {
+                app.detail_scroll.saturating_add(3)
+            };
+            return None;
+        }
         if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
             return None;
         }
@@ -199,6 +216,7 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                     return None;
                 }
                 Target::ModalButton(0) => return Some(MouseOutcome::Key(KeyCode::Esc)),
+                Target::ModalButton(2) => return Some(MouseOutcome::Key(KeyCode::Char('c'))),
                 Target::ModalButton(1) => {
                     let key = if app.confirm_drop.is_some() || app.confirm_stop.is_some() {
                         KeyCode::Char('y')
@@ -219,6 +237,12 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 }
                 Target::HelpRow(i) => {
                     app.help_sel = i;
+                    return Some(MouseOutcome::Key(KeyCode::Enter));
+                }
+                Target::ContextRow(i) => {
+                    if let Some(m) = app.context_menu.as_mut() {
+                        m.sel = i;
+                    }
                     return Some(MouseOutcome::Key(KeyCode::Enter));
                 }
                 _ => {}
@@ -278,6 +302,55 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 }
                 Some(Target::LogArea) => {
                     app.focus = Focus::Log;
+                }
+                _ => {}
+            }
+            None
+        }
+        MouseEventKind::Down(MouseButton::Right) => {
+            match under {
+                Some(Target::ForwardRow(idx)) => {
+                    let vis = app.visible();
+                    if let Some(&ei) = vis.get(idx) {
+                        app.list_state.select(Some(idx));
+                        let e = &app.entries[ei];
+                        let host = e.host.clone();
+                        let items = vec![
+                            ContextItem::Details,
+                            ContextItem::Copy,
+                            ContextItem::Open,
+                            ContextItem::Add(FwdKind::Dynamic),
+                            ContextItem::Add(FwdKind::Reverse),
+                            ContextItem::Add(FwdKind::Local),
+                            ContextItem::Drop,
+                            ContextItem::Disconnect,
+                        ];
+                        app.context_menu = Some(ContextMenu {
+                            host,
+                            items,
+                            x: m.column,
+                            y: m.row,
+                            sel: 0,
+                        });
+                    }
+                }
+                Some(Target::HostRail(i)) if i > 0 => {
+                    let hosts = app.hosts_list();
+                    if let Some(host) = hosts.get(i - 1).cloned() {
+                        let items = vec![
+                            ContextItem::Add(FwdKind::Dynamic),
+                            ContextItem::Add(FwdKind::Reverse),
+                            ContextItem::Add(FwdKind::Local),
+                            ContextItem::Disconnect,
+                        ];
+                        app.context_menu = Some(ContextMenu {
+                            host,
+                            items,
+                            x: m.column,
+                            y: m.row,
+                            sel: 0,
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -382,6 +455,8 @@ pub(super) fn handle_key(
         || app.show_log_detail
         || app.filter_input.is_some()
         || app.palette.is_some()
+        || app.context_menu.is_some()
+        || app.show_details
         || app.add_modal.is_some()
         || app.confirm_drop.is_some()
         || app.confirm_stop.is_some();
@@ -454,6 +529,69 @@ pub(super) fn handle_key(
         _ if app.show_log_detail => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
                 app.show_log_detail = false;
+            }
+        }
+        // full port-details modal: scroll, copy ssh command, close
+        _ if app.show_details => match key.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => app.show_details = false,
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.detail_scroll = app.detail_scroll.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.detail_scroll = app.detail_scroll.saturating_add(1);
+            }
+            KeyCode::PageUp => {
+                app.detail_scroll = app.detail_scroll.saturating_sub(8);
+            }
+            KeyCode::PageDown => {
+                app.detail_scroll = app.detail_scroll.saturating_add(8);
+            }
+            KeyCode::Char('c') | KeyCode::Char('y') => {
+                if let Some(e) = app.selected_entry() {
+                    let cmd = e.fwd.ssh_command(&e.host);
+                    match crate::clipboard::copy_to_clipboard(&cmd) {
+                        Ok(()) => app.log.push((
+                            Level::Info,
+                            super::app::fmt_time(),
+                            format!("copied to clipboard: {cmd}"),
+                        )),
+                        Err(err) => app.log.push((
+                            Level::Warn,
+                            super::app::fmt_time(),
+                            format!("clipboard: {err}"),
+                        )),
+                    }
+                }
+            }
+            _ => {}
+        },
+        // right-click context menu: navigate, Enter runs, Esc closes
+        _ if app.context_menu.is_some() => {
+            let n = app
+                .context_menu
+                .as_ref()
+                .map(|m| m.items.len())
+                .unwrap_or(0);
+            match key.code {
+                KeyCode::Esc => app.context_menu = None,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if let Some(m) = app.context_menu.as_mut() {
+                        m.sel = m.sel.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(m) = app.context_menu.as_mut() {
+                        m.sel = (m.sel + 1).min(n.saturating_sub(1));
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(m) = app.context_menu.take() {
+                        if let Some(item) = m.items.get(m.sel).copied() {
+                            return execute_context_item(app, m.host, item, tx);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         // filter prompt swallows keys until Enter/Esc — must come before
@@ -659,6 +797,14 @@ pub(super) fn handle_key(
         }
         KeyCode::Enter if app.focus == Focus::Log && app.log_cursor.is_some() => {
             app.show_log_detail = true;
+        }
+        KeyCode::Enter
+            if !app.show_hosts
+                && app.focus == Focus::Forwards
+                && app.selected_entry().is_some() =>
+        {
+            app.show_details = true;
+            app.detail_scroll = 0;
         }
         KeyCode::Char('[') => {
             let cur = effective_log_height(app);
@@ -922,6 +1068,49 @@ pub(super) fn handle_key(
 /// run a palette command by re-dispatching its key equivalent, so every
 /// guard, prompt and pending-state path behaves exactly like the keypress;
 /// returns true when the command was quit
+/// run a context-menu item; returns true if it was a quit action
+fn execute_context_item(
+    app: &mut App,
+    host: String,
+    item: ContextItem,
+    tx: &mut BTreeMap<String, Sender<Command>>,
+) -> bool {
+    match item {
+        ContextItem::Details => {
+            app.show_details = true;
+            app.detail_scroll = 0;
+        }
+        ContextItem::Copy => {
+            if let Some(e) = app.selected_entry() {
+                let cmd = e.fwd.ssh_command(&e.host);
+                let _ = crate::clipboard::copy_to_clipboard(&cmd);
+                app.log.push((
+                    Level::Info,
+                    super::app::fmt_time(),
+                    format!("copied to clipboard: {cmd}"),
+                ));
+            }
+        }
+        ContextItem::Open => {
+            if let Some(e) = app.selected_entry() {
+                let url = format!("http://localhost:{}", e.fwd.local_port());
+                let _ = open_in_browser(&url);
+            }
+        }
+        ContextItem::Add(kind) => {
+            app.host_filter = Some(host.clone());
+            app.add_modal = Some(AddForm::new(host, kind));
+        }
+        ContextItem::Drop => request_drop(app),
+        ContextItem::Disconnect => {
+            if tx.contains_key(&host) {
+                app.confirm_stop = Some(host);
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn execute_palette(
     app: &mut App,
     tx: &mut BTreeMap<String, Sender<Command>>,
@@ -2019,5 +2208,53 @@ mod tests {
             click(&mut app, 20),
             Some(MouseOutcome::Action(PaletteId::AddLocal))
         ));
+    }
+
+    #[test]
+    fn right_click_opens_context_menu_and_enter_runs_it() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 8080)];
+        app.list_state.select(Some(0));
+        app.regions = vec![Region {
+            rect: ratatui::layout::Rect::new(0, 2, 80, 1),
+            target: Target::ForwardRow(0),
+        }];
+        let outcome = handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: 5,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert!(outcome.is_none());
+        let menu = app.context_menu.clone().expect("menu opened");
+        assert_eq!(menu.host, "a");
+        assert!(menu.items.contains(&ContextItem::Details));
+        // Enter on the first item opens the details modal
+        key(&mut app, KeyCode::Enter);
+        assert!(app.context_menu.is_none());
+        assert!(app.show_details);
+        // Esc closes the details modal
+        key(&mut app, KeyCode::Esc);
+        assert!(!app.show_details);
+    }
+
+    #[test]
+    fn context_menu_add_item_opens_the_prefilled_modal() {
+        let mut app = test_app();
+        app.context_menu = Some(ContextMenu {
+            host: "a".into(),
+            items: vec![ContextItem::Add(FwdKind::Dynamic)],
+            x: 0,
+            y: 0,
+            sel: 0,
+        });
+        key(&mut app, KeyCode::Enter);
+        assert!(app.context_menu.is_none());
+        let form = app.add_modal.expect("add modal opened");
+        assert_eq!(form.host, "a");
+        assert_eq!(form.kind, FwdKind::Dynamic);
     }
 }
