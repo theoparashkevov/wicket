@@ -35,6 +35,13 @@ pub struct Forward {
     pub last_error: Option<Duration>,
     /// `-R` forward (wicket-owned or external, see `owned`)
     pub reverse: bool,
+    /// `-D` SOCKS forward (addressed by its local port only)
+    pub dynamic: bool,
+    /// process listening on the target port, when the remote SSH user can
+    /// see it (local forwards only)
+    pub remote_proc: Option<crate::process::ProcInfo>,
+    /// local processes with established connections through this forward
+    pub client_procs: Vec<crate::process::ProcInfo>,
     /// wicket manages this forward's lifecycle; false only for external
     /// `-R` forwards seen on the master, which are display-only
     pub owned: bool,
@@ -59,10 +66,12 @@ impl Forward {
         self.alt_local.unwrap_or(self.port)
     }
 
-    /// the `-L`/`-R` spec for ssh: `[bind:]local:remote-host:remote`
+    /// the `-L`/`-R`/`-D` spec for ssh: `[bind:]local:remote-host:remote`,
+    /// or `[bind:]local` for dynamic forwards
     pub fn spec(&self) -> String {
         match &self.raw_spec {
             Some(s) => s.clone(),
+            None if self.dynamic => format!("{}:{}", self.bind, self.local_port()),
             None => format!(
                 "{}:{}:127.0.0.1:{}",
                 self.bind,
@@ -70,6 +79,18 @@ impl Forward {
                 self.remote
             ),
         }
+    }
+
+    /// the ssh command a user would run to recreate this forward
+    pub fn ssh_command(&self, host: &str) -> String {
+        let flag = if self.reverse {
+            "-R"
+        } else if self.dynamic {
+            "-D"
+        } else {
+            "-L"
+        };
+        format!("ssh {flag} {} {host}", self.spec())
     }
 }
 
@@ -168,6 +189,7 @@ pub struct ConfigUpdate {
     pub view: Option<String>,
     pub log_level: Option<String>,
     pub notify: Option<bool>,
+    pub icons: Option<bool>,
     pub askpass_max: Option<u32>,
 }
 
@@ -185,6 +207,10 @@ pub enum Command {
     /// drop a wicket-owned reverse forward by its remote port; a
     /// config-owned pair is suppressed for the rest of the session
     DropReverse(String, u16),
+    /// add a dynamic (-D) SOCKS forward on `[bind:]local-port`
+    AddDynamic(String, String),
+    /// drop a dynamic forward by its local port
+    DropDynamic(String, u16),
     /// stop watching the host: the watcher logs, optionally cancels its
     /// -L forwards (bool), and exits; the master is left to ControlPersist
     Stop(String, bool),
@@ -197,6 +223,26 @@ pub enum Command {
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// does this ssh stderr mean the local port is already bound?
+/// Parse a dynamic-forward spec: `[bind:]port` (bare port binds 127.0.0.1).
+pub fn parse_dynamic_spec(spec: &str) -> Option<(String, u16)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let (bind, port) = match spec.rsplit_once(':') {
+        Some((b, p)) => {
+            let b = b.trim().trim_start_matches('[').trim_end_matches(']');
+            (if b.is_empty() { "127.0.0.1" } else { b }, p.trim())
+        }
+        None => ("127.0.0.1", spec),
+    };
+    let port = port.parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((bind.to_string(), port))
+}
+
 fn is_port_conflict(stderr: &str) -> bool {
     stderr.to_lowercase().contains("already in use")
 }
@@ -287,6 +333,8 @@ pub struct Settings {
     /// reverse forward allowlist: (remote_port, local_port) pairs to expose
     /// via -R on the remote host
     pub remote: Vec<(u16, u16)>,
+    /// dynamic SOCKS forward specs (`[bind:]port`) to start automatically
+    pub dynamic: Vec<String>,
     /// desktop notifications on forward add/drop
     pub notify: bool,
     // CLI --poll, if given; wins over any config reload
@@ -308,6 +356,9 @@ fn owned_reverse(remote_port: u16, local_port: u16, spec: String) -> Forward {
         error_since: None,
         last_error: None,
         reverse: true,
+        dynamic: false,
+        remote_proc: None,
+        client_procs: Vec::new(),
         owned: true,
         raw_spec: Some(spec),
         conns: None,
@@ -324,10 +375,12 @@ fn snapshot(
     registry: &BTreeMap<u16, Forward>,
     rev: &BTreeMap<String, Forward>,
     rev_owned: &BTreeMap<String, Forward>,
+    dynamic: &BTreeMap<u16, Forward>,
 ) -> Vec<Forward> {
     registry
         .values()
         .cloned()
+        .chain(dynamic.values().cloned())
         .chain(rev_owned.values().cloned())
         .chain(rev.values().cloned())
         .collect()
@@ -337,6 +390,12 @@ fn snapshot(
 struct Loop {
     paused: bool,
     registry: BTreeMap<u16, Forward>,
+    /// dynamic SOCKS forwards, keyed by local port
+    dynamic: BTreeMap<u16, Forward>,
+    /// dynamic specs added interactively this session
+    user_dynamic: Vec<String>,
+    /// config dynamic specs the user dropped this session
+    dynamic_suppressed: std::collections::BTreeSet<String>,
     /// reverse forwards seen on the master, keyed by raw spec; read-only
     rev: BTreeMap<String, Forward>,
     /// wicket-owned reverse forwards (config `remote` allowlist or
@@ -366,11 +425,15 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
     // the initial config value, so an unrelated file edit doesn't stomp a
     // runtime toggle made via the settings panel
     let mut last_notify = Some(settings.notify);
+    let mut last_icons = None::<bool>;
     let mut last_askpass_max = None::<u32>;
     let mut warned_restart_keys = false;
     let mut lp = Loop {
         paused: false,
         registry: BTreeMap::new(),
+        dynamic: BTreeMap::new(),
+        user_dynamic: Vec::new(),
+        dynamic_suppressed: std::collections::BTreeSet::new(),
         rev: BTreeMap::new(),
         rev_owned: BTreeMap::new(),
         user_remote: Vec::new(),
@@ -572,6 +635,21 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                     "config reloaded: reverse forward allowlist updated".into(),
                 ));
             }
+            let new_dynamic = cfg.host_dynamic.get(&host).cloned().unwrap_or_default();
+            if new_dynamic != settings.dynamic {
+                settings.dynamic = new_dynamic;
+                lp.dynamic_suppressed
+                    .retain(|d| settings.dynamic.contains(d));
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    "config reloaded: dynamic forward list updated".into(),
+                ));
+            }
+            if last_icons != Some(cfg.icons) {
+                last_icons = Some(cfg.icons);
+                update.icons = Some(cfg.icons);
+            }
             if last_notify != Some(cfg.notify) {
                 last_notify = Some(cfg.notify);
                 settings.notify = cfg.notify;
@@ -601,6 +679,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
             if update.view.is_some()
                 || update.log_level.is_some()
                 || update.notify.is_some()
+                || update.icons.is_some()
                 || update.askpass_max.is_some()
             {
                 let _ = tx.send(Event::Config(update));
@@ -624,9 +703,10 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
             lp.registry.clear();
             lp.rev.clear();
             lp.rev_owned.clear();
+            lp.dynamic.clear();
             let _ = tx.send(Event::Snapshot(
                 host.clone(),
-                snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
             ));
             if lp.master_failures == 0 {
                 let _ = tx.send(Event::Log(
@@ -660,11 +740,24 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
 
         // --- settings.poll listeners, diff, act ---
         match ssh.remote_listeners() {
-            Some(socks) => {
+            Some(listeners) => {
                 last_poll_error = None;
                 // health is Up only when the settings.poll succeeds; a healthy master
                 // with a failing settings.poll is Degraded (set in the None arm)
                 let _ = tx.send(Event::Master(host.clone(), Health::Up));
+                let socks: Vec<String> = listeners.iter().map(|l| l.addr_port.clone()).collect();
+                let mut listener_procs: BTreeMap<u16, crate::process::ProcInfo> = BTreeMap::new();
+                for l in &listeners {
+                    if let Some(proc) = &l.proc {
+                        if let Some(port) =
+                            parse_ports(std::slice::from_ref(&l.addr_port), &[], &[])
+                                .first()
+                                .copied()
+                        {
+                            listener_procs.entry(port).or_insert_with(|| proc.clone());
+                        }
+                    }
+                }
                 let ports = parse_ports(&socks, &settings.include, &settings.exclude);
                 let _ = tx.send(Event::Log(
                     host.clone(),
@@ -718,6 +811,9 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         error_since: None,
                         last_error: prev.and_then(|f| f.last_error),
                         reverse: false,
+                        dynamic: false,
+                        remote_proc: None,
+                        client_procs: Vec::new(),
                         owned: true,
                         raw_spec: None,
                         conns: None,
@@ -835,10 +931,17 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                     }
                 }
 
+                for fwd in lp.registry.values_mut() {
+                    let want = listener_procs.get(&fwd.remote).cloned();
+                    if fwd.remote_proc != want {
+                        fwd.remote_proc = want;
+                        changed = true;
+                    }
+                }
                 if changed {
                     let _ = tx.send(Event::Snapshot(
                         host.clone(),
-                        snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                        snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
                     ));
                 }
             }
@@ -885,7 +988,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         .insert(spec.clone(), owned_reverse(remote_port, local_port, spec));
                     let _ = tx.send(Event::Snapshot(
                         host.clone(),
-                        snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                        snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
                     ));
                 }
                 Err(e) => {
@@ -915,7 +1018,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 ));
                 let _ = tx.send(Event::Snapshot(
                     host.clone(),
-                    snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                    snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
                 ));
             }
         }
@@ -949,6 +1052,9 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             error_since: None,
                             last_error: None,
                             reverse: true,
+                            dynamic: false,
+                            remote_proc: None,
+                            client_procs: Vec::new(),
                             owned: false,
                             raw_spec: Some(l.spec),
                             conns: None,
@@ -985,7 +1091,127 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 lp.rev = observed;
                 let _ = tx.send(Event::Snapshot(
                     host.clone(),
-                    snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                    snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
+                ));
+            }
+        }
+
+        // --- wicket-owned dynamic SOCKS forwards ---
+        let dyn_desired: Vec<String> = settings
+            .dynamic
+            .iter()
+            .filter_map(|s| parse_dynamic_spec(s).map(|(b, p)| format!("{b}:{p}")))
+            .filter(|s| !lp.dynamic_suppressed.contains(s))
+            .chain(lp.user_dynamic.iter().cloned())
+            .fold(Vec::new(), |mut acc, s| {
+                if !acc.contains(&s) {
+                    acc.push(s);
+                }
+                acc
+            });
+        for spec in &dyn_desired {
+            let Some((bind, port)) = parse_dynamic_spec(spec) else {
+                continue;
+            };
+            if let Some(existing) = lp.dynamic.get_mut(&port) {
+                // retry failed dynamic forwards after the normal backoff
+                if existing.error.is_some()
+                    && !existing.conflict
+                    && existing.error_since.unwrap_or(existing.since).elapsed() >= RETRY_AFTER
+                {
+                    existing.attempts += 1;
+                    match ssh.add_dynamic_forward(&existing.spec()) {
+                        Ok(()) => {
+                            existing.error = None;
+                            existing.error_since = None;
+                            let _ = tx.send(Event::Log(
+                                host.clone(),
+                                Level::Info,
+                                format!("dynamic SOCKS :{port} recovered"),
+                            ));
+                            let _ = tx.send(Event::Snapshot(
+                                host.clone(),
+                                snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
+                            ));
+                        }
+                        Err(e) => {
+                            existing.conflict = is_port_conflict(&e);
+                            existing.error = Some(e);
+                            existing.error_since = Some(Instant::now());
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut fwd = Forward {
+                port,
+                remote: 0,
+                bind: bind.clone(),
+                since: Instant::now(),
+                error: None,
+                conflict: false,
+                alt_local: None,
+                attempts: 1,
+                error_since: None,
+                last_error: None,
+                reverse: false,
+                dynamic: true,
+                remote_proc: None,
+                client_procs: Vec::new(),
+                owned: true,
+                raw_spec: None,
+                conns: None,
+                bytes_sent: 0,
+                bytes_received: 0,
+                rate_sent: None,
+                rate_received: None,
+            };
+            match ssh.add_dynamic_forward(&fwd.spec()) {
+                Ok(()) => {
+                    let _ = tx.send(Event::Log(
+                        host.clone(),
+                        Level::Info,
+                        format!("dynamic SOCKS :{port}   (socks5h://{bind}:{port})"),
+                    ));
+                }
+                Err(e) => {
+                    fwd.conflict = is_port_conflict(&e);
+                    fwd.error = Some(e.clone());
+                    fwd.error_since = Some(Instant::now());
+                    let _ = tx.send(Event::Log(
+                        host.clone(),
+                        Level::Warn,
+                        format!("dynamic SOCKS :{port} failed: {e}"),
+                    ));
+                }
+            }
+            lp.dynamic.insert(port, fwd);
+            let _ = tx.send(Event::Snapshot(
+                host.clone(),
+                snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
+            ));
+        }
+        let stale_dyn: Vec<u16> = lp
+            .dynamic
+            .iter()
+            .filter(|(port, f)| {
+                !dyn_desired
+                    .iter()
+                    .any(|d| parse_dynamic_spec(d) == Some((f.bind.clone(), **port)))
+            })
+            .map(|(p, _)| *p)
+            .collect();
+        for port in stale_dyn {
+            if let Some(f) = lp.dynamic.remove(&port) {
+                let _ = ssh.cancel_dynamic_forward(&f.spec());
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    format!("dynamic SOCKS :{port} gone"),
+                ));
+                let _ = tx.send(Event::Snapshot(
+                    host.clone(),
+                    snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
                 ));
             }
         }
@@ -994,18 +1220,27 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
         if last_conn_poll.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
             last_conn_poll = Some(Instant::now());
             if let Some(counts) = crate::ssh::local_conn_counts() {
+                let procs = crate::process::local_client_procs();
                 let mut changed = false;
-                for fwd in lp.registry.values_mut() {
+                for fwd in lp.registry.values_mut().chain(lp.dynamic.values_mut()) {
                     let n = counts.get(&fwd.local_port()).copied().unwrap_or(0);
                     if fwd.conns != Some(n) {
                         fwd.conns = Some(n);
+                        changed = true;
+                    }
+                    let want = procs
+                        .as_ref()
+                        .and_then(|m| m.get(&fwd.local_port()).cloned())
+                        .unwrap_or_default();
+                    if fwd.client_procs != want {
+                        fwd.client_procs = want;
                         changed = true;
                     }
                 }
                 if changed {
                     let _ = tx.send(Event::Snapshot(
                         host.clone(),
-                        snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                        snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
                     ));
                 }
             }
@@ -1023,7 +1258,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 if let Some((prev, prev_t)) = lp.last_throughput.take() {
                     let dt = now.duration_since(prev_t).as_secs_f64();
                     if dt > 0.0 {
-                        for fwd in lp.registry.values_mut() {
+                        for fwd in lp.registry.values_mut().chain(lp.dynamic.values_mut()) {
                             let port = fwd.local_port();
                             let (sent, recv) = sample.get(&port).copied().unwrap_or((0, 0));
                             let (prev_sent, prev_recv) = prev.get(&port).copied().unwrap_or((0, 0));
@@ -1056,7 +1291,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 if changed {
                     let _ = tx.send(Event::Snapshot(
                         host.clone(),
-                        snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                        snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
                     ));
                 }
             }
@@ -1074,6 +1309,63 @@ fn process_command(
 ) -> bool {
     let host = &ssh.host;
     match cmd {
+        Command::AddDynamic(target, spec) => {
+            if target != *host {
+                return false;
+            }
+            let Some((bind, port)) = parse_dynamic_spec(&spec) else {
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Warn,
+                    format!("dynamic SOCKS: invalid spec `{spec}` (expected [bind:]port)"),
+                ));
+                return false;
+            };
+            let normalized = format!("{bind}:{port}");
+            lp.dynamic_suppressed.remove(&normalized);
+            if lp.dynamic.contains_key(&port) || lp.user_dynamic.contains(&normalized) {
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Warn,
+                    format!("dynamic SOCKS :{port} already active"),
+                ));
+            } else {
+                lp.user_dynamic.push(normalized);
+                let _ = tx.send(Event::Log(
+                    host.clone(),
+                    Level::Info,
+                    format!("dynamic SOCKS :{port} requested"),
+                ));
+            }
+        }
+        Command::DropDynamic(target, port) => {
+            if target != *host {
+                return false;
+            }
+            let Some(f) = lp.dynamic.remove(&port) else {
+                return false;
+            };
+            let spec = f.spec();
+            let _ = ssh.cancel_dynamic_forward(&spec);
+            let normalized = format!("{}:{port}", f.bind);
+            lp.user_dynamic.retain(|d| d != &normalized);
+            if settings
+                .dynamic
+                .iter()
+                .any(|d| parse_dynamic_spec(d).is_some_and(|(b, p)| b == f.bind && p == port))
+            {
+                lp.dynamic_suppressed.insert(normalized);
+            }
+            let _ = tx.send(Event::Log(
+                host.clone(),
+                Level::Info,
+                format!("dropped dynamic SOCKS :{port}"),
+            ));
+            let _ = tx.send(Event::Snapshot(
+                host.clone(),
+                snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
+            ));
+        }
         Command::SetNotify(on) => {
             settings.notify = on;
             let _ = tx.send(Event::Log(
@@ -1117,9 +1409,10 @@ fn process_command(
             lp.registry.clear();
             lp.rev.clear();
             lp.rev_owned.clear();
+            lp.dynamic.clear();
             let _ = tx.send(Event::Snapshot(
                 host.clone(),
-                snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
             ));
             match ssh.start_master() {
                 Ok(()) => {
@@ -1144,8 +1437,12 @@ fn process_command(
             if target != *host {
                 return false;
             }
-            let Some(prev) = lp.registry.get(&port) else {
-                return false;
+            let (prev, is_dynamic) = match lp.registry.get(&port) {
+                Some(f) => (f.clone(), false),
+                None => match lp.dynamic.get(&port) {
+                    Some(f) => (f.clone(), true),
+                    None => return false,
+                },
             };
             if !prev.conflict {
                 return false;
@@ -1158,10 +1455,15 @@ fn process_command(
                 ));
                 return false;
             };
-            let mut fwd = prev.clone();
+            let mut fwd = prev;
             fwd.alt_local = Some(alt);
             fwd.attempts += 1;
-            match ssh.add_forward(&fwd.spec()) {
+            let result = if is_dynamic {
+                ssh.add_dynamic_forward(&fwd.spec())
+            } else {
+                ssh.add_forward(&fwd.spec())
+            };
+            match result {
                 Ok(()) => {
                     let recovered = fwd.error_since.map(|t| t.elapsed());
                     fwd.error = None;
@@ -1194,10 +1496,14 @@ fn process_command(
                     ));
                 }
             }
-            lp.registry.insert(port, fwd);
+            if is_dynamic {
+                lp.dynamic.insert(port, fwd);
+            } else {
+                lp.registry.insert(port, fwd);
+            }
             let _ = tx.send(Event::Snapshot(
                 host.clone(),
-                snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
             ));
         }
         Command::AddReverse(target, remote_port, local_port) => {
@@ -1238,7 +1544,7 @@ fn process_command(
                             .insert(spec.clone(), owned_reverse(remote_port, local_port, spec));
                         let _ = tx.send(Event::Snapshot(
                             host.clone(),
-                            snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                            snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
                         ));
                     }
                     Err(e) => {
@@ -1294,7 +1600,7 @@ fn process_command(
             }
             let _ = tx.send(Event::Snapshot(
                 host.clone(),
-                snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
             ));
         }
         Command::Stop(target, drop_forwards) => {
@@ -1354,7 +1660,7 @@ fn process_command(
                 // forwards until the next tick
                 let _ = tx.send(Event::Snapshot(
                     host.clone(),
-                    snapshot(&lp.registry, &lp.rev, &lp.rev_owned),
+                    snapshot(&lp.registry, &lp.rev, &lp.rev_owned, &lp.dynamic),
                 ));
             }
         }
@@ -1470,6 +1776,7 @@ mod tests {
                     exclude: Vec::new(),
                     forward_always: Vec::new(),
                     remote: Vec::new(),
+                    dynamic: Vec::new(),
                     notify: false,
                     cli_poll: None,
                 },
@@ -1566,6 +1873,7 @@ mod tests {
                     exclude: Vec::new(),
                     forward_always: Vec::new(),
                     remote: Vec::new(),
+                    dynamic: Vec::new(),
                     notify: false,
                     cli_poll: None,
                 },
@@ -1629,7 +1937,7 @@ case "$1" in
     esac ;;
   -MNf) touch "$FAKE_SSH_STATE"; exit 0 ;;
   -G) echo "controlpath $FAKE_SSH_STATE" ;;
-  -o) echo "127.0.0.1:8080" ;;
+  -o) echo 'LISTEN 0 128 127.0.0.1:8080 0.0.0.0:* users:(("node",pid=1,fd=3))' ;;
 esac
 exit 0
 "#,
@@ -1658,6 +1966,7 @@ exit 0
                     exclude: Vec::new(),
                     forward_always: Vec::new(),
                     remote: Vec::new(),
+                    dynamic: Vec::new(),
                     notify: false,
                     cli_poll: None,
                 },
@@ -1771,6 +2080,7 @@ exit 0
                     // port 3000 is pinned: no remote listener, must still be attempted
                     forward_always: vec![3000],
                     remote: Vec::new(),
+                    dynamic: Vec::new(),
                     notify: false,
                     cli_poll: None,
                 },
@@ -1846,6 +2156,7 @@ exit 0
             exclude: Vec::new(),
             forward_always: Vec::new(),
             remote: Vec::new(),
+            dynamic: Vec::new(),
             notify: false,
             cli_poll: None,
         };
@@ -1853,6 +2164,9 @@ exit 0
         let mut lp = Loop {
             paused: false,
             registry: BTreeMap::new(),
+            dynamic: BTreeMap::new(),
+            user_dynamic: Vec::new(),
+            dynamic_suppressed: std::collections::BTreeSet::new(),
             rev: BTreeMap::new(),
             rev_owned: BTreeMap::new(),
             user_remote: Vec::new(),
@@ -1875,6 +2189,9 @@ exit 0
                 error_since: Some(Instant::now()),
                 last_error: None,
                 reverse: false,
+                dynamic: false,
+                remote_proc: None,
+                client_procs: Vec::new(),
                 owned: true,
                 conns: None,
                 bytes_sent: 0,
@@ -1933,6 +2250,7 @@ exit 0
             exclude: Vec::new(),
             forward_always: Vec::new(),
             remote: Vec::new(),
+            dynamic: Vec::new(),
             notify: false,
             cli_poll: None,
         };
@@ -1940,6 +2258,9 @@ exit 0
         let mut lp = Loop {
             paused: false,
             registry: BTreeMap::new(),
+            dynamic: BTreeMap::new(),
+            user_dynamic: Vec::new(),
+            dynamic_suppressed: std::collections::BTreeSet::new(),
             rev: BTreeMap::new(),
             rev_owned: BTreeMap::new(),
             user_remote: Vec::new(),
@@ -1985,7 +2306,8 @@ exit 0
             include: Vec::new(),
             exclude: Vec::new(),
             forward_always: Vec::new(),
-            remote: vec![(7000, 4000)], // config-owned pair
+            remote: vec![(7000, 4000)],
+            dynamic: Vec::new(), // config-owned pair
             notify: false,
             cli_poll: None,
         };
@@ -1993,6 +2315,9 @@ exit 0
         let mut lp = Loop {
             paused: false,
             registry: BTreeMap::new(),
+            dynamic: BTreeMap::new(),
+            user_dynamic: Vec::new(),
+            dynamic_suppressed: std::collections::BTreeSet::new(),
             rev: BTreeMap::new(),
             rev_owned: BTreeMap::new(),
             user_remote: Vec::new(),
@@ -2130,6 +2455,7 @@ exit 0
                     exclude: Vec::new(),
                     forward_always: Vec::new(),
                     remote: Vec::new(),
+                    dynamic: Vec::new(),
                     notify: false,
                     cli_poll: None,
                 },
@@ -2240,6 +2566,9 @@ exit 0
             error_since: None,
             last_error: None,
             reverse: false,
+            dynamic: false,
+            remote_proc: None,
+            client_procs: Vec::new(),
             owned: true,
             conns: None,
             bytes_sent: 0,
@@ -2252,6 +2581,219 @@ exit 0
         f.alt_local = Some(8081);
         assert_eq!(f.local_port(), 8081);
         assert_eq!(f.spec(), "127.0.0.1:8081:127.0.0.1:8080");
+    }
+
+    #[test]
+    fn dynamic_spec_parses_bind_and_port() {
+        assert_eq!(parse_dynamic_spec("1080"), Some(("127.0.0.1".into(), 1080)));
+        assert_eq!(
+            parse_dynamic_spec("0.0.0.0:1081"),
+            Some(("0.0.0.0".into(), 1081))
+        );
+        assert_eq!(parse_dynamic_spec("[::1]:1082"), Some(("::1".into(), 1082)));
+        assert_eq!(parse_dynamic_spec("0"), None);
+        assert_eq!(parse_dynamic_spec("nope"), None);
+        assert_eq!(parse_dynamic_spec(""), None);
+    }
+
+    #[test]
+    fn dynamic_add_drop_lifecycle() {
+        use std::sync::mpsc::channel;
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wicket-fakessh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("ssh");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var("PATH").unwrap();
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
+
+        let ssh = crate::ssh::Ssh {
+            host: "host-a".into(),
+        };
+        let mut settings = Settings {
+            poll: Duration::from_millis(50),
+            opts: FwdOptions::default(),
+            include: Vec::new(),
+            exclude: Vec::new(),
+            forward_always: Vec::new(),
+            remote: Vec::new(),
+            dynamic: vec!["1080".into()],
+            notify: false,
+            cli_poll: None,
+        };
+        let (tx, rx) = channel::<Event>();
+        let mut lp = Loop {
+            paused: false,
+            registry: BTreeMap::new(),
+            dynamic: BTreeMap::new(),
+            user_dynamic: Vec::new(),
+            dynamic_suppressed: std::collections::BTreeSet::new(),
+            rev: BTreeMap::new(),
+            rev_owned: BTreeMap::new(),
+            user_remote: Vec::new(),
+            rev_suppressed: std::collections::BTreeSet::new(),
+            master_failures: 0,
+            next_master_attempt: None,
+            last_throughput: None,
+        };
+        let active = Forward {
+            port: 1080,
+            remote: 0,
+            bind: "127.0.0.1".into(),
+            since: Instant::now(),
+            error: None,
+            conflict: false,
+            alt_local: None,
+            attempts: 1,
+            error_since: None,
+            last_error: None,
+            reverse: false,
+            dynamic: true,
+            remote_proc: None,
+            client_procs: Vec::new(),
+            owned: true,
+            raw_spec: None,
+            conns: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+            rate_sent: None,
+            rate_received: None,
+        };
+        lp.dynamic.insert(1080, active);
+        assert!(process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::DropDynamic("host-a".into(), 1080)
+        )
+        .eq(&false));
+        assert!(lp.dynamic.is_empty());
+        assert!(lp.dynamic_suppressed.contains("127.0.0.1:1080"));
+        // adding an ad-hoc dynamic forward records it for the tick loop
+        process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::AddDynamic("host-a".into(), "1081".into()),
+        );
+        assert_eq!(lp.user_dynamic, vec!["127.0.0.1:1081".to_string()]);
+        // wrong host is ignored
+        process_command(
+            &ssh,
+            &mut settings,
+            &tx,
+            &mut lp,
+            Command::AddDynamic("other".into(), "1082".into()),
+        );
+        assert_eq!(lp.user_dynamic.len(), 1);
+        let events: Vec<Event> = rx.try_iter().collect();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::Snapshot(_, fs) if fs.is_empty())));
+    }
+
+    #[test]
+    fn dynamic_forward_and_remote_process_survive_master_restart() {
+        use std::sync::mpsc::channel;
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wicket-fakessh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("master-up");
+        let _ = std::fs::remove_file(&state);
+        let bin = dir.join("ssh");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+case "$1" in
+  -O)
+    case "$2" in
+      check) [ -f "$FAKE_SSH_STATE" ]; exit $? ;;
+      forward|cancel) exit 0 ;;
+      exit) rm -f "$FAKE_SSH_STATE"; exit 0 ;;
+    esac ;;
+  -MNf) touch "$FAKE_SSH_STATE"; exit 0 ;;
+  -G) echo "controlpath $FAKE_SSH_STATE" ;;
+  -o) echo 'LISTEN 0 128 127.0.0.1:3000 0.0.0.0:* users:(("node",pid=1,fd=3))' ;;
+esac
+exit 0
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::env::set_var("FAKE_SSH_STATE", &state);
+        let old_path = std::env::var("PATH").unwrap();
+        std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
+
+        let (tx, rx) = channel::<Event>();
+        let (cmd_tx, cmd_rx) = channel::<Command>();
+        std::thread::spawn(move || {
+            run(
+                crate::ssh::Ssh {
+                    host: "fake".into(),
+                },
+                Settings {
+                    poll: Duration::from_millis(50),
+                    opts: FwdOptions::default(),
+                    include: Vec::new(),
+                    exclude: Vec::new(),
+                    forward_always: Vec::new(),
+                    remote: Vec::new(),
+                    dynamic: vec!["1080".into()],
+                    notify: false,
+                    cli_poll: None,
+                },
+                tx,
+                cmd_rx,
+            )
+        });
+        let _ = cmd_tx;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut found = None;
+        while std::time::Instant::now() < deadline && found.is_none() {
+            let snap = wait_for_snapshot(&rx, Duration::from_secs(1));
+            if snap.iter().any(|f| f.port == 1080 && f.dynamic) {
+                found = Some(snap);
+            }
+        }
+        let snap = found.expect("dynamic forward never appeared");
+        let local = snap.iter().find(|f| f.port == 3000).expect("local forward");
+        assert_eq!(
+            local.remote_proc.as_ref().map(|p| p.name.as_str()),
+            Some("node")
+        );
+
+        // master dies and comes back: the dynamic forward is re-added
+        std::fs::remove_file(&state).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_empty = false;
+        let mut came_back = false;
+        while std::time::Instant::now() < deadline && !came_back {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Event::Snapshot(_, fs)) => {
+                    if fs.is_empty() {
+                        saw_empty = true;
+                    } else if saw_empty && fs.iter().any(|f| f.port == 1080) {
+                        came_back = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(saw_empty, "master down never cleared the snapshot");
+        assert!(came_back, "dynamic forward was not re-added after restart");
     }
 
     fn wait_for_snapshot(rx: &std::sync::mpsc::Receiver<Event>, wait: Duration) -> Vec<Forward> {

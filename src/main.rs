@@ -1,6 +1,7 @@
 mod askpass;
 mod clipboard;
 mod config;
+mod process;
 mod ssh;
 mod sshconfig;
 mod tui;
@@ -199,6 +200,7 @@ fn main() {
         let exclude = cfg.exclude.clone();
         let forward_always = cfg.forward_always.clone();
         let remote = cfg.host_remote.get(&host).cloned().unwrap_or_default();
+        let dynamic = cfg.host_dynamic.get(&host).cloned().unwrap_or_default();
         let notify = cfg.notify;
         thread::spawn(move || {
             watcher::run(
@@ -210,6 +212,7 @@ fn main() {
                     exclude,
                     forward_always,
                     remote,
+                    dynamic,
                     notify,
                     cli_poll,
                 },

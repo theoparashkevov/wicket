@@ -13,6 +13,9 @@ binary, and repo directory are all named `wicket`.
   over the OpenSSH CLI; transport must stay OpenSSH (ControlMaster etc.).
   Spawns every ssh with `SSH_ASKPASS=<wicket itself>` +
   `SSH_ASKPASS_REQUIRE=force` when the askpass socket env is set.
+- `src/process.rs` — process attribution and icons: parses `ss -tlnHp` /
+  `ss -tnpH` / `lsof` into remote-listener and local-client process names,
+  and maps common runtimes to Nerd Font glyphs (opt-in via `icons`).
 - `src/clipboard.rs` — the clipboard helper (`copy_to_clipboard`); spawns
   `wl-copy`/`xclip`/`pbcopy`. Nothing to do with SSH — it lives apart from
   `ssh.rs` for that reason.
@@ -37,8 +40,10 @@ binary, and repo directory are all named `wicket`.
 - `src/tui/` — ratatui/crossterm frontend. Renders `Event` state, sends
   `Command`s. Must not call `ssh` directly. Split into submodules:
   `mod.rs` (terminal lifecycle + main UI loop only), `app.rs` (App state,
-  view/sort modes, layout math, watcher-`Event` handling), `input.rs`
-  (keyboard/mouse → state + `Command`s), `render.rs` (all drawing).
+  sort/filter, host-rail filter, layout math, watcher-`Event` handling),
+  `input.rs` (keyboard/mouse → state + `Command`s), `render.rs` (all
+  drawing). The UI is a single dashboard: host rail (wide terminals) |
+  port table | inspector, with the log below.
 
 Dependency direction: `main → {tui, watcher} → watcher → ssh`. The TUI and
 watchers communicate over mpsc: one shared `Event` channel (every event is
@@ -91,14 +96,13 @@ watcher thread per host; the TUI routes commands by host).
   selected host · `c`/`y` copy selected forward's `ssh -L` command to
   clipboard. The footer's hint strip leads with the essentials
   (`q`/`s`/`jk`/`Tab`/`d`/`x`) and degrades gracefully on narrow terminals.
-- `v`/`V` next/previous view mode: compact (max density, log hidden; on
-  wide terminals the forwards pack into a grid of fixed-width cells —
-  `App::compact_cols`/`compact_col_w` carry the geometry for mouse
-  hit-testing) / normal (list + log) / detailed (dashboard: the list
-  shares its row with a labeled detail card for the selected forward —
-  status, spec, exact ssh command, uptime, attempts, conns, last error,
-  byte totals, and rx/tx rate sparklines fed by `App::rates`, a per-forward
-  ring of (sent, received) samples accumulated from snapshots)
+- The dashboard replaces the old compact/normal/detailed view modes. The
+  host rail (≥110 cols) filters the table by host; `/` filter and `S` sort
+  still apply. `i` toggles the inspector on narrow terminals, `I` toggles
+  Nerd Font process icons (`icons` config, default off, text fallback).
+- `D` adds a dynamic `-D` SOCKS5 proxy (`[bind:]port`, default 1080) on the
+  selected host; `d` drops it. The inspector shows the remote listener
+  process (name + pid), local client processes, and the exact ssh command.
 - `Tab`/`Shift-Tab` switch focus between the forwards list and the log
   panel (only while the log is visible). The focused panel gets the accent
   border. With the log focused: `j`/`k` move a log cursor (`g`/`G` jump to
@@ -115,7 +119,7 @@ watcher thread per host; the TUI routes commands by host).
 - `Ctrl-K` or `:` opens the command palette: substring-filtered list of
   every action; `Enter` re-dispatches the chosen command as its key
   equivalent (so guards/prompts behave identically), `Esc` closes
-- `F2`/`Ctrl-s` opens the settings panel: view mode, log level,
+- `F2`/`Ctrl-s` opens the settings panel: process icons, log level,
   notifications (broadcast `Command::SetNotify` to all watchers),
   pause/resume all hosts
 - `s` toggles the `~/.ssh/config` host browser; `Enter` on a host connects
@@ -131,8 +135,9 @@ watcher thread per host; the TUI routes commands by host).
   (CLI `--poll` still wins), include/exclude, forward_always, per-host
   bind/map (new forwards only), the `remote` allowlist (delisted pairs
   are cancelled by the desired-set sweep in the tick loop), notify,
-  askpass_max, view and log level (the TUI-facing ones travel in
-  `Event::Config(ConfigUpdate)`). host/hosts/import need a restart.
+  askpass_max, icons and log level (the TUI-facing ones travel in
+  `Event::Config(ConfigUpdate)`), plus `host.dynamic` (like `remote`).
+  host/hosts/import need a restart. `view` is accepted but ignored.
 - Remote host must be in `~/.ssh/config` with ControlMaster/ControlPath/
   ControlPersist (see README).
 - The host has no built-in default: pass it as an argument, `--host`, or

@@ -3,13 +3,13 @@
 
 use super::app::{
     effective_log_height, fmt_bytes, fmt_elapsed, fmt_total, palette_matches, resize_hover, App,
-    Focus, SortMode, ViewMode, ACCENT, MUTED, PALETTE_COMMANDS,
+    Focus, SortMode, ACCENT, MUTED, PALETTE_COMMANDS,
 };
 use crate::watcher::{Health, Level};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 use std::time::Duration;
 
 fn whoami() -> String {
@@ -74,10 +74,8 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     app.term_height = f.area().height;
     app.term_width = f.area().width;
     let area = f.area();
-    // small-terminal degradation: below ~80x24 drop to a minimal layout —
-    // full-width list, tiny log, no side-by-side anything
     let small = area.width < 80 || area.height < 24;
-    let show_log = !small && app.view != ViewMode::Compact;
+    let show_log = !small;
     let log_height = if small { 3 } else { effective_log_height(app) };
 
     let chunks = Layout::default()
@@ -88,25 +86,146 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             Constraint::Length(1),
         ])
         .split(area);
-    // detailed view is a dashboard: the list shares its row with a detail
-    // card for the selected forward (except in the host browser)
-    let (list_chunk, card_chunk) = if app.view == ViewMode::Detailed && !small && !app.show_hosts {
-        let horiz = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Min(30), Constraint::Length(46)])
-            .split(chunks[0]);
-        (horiz[0], Some(horiz[1]))
+
+    // dashboard layout: host rail | port table | inspector, log underneath
+    let wide = area.width >= 110 && !app.show_hosts && !small;
+    let mut hosts_chunk = ratatui::layout::Rect::default();
+    let mut table_chunk = chunks[0];
+    let mut card_chunk = None;
+    if !app.show_hosts {
+        if wide {
+            let horiz = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Length(22),
+                    Constraint::Min(34),
+                    Constraint::Length(42),
+                ])
+                .split(chunks[0]);
+            hosts_chunk = horiz[0];
+            table_chunk = horiz[1];
+            card_chunk = Some(horiz[2]);
+        } else if !small && app.inspect_overlay && area.width >= 72 {
+            let horiz = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(30), Constraint::Length(40)])
+                .split(chunks[0]);
+            table_chunk = horiz[0];
+            card_chunk = Some(horiz[1]);
+        }
+    }
+    app.hosts_area = hosts_chunk;
+    let (head_chunk, list_chunk) = if app.show_hosts || small {
+        (ratatui::layout::Rect::default(), table_chunk)
     } else {
-        (chunks[0], None)
+        let v = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(3)])
+            .split(table_chunk);
+        (v[0], v[1])
     };
     app.list_area = list_chunk;
-    // rows are truncated (…), never clipped mid-word: borders + cursor
     let row_width = (list_chunk.width as usize).saturating_sub(4);
     app.log_area = if show_log {
         chunks[1]
     } else {
         Default::default()
     };
+
+    // --- host rail ---
+    if wide {
+        let hosts = app.hosts_list();
+        let mut items: Vec<ListItem> = Vec::new();
+        let all_active = app.host_filter.is_none();
+        items.push(ListItem::new(Line::from(vec![
+            Span::styled(
+                if all_active { "● " } else { "○ " },
+                Style::default().fg(if all_active { ACCENT } else { MUTED }),
+            ),
+            Span::styled(
+                format!("all hosts · {}", app.entries.len()),
+                Style::default().fg(if all_active { ACCENT } else { Color::White }),
+            ),
+        ])));
+        for h in &hosts {
+            let health = app.masters.get(h).copied().unwrap_or(Health::Down);
+            let (dot, color) = if app.pending_master.contains(h) {
+                (spinner_frame(), Color::Yellow)
+            } else {
+                match health {
+                    Health::Up => ("●", Color::Green),
+                    Health::Degraded => ("●", Color::Yellow),
+                    Health::Down => ("○", Color::Red),
+                }
+            };
+            let count = app.entries.iter().filter(|e| e.host == *h).count();
+            let paused = app.paused.get(h).copied().unwrap_or(false);
+            let active = app.host_filter.as_deref() == Some(h.as_str());
+            let mut spans = vec![
+                Span::styled(format!("{dot} "), Style::default().fg(color)),
+                Span::styled(
+                    format!("{:<13}", ellipsize(h, 13)),
+                    Style::default().fg(if active { ACCENT } else { Color::White }),
+                ),
+                Span::styled(format!(" {count:>2}"), Style::default().fg(MUTED)),
+            ];
+            if paused {
+                spans.push(Span::styled(" ⏸", Style::default().fg(Color::Yellow)));
+            }
+            items.push(ListItem::new(Line::from(spans)));
+        }
+        let border = if app.focus == Focus::Hosts {
+            ACCENT
+        } else {
+            MUTED
+        };
+        let list = List::new(items)
+            .block(
+                Block::default()
+                    .title(" hosts ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(border)),
+            )
+            .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        if app.hosts_state.selected().is_none() {
+            app.hosts_state.select(Some(0));
+        }
+        f.render_stateful_widget(list, hosts_chunk, &mut app.hosts_state);
+    }
+
+    // --- port table ---
+    if !head_chunk.is_empty() {
+        let header = Line::from(vec![
+            Span::styled(
+                format!(" {:<15}", "APP"),
+                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<9}", "LOCAL"),
+                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<26}", "TARGET"),
+                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<5}", "CONN"),
+                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<11}", "RATE"),
+                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "AGE",
+                Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        f.render_widget(
+            Paragraph::new(truncate_line(header, table_chunk.width as usize)),
+            head_chunk,
+        );
+    }
 
     let items: Vec<ListItem> = if app.show_hosts {
         app.ssh_hosts
@@ -150,9 +269,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             .collect()
     } else {
         let vis = app.visible();
-        let view = if small { ViewMode::Compact } else { app.view };
-        let lines: Vec<Line> = vis
-            .iter()
+        vis.iter()
             .map(|&i| {
                 let e = &app.entries[i];
                 let host = &e.host;
@@ -168,8 +285,6 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                         Span::styled("⚠ ", Style::default().fg(Color::Yellow))
                     }
                 });
-                // wicket-owned reverse forwards get the accent color;
-                // external (display-only) ones stay muted
                 let rev = fwd.reverse.then(|| {
                     if fwd.owned {
                         Span::styled("⇤R ", Style::default().fg(Color::LightBlue))
@@ -177,26 +292,45 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                         Span::styled("⇤R ", Style::default().fg(MUTED))
                     }
                 });
-                let local = format!("{}:{}", fwd.bind, fwd.local_port());
-                let remote = format!("{host}:{}", fwd.remote);
-                let arrow = if fwd.reverse { "<-" } else { "->" };
-                let mut line = match view {
-                    ViewMode::Compact => Line::from(vec![
-                        Span::styled(format!("{host} "), Style::default().fg(MUTED)),
-                        Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
-                        Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
-                    ]),
-                    // detailed view keeps rows scannable; the selected
-                    // forward's full detail lives in the card beside the list
-                    ViewMode::Normal | ViewMode::Detailed => Line::from(vec![
-                        Span::styled(format!("{host} "), Style::default().fg(MUTED)),
-                        Span::styled(format!(":{:<5}", fwd.port), Style::default().fg(ACCENT)),
-                        Span::raw(format!("{local} ")),
-                        Span::styled(arrow, Style::default().fg(MUTED)),
-                        Span::raw(format!(" {remote}  ")),
-                        Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
-                    ]),
+                let dyn_tag = fwd
+                    .dynamic
+                    .then(|| Span::styled("D ", Style::default().fg(Color::Magenta)));
+                let app_name = process_cell(app, fwd);
+                let arrow = if fwd.dynamic {
+                    format!("SOCKS5 {}:{}", fwd.bind, fwd.local_port())
+                } else if fwd.reverse {
+                    format!("⇤R {host}:{}", fwd.port)
+                } else {
+                    format!("→ {host}:{}", fwd.remote)
                 };
+                let conns = fwd
+                    .conns
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".into());
+                let rate = match (fwd.rate_sent, fwd.rate_received) {
+                    (Some(s), Some(r)) if s > 0 || r > 0 => {
+                        format!("↑{} ↓{}", fmt_bytes(s), fmt_bytes(r))
+                    }
+                    _ => "—".into(),
+                };
+                let mut line = Line::from(vec![
+                    Span::styled(
+                        format!("{:<15}", ellipsize(&app_name, 15)),
+                        Style::default().fg(if app_name == "—" {
+                            MUTED
+                        } else {
+                            Color::White
+                        }),
+                    ),
+                    Span::styled(format!(":{:<7}", fwd.port), Style::default().fg(ACCENT)),
+                    Span::styled(
+                        format!("{:<26}", ellipsize(&arrow, 26)),
+                        Style::default().fg(MUTED),
+                    ),
+                    Span::raw(format!("{:<5}", ellipsize(&conns, 5))),
+                    Span::raw(format!("{:<11}", ellipsize(&rate, 11))),
+                    Span::styled(fmt_elapsed(fwd.since.elapsed()), Style::default().fg(MUTED)),
+                ]);
                 if let Some(w) = warn {
                     line.spans.insert(0, w);
                 }
@@ -206,42 +340,13 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 if let Some(r) = rev {
                     line.spans.insert(0, r);
                 }
+                if let Some(d) = dyn_tag {
+                    line.spans.insert(0, d);
+                }
                 truncate_line(line, row_width)
             })
-            .collect();
-        if view == ViewMode::Compact {
-            // compact = density: on wide panels the rows pack into a grid
-            // of fixed-width cells instead of one entry per line
-            const MIN_COL_W: usize = 24;
-            let cols = (row_width / MIN_COL_W).max(1);
-            let col_w = (row_width / cols).max(1);
-            app.compact_cols = if cols > 1 { cols } else { 0 };
-            app.compact_col_w = col_w;
-            let sel = app.list_state.selected();
-            lines
-                .chunks(cols)
-                .enumerate()
-                .map(|(r, chunk)| {
-                    let mut spans: Vec<Span> = Vec::new();
-                    for (c, cell) in chunk.iter().enumerate() {
-                        let idx = r * cols + c;
-                        let mut cell = cell.clone();
-                        if sel == Some(idx) {
-                            for sp in &mut cell.spans {
-                                sp.style = sp.style.add_modifier(Modifier::REVERSED);
-                            }
-                        }
-                        let pad = col_w.saturating_sub(cell.width());
-                        spans.extend(cell.spans);
-                        spans.push(Span::raw(" ".repeat(pad)));
-                    }
-                    ListItem::new(Line::from(spans))
-                })
-                .collect()
-        } else {
-            app.compact_cols = 0;
-            lines.into_iter().map(ListItem::new).collect()
-        }
+            .map(ListItem::new)
+            .collect()
     };
 
     let title = if app.show_hosts {
@@ -251,29 +356,31 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         )
     } else {
         let mut title = format!(
-            " forwards · {} active across {} host(s) [{}] ",
+            " forwards · {} active across {} host(s) ",
             app.entries.len(),
             app.masters.len(),
-            app.view.label()
         );
+        if let Some(h) = &app.host_filter {
+            title.push_str(&format!("· host:{} ", ellipsize(h, 16)));
+        }
         if app.sort != SortMode::Port {
             title.push_str(&format!("⇅:{} ", app.sort.label()));
         }
         if let Some(f) = &app.filter {
             title.push_str(&format!("⌕\"{}\" ", ellipsize(f, 16)));
         }
-        if app.filter.is_some() || app.sort != SortMode::Port {
+        if app.filter.is_some() || app.sort != SortMode::Port || app.host_filter.is_some() {
             title.push_str("(Esc clear) ");
         }
         title
     };
 
-    let list_border = if app.focus == Focus::Log && show_log {
-        MUTED
-    } else {
-        ACCENT
-    };
-    // designed empty states instead of a blank panel
+    let list_border =
+        if (app.focus == Focus::Hosts && wide) || (app.focus == Focus::Log && show_log) {
+            MUTED
+        } else {
+            ACCENT
+        };
     let empty_hint: Option<Vec<Line>> = if items.is_empty() {
         let lines = if app.show_hosts {
             vec![
@@ -287,7 +394,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                     Style::default().fg(MUTED),
                 )),
             ]
-        } else if app.filter.is_some() {
+        } else if app.filter.is_some() || app.host_filter.is_some() {
             vec![
                 Line::from(""),
                 Line::from(Span::styled(
@@ -316,7 +423,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                     Style::default().fg(MUTED),
                 )),
                 Line::from(Span::styled(
-                    "  start a listener on the remote host and it appears here",
+                    "  start a listener on the remote host, or press D for a SOCKS proxy",
                     Style::default().fg(MUTED),
                 )),
             ]
@@ -325,7 +432,6 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     } else {
         None
     };
-    let grid = app.compact_cols > 0;
     let list = List::new(items)
         .block(
             Block::default()
@@ -333,21 +439,9 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(list_border)),
         )
-        .highlight_style(if grid {
-            // the selected CELL is highlighted during packing instead
-            Style::default()
-        } else {
-            Style::default().add_modifier(Modifier::REVERSED)
-        })
-        .highlight_symbol(if grid { "" } else { "  " });
-    if grid {
-        // selection is per entry; the widget scrolls by grid row
-        let mut row_state = ListState::default()
-            .with_selected(app.list_state.selected().map(|i| i / app.compact_cols));
-        f.render_stateful_widget(list, list_chunk, &mut row_state);
-    } else {
-        f.render_stateful_widget(list, list_chunk, &mut app.list_state);
-    }
+        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("  ");
+    f.render_stateful_widget(list, list_chunk, &mut app.list_state);
     if let Some(lines) = empty_hint {
         let inner = ratatui::layout::Rect {
             x: list_chunk.x + 1,
@@ -529,6 +623,22 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         return;
     }
 
+    if let Some((host, input)) = &app.dyn_input {
+        let prompt = Line::from(vec![
+            Span::styled(" dynamic -D ", Style::default().fg(Color::Black).bg(ACCENT)),
+            Span::raw(format!(" {host}  ")),
+            Span::raw(input.clone()),
+            Span::styled("▏", Style::default().fg(ACCENT)),
+            Span::raw("  [bind:]port (empty = 1080) · "),
+            Span::styled(" Enter ", Style::default().fg(ACCENT)),
+            Span::raw("add · "),
+            Span::styled(" Esc ", Style::default().fg(ACCENT)),
+            Span::raw("cancel"),
+        ]);
+        f.render_widget(Paragraph::new(prompt), chunks[2]);
+        return;
+    }
+
     if let Some(input) = &app.filter_input {
         let prompt = Line::from(vec![
             Span::styled(" filter ", Style::default().fg(Color::Black).bg(ACCENT)),
@@ -582,7 +692,6 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     }
     spans.extend([
         Span::styled(" · ", Style::default().fg(MUTED)),
-        Span::raw(format!("[{}] ", app.view.label())),
         Span::raw(format!(
             "[{}]",
             format!("{:?}", app.log_level).to_lowercase()
@@ -623,12 +732,14 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         ("↑↓/jk", "select"),
         (" Tab ", "focus"),
         (" d ", "drop"),
+        (" D ", "SOCKS"),
         (" R ", "add -R"),
+        (" i ", "inspector"),
         (" x ", "disconnect"),
         (" c ", "copy"),
+        (" I ", "icons"),
         (" m ", "master"),
         (" p ", "pause"),
-        (" v ", "view"),
         (" / ", "filter"),
         (" S ", "sort"),
         (" +/- ", "verbosity"),
@@ -782,6 +893,28 @@ fn sparkline(samples: &[u64], width: usize) -> String {
 }
 
 /// labeled detail card for the selected forward (detailed view)
+fn proc_display(app: &App, p: &crate::process::ProcInfo) -> String {
+    match (app.icons, crate::process::icon_for(&p.name)) {
+        (true, Some(icon)) => format!("{icon} {}", p.name),
+        _ => p.name.clone(),
+    }
+}
+
+/// the APP column: remote listener first, then whoever is using the tunnel
+fn process_cell(app: &App, fwd: &crate::watcher::Forward) -> String {
+    if let Some(p) = &fwd.remote_proc {
+        return proc_display(app, p);
+    }
+    if let Some(p) = fwd.client_procs.first() {
+        return proc_display(app, p);
+    }
+    if fwd.dynamic {
+        "socks5".into()
+    } else {
+        "—".into()
+    }
+}
+
 fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App) {
     use ratatui::widgets::Wrap;
 
@@ -803,7 +936,6 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
         ],
         Some(e) => {
             let fwd = &e.fwd;
-            let flag = if fwd.reverse { "-R" } else { "-L" };
             let mut lines = vec![
                 field(
                     "host",
@@ -815,6 +947,8 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
                         Span::styled("✖ port conflict", Style::default().fg(Color::Red))
                     } else if fwd.error.is_some() {
                         Span::styled("⚠ error", Style::default().fg(Color::Yellow))
+                    } else if fwd.dynamic {
+                        Span::styled("● SOCKS5 proxy", Style::default().fg(Color::Magenta))
                     } else if fwd.reverse && fwd.owned {
                         Span::styled("⇤R reverse (wicket)", Style::default().fg(Color::LightBlue))
                     } else if fwd.reverse {
@@ -829,17 +963,49 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
                 ),
                 field(
                     "remote",
-                    vec![Span::raw(format!("{}:{}", e.host, fwd.remote))],
+                    vec![if fwd.dynamic {
+                        Span::raw(format!("socks5h://{}:{}", fwd.bind, fwd.local_port()))
+                    } else {
+                        Span::raw(format!("{}:{}", e.host, fwd.remote))
+                    }],
                 ),
                 field(
                     "command",
                     vec![Span::styled(
-                        format!("ssh {flag} {} {}", fwd.spec(), e.host),
+                        fwd.ssh_command(&e.host),
                         Style::default().fg(MUTED),
                     )],
                 ),
                 field("uptime", vec![Span::raw(fmt_elapsed(fwd.since.elapsed()))]),
             ];
+            if let Some(p) = &fwd.remote_proc {
+                lines.push(field(
+                    "process",
+                    vec![Span::raw(
+                        format!(
+                            "{} {}",
+                            proc_display(app, p),
+                            p.pid.map(|i| format!("(pid {i})")).unwrap_or_default()
+                        )
+                        .trim()
+                        .to_string(),
+                    )],
+                ));
+            }
+            if !fwd.client_procs.is_empty() {
+                let names: Vec<String> = fwd
+                    .client_procs
+                    .iter()
+                    .map(|p| proc_display(app, p))
+                    .collect();
+                lines.push(field("clients", vec![Span::raw(names.join(", "))]));
+            }
+            if fwd.dynamic {
+                lines.push(Line::from(Span::styled(
+                    " use: curl --socks5-hostname 127.0.0.1:<port> …",
+                    Style::default().fg(MUTED),
+                )));
+            }
             if fwd.attempts > 1 {
                 lines.push(field("attempts", vec![Span::raw(fwd.attempts.to_string())]));
             }
@@ -1020,7 +1186,7 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ("↑/↓ or j/k", "select a forward"),
     (
         "F2 / Ctrl-s",
-        "settings panel (view, log level, notifications, pause all)",
+        "settings panel (icons, log level, notifications, pause all)",
     ),
     ("d", "drop selected forward (asks y/n)"),
     (
@@ -1038,11 +1204,7 @@ const HELP_ROWS: &[(&str, &str)] = &[
     ("p", "pause/resume polling the selected host"),
     (
         "Tab / Shift-Tab",
-        "switch focus between the list and the log",
-    ),
-    (
-        "v / V",
-        "next / previous view mode (compact → normal → detailed)",
+        "switch focus between hosts, the forward list and the log",
     ),
     ("j/k (log focused)", "move the log cursor"),
     (
@@ -1096,7 +1258,10 @@ fn render_settings(f: &mut ratatui::Frame, app: &App) {
             .keys()
             .all(|h| app.paused.get(h).copied().unwrap_or(false));
     let rows: [(&str, String); SETTINGS_ROWS] = [
-        ("view", format!("‹ {} ›", app.view.label())),
+        (
+            "process icons",
+            format!("‹ {} ›", if app.icons { "on" } else { "off" }),
+        ),
         ("log level", format!("‹ {} ›", app.log_level.label())),
         (
             "notifications",
@@ -1186,7 +1351,7 @@ fn render_help(f: &mut ratatui::Frame) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::app::{test_app, test_entry, App, ViewMode};
+    use super::super::app::{test_app, test_entry, App};
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -1213,28 +1378,17 @@ mod tests {
         app.masters.insert("dev-a".into(), Health::Up);
         app.masters.insert("dev-b".into(), Health::Degraded);
         let s = draw(&mut app, 100, 30);
-        assert!(s.contains("forwards · 2 active across 2 host(s) [normal]"));
+        assert!(s.contains("forwards · 2 active across 2 host(s)"));
         assert!(s.contains("dev-a"));
         assert!(s.contains(":8080"));
-        assert!(s.contains("->"));
+        assert!(s.contains("→"));
         assert!(s.contains(" q quit"));
         assert!(s.contains("log [info]"));
     }
 
     #[test]
-    fn compact_view_hides_log_panel() {
-        let mut app = test_app();
-        app.view = ViewMode::Compact;
-        app.entries = vec![test_entry("dev-a", 8080)];
-        let s = draw(&mut app, 100, 30);
-        assert!(s.contains("[compact]"));
-        assert!(!s.contains("log [info]"));
-    }
-
-    #[test]
     fn conflicted_forward_shows_marker_and_hint_in_detailed_view() {
         let mut app = test_app();
-        app.view = ViewMode::Detailed;
         let mut e = test_entry("dev-a", 8080);
         e.fwd.conflict = true;
         e.fwd.error = Some("local port already in use".into());
@@ -1249,7 +1403,6 @@ mod tests {
     #[test]
     fn detailed_view_shows_the_detail_card_for_the_selection() {
         let mut app = test_app();
-        app.view = ViewMode::Detailed;
         app.entries = vec![test_entry("dev-a", 8080)];
         app.list_state.select(Some(0));
         let s = draw(&mut app, 120, 30);
@@ -1279,7 +1432,6 @@ mod tests {
     #[test]
     fn detail_card_shows_rate_sparklines_and_totals() {
         let mut app = test_app();
-        app.view = ViewMode::Detailed;
         let mut e = test_entry("dev-a", 8080);
         e.fwd.rate_sent = Some(1024);
         e.fwd.rate_received = Some(2048);
@@ -1298,7 +1450,6 @@ mod tests {
         assert!(s.contains("▅█")); // samples scaled to the window max
                                    // without history the card renders no sparkline rows
         let mut app = test_app();
-        app.view = ViewMode::Detailed;
         app.entries = vec![test_entry("dev-a", 8080)];
         app.list_state.select(Some(0));
         let s = draw(&mut app, 120, 30);
@@ -1306,11 +1457,11 @@ mod tests {
     }
 
     #[test]
-    fn normal_view_has_no_detail_card() {
+    fn narrow_layout_has_no_detail_card() {
         let mut app = test_app();
         app.entries = vec![test_entry("dev-a", 8080)];
         app.list_state.select(Some(0));
-        let s = draw(&mut app, 120, 30);
+        let s = draw(&mut app, 100, 30);
         assert!(!s.contains(" detail "));
     }
 
@@ -1322,13 +1473,12 @@ mod tests {
         app.entries = vec![e];
         let s = draw(&mut app, 100, 30);
         assert!(s.contains("⇤R"));
-        assert!(s.contains("<-"));
+        assert!(s.contains("dev-a:9090"));
     }
 
     #[test]
     fn detail_card_distinguishes_owned_and_external_reverse() {
         let mut app = test_app();
-        app.view = ViewMode::Detailed;
         let mut e = test_entry("dev-a", 9090);
         e.fwd.reverse = true; // owned (test_entry default)
         app.entries = vec![e];
@@ -1414,7 +1564,7 @@ mod tests {
         app.show_settings = true;
         let s = draw(&mut app, 100, 30);
         assert!(s.contains("settings"));
-        assert!(s.contains("‹ normal ›"));
+        assert!(s.contains("‹ off ›"));
         assert!(s.contains("‹ info ›"));
         assert!(s.contains("notifications"));
     }
@@ -1499,7 +1649,7 @@ mod tests {
     #[test]
     fn footer_drops_hints_on_narrow_terminals_but_keeps_help() {
         let mut app = test_app();
-        let wide = draw(&mut app, 220, 30);
+        let wide = draw(&mut app, 300, 30);
         assert!(wide.contains("verbosity"));
         assert!(!wide.contains("… ·"));
         let narrow = draw(&mut app, 70, 30);
@@ -1535,34 +1685,6 @@ mod tests {
         for row in s.lines() {
             assert!(row.chars().count() <= 90);
         }
-    }
-
-    #[test]
-    fn compact_view_packs_a_grid_on_wide_terminals() {
-        let mut app = test_app();
-        app.view = ViewMode::Compact;
-        app.entries = (0..6)
-            .map(|i| test_entry(&format!("h{i}"), 8000 + i as u16))
-            .collect();
-        let s = draw(&mut app, 150, 30);
-        assert!(app.compact_cols >= 2, "cols = {}", app.compact_cols);
-        // row-major packing: the first grid row holds several entries
-        let row = s.lines().find(|l| l.contains(":8000")).unwrap();
-        assert!(row.contains(":8001"), "row: {row}");
-        // very narrow terminals fall back to one entry per line
-        let mut app = test_app();
-        app.view = ViewMode::Compact;
-        app.entries = vec![test_entry("h0", 8000), test_entry("h1", 8001)];
-        let _ = draw(&mut app, 40, 20);
-        assert_eq!(app.compact_cols, 0);
-    }
-
-    #[test]
-    fn normal_view_never_uses_the_grid() {
-        let mut app = test_app();
-        app.entries = vec![test_entry("dev-a", 8080)];
-        let _ = draw(&mut app, 150, 30);
-        assert_eq!(app.compact_cols, 0);
     }
 
     #[test]
@@ -1625,11 +1747,10 @@ mod tests {
     #[test]
     fn command_palette_renders_matches_and_key_hints() {
         let mut app = test_app();
-        app.palette = Some(("view".into(), 0));
+        app.palette = Some(("socks".into(), 0));
         let s = draw(&mut app, 100, 30);
         assert!(s.contains("command palette"));
-        assert!(s.contains("next view mode"));
-        assert!(s.contains("previous view mode"));
+        assert!(s.contains("add dynamic SOCKS proxy"));
         assert!(!s.contains("disconnect host")); // filtered out
     }
 
@@ -1665,5 +1786,50 @@ mod tests {
         app.polls.insert("dev-a".into(), 5);
         let s = draw(&mut app, 100, 30);
         assert!(s.contains("dev-a 5s ⏸"));
+    }
+
+    #[test]
+    fn dashboard_shows_host_rail_table_and_process_columns() {
+        let mut app = test_app();
+        app.masters.insert("dev-a".into(), Health::Up);
+        let mut e = test_entry("dev-a", 8080);
+        e.fwd.remote = 3000;
+        e.fwd.remote_proc = Some(crate::process::ProcInfo {
+            name: "node".into(),
+            pid: Some(42),
+        });
+        e.fwd.client_procs = vec![crate::process::ProcInfo {
+            name: "firefox".into(),
+            pid: Some(7),
+        }];
+        e.fwd.conns = Some(2);
+        app.entries = vec![e];
+        app.list_state.select(Some(0));
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains(" hosts "));
+        assert!(s.contains("APP"));
+        assert!(s.contains("node"));
+        assert!(s.contains("SOCKS") || s.contains("→ dev-a:3000"));
+        assert!(s.contains("process"));
+        assert!(s.contains("firefox"));
+        assert!(s.contains("node (pid 42)"));
+        // opt-in icons replace the leading text with a Nerd Font glyph
+        app.icons = true;
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains("\u{e718} node"));
+    }
+
+    #[test]
+    fn dynamic_forward_renders_socks_row_and_inspector() {
+        let mut app = test_app();
+        let mut e = test_entry("dev-a", 1080);
+        e.fwd.dynamic = true;
+        e.fwd.remote = 0;
+        app.entries = vec![e];
+        app.list_state.select(Some(0));
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains("SOCKS5 127.0.0.1:1080"));
+        assert!(s.contains("ssh -D 127.0.0.1:1080 dev-a"));
+        assert!(s.contains("socks5h://127.0.0.1:1080"));
     }
 }

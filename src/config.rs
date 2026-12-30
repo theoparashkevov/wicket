@@ -24,6 +24,8 @@ pub struct Config {
     /// per-host reverse forward allowlist: `dev-teo.remote = "9090=3000"`
     /// means "expose remote port 9090 to local port 3000" (-R)
     pub host_remote: BTreeMap<String, Vec<(u16, u16)>>,
+    /// per-host dynamic SOCKS forwards: `dev-teo.dynamic = "1080"` (-D)
+    pub host_dynamic: BTreeMap<String, Vec<String>>,
     /// compact | normal | detailed
     pub view: Option<String>,
     /// debug | info | warn
@@ -36,6 +38,8 @@ pub struct Config {
     pub forward_always: Vec<u16>,
     /// send desktop notifications on forward add/drop (default false)
     pub notify: bool,
+    /// render Nerd Font icons for process names (default false = text)
+    pub icons: bool,
     /// glob of ~/.ssh/config Host aliases to also watch at startup
     /// (e.g. "dev-*"); composable with explicit hosts
     pub import: Option<String>,
@@ -221,8 +225,16 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
                         eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1)
                     }
                 },
+                "dynamic" => match parse_string_list(value) {
+                    Ok(m) => {
+                        cfg.host_dynamic.insert(h, m);
+                    }
+                    Err(msg) => {
+                        eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1)
+                    }
+                },
                 other => eprintln!(
-                    "wicket: {}:{}: unknown per-host key `{other}` (expected poll, bind, map, or remote) — skipping",
+                    "wicket: {}:{}: unknown per-host key `{other}` (expected poll, bind, map, remote, or dynamic) — skipping",
                     src,
                     lineno + 1
                 ),
@@ -246,6 +258,7 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
             "view" => cfg.view = Some(value.to_string()),
             "log_level" => cfg.log_level = Some(value.to_string()),
             "notify" => cfg.notify = matches!(value, "true" | "yes" | "1" | "on"),
+            "icons" => cfg.icons = matches!(value, "true" | "yes" | "1" | "on"),
             "import" => cfg.import = Some(value.to_string()),
             "askpass_max" => match value.parse::<u32>() {
                 Ok(n) => cfg.askpass_max = Some(n),
@@ -272,7 +285,7 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
                 Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1),
             },
             other => eprintln!(
-                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, forward_always, notify, import, askpass_max) — skipping",
+                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, forward_always, notify, icons, import, askpass_max) — skipping",
                 src,
                 lineno + 1
             ),
@@ -531,5 +544,21 @@ a.remote = "9090=3000"
         let big = format!("host = \"{}\"\r\n", "x".repeat(100_000));
         let cfg = load_from_str(&big, "test");
         assert_eq!(cfg.host.map(|h| h.len()), Some(100_000));
+    }
+
+    #[test]
+    fn dynamic_and_icons_parse() {
+        let cfg = load_from_str(
+            "icons = true\na.dynamic = \"1080, 127.0.0.1:1081\"\n",
+            "test",
+        );
+        assert!(cfg.icons);
+        assert_eq!(
+            cfg.host_dynamic.get("a").cloned().unwrap_or_default(),
+            vec!["1080".to_string(), "127.0.0.1:1081".to_string()]
+        );
+        let cfg = load_from_str("", "test");
+        assert!(!cfg.icons);
+        assert!(cfg.host_dynamic.is_empty());
     }
 }

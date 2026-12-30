@@ -81,17 +81,16 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) {
     match m.kind {
         // click to select in whichever list is showing; a double-click on
         // the same row asks to drop the forward (same flow as 'd')
+        MouseEventKind::Down(MouseButton::Left) if in_rect(app.hosts_area) => {
+            let row = (m.row - app.hosts_area.y - 1) as usize;
+            if row <= app.hosts_list().len() {
+                app.select_host_rail(row);
+                app.focus = Focus::Forwards;
+            }
+        }
         MouseEventKind::Down(MouseButton::Left) if in_rect(app.list_area) => {
             let row = (m.row - app.list_area.y - 1) as usize; // border row
-                                                              // in the compact grid a row holds several cells side by side
-            let idx = if app.compact_cols > 0 {
-                let col = ((m.column.saturating_sub(app.list_area.x + 1)) as usize
-                    / app.compact_col_w.max(1))
-                .min(app.compact_cols - 1);
-                row * app.compact_cols + col
-            } else {
-                row
-            };
+            let idx = row;
             let len = app.active_list_len();
             if idx < len {
                 app.list_state.select(Some(idx));
@@ -290,6 +289,58 @@ pub(super) fn handle_key(
             }
             _ => {}
         },
+        // add-dynamic prompt (D): [bind:]port, default 1080
+        _ if app.dyn_input.is_some() => match key.code {
+            KeyCode::Enter => {
+                if let Some((host, text)) = app.dyn_input.take() {
+                    let spec = if text.trim().is_empty() {
+                        "1080".to_string()
+                    } else {
+                        text
+                    };
+                    match crate::watcher::parse_dynamic_spec(&spec) {
+                        Some((bind, port)) => {
+                            if tx
+                                .get(&host)
+                                .map(|s| {
+                                    s.send(Command::AddDynamic(
+                                        host.clone(),
+                                        format!("{bind}:{port}"),
+                                    ))
+                                    .is_ok()
+                                })
+                                .unwrap_or(false)
+                            {
+                                app.flash = Some((
+                                    format!("+ {host}: SOCKS5 on {bind}:{port}"),
+                                    Color::Green,
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+                        None => {
+                            app.flash = Some((
+                                format!("`{spec}` is not a [bind:]port spec"),
+                                Color::Yellow,
+                                Instant::now(),
+                            ))
+                        }
+                    }
+                }
+            }
+            KeyCode::Esc => app.dyn_input = None,
+            KeyCode::Backspace => {
+                if let Some((_, s)) = app.dyn_input.as_mut() {
+                    s.pop();
+                }
+            }
+            KeyCode::Char(c) => {
+                if let Some((_, s)) = app.dyn_input.as_mut() {
+                    s.push(c);
+                }
+            }
+            _ => {}
+        },
         // command palette swallows keys while open; Enter re-dispatches
         // the chosen command as its key equivalent
         _ if app.palette.is_some() => {
@@ -433,8 +484,14 @@ pub(super) fn handle_key(
         _ if app.confirm_drop.is_some() => {
             if key.code == KeyCode::Char('y') {
                 if let Some((host, port, reverse)) = app.confirm_drop.take() {
+                    let dynamic = app
+                        .entries
+                        .iter()
+                        .any(|e| e.host == host && e.fwd.port == port && e.fwd.dynamic);
                     let cmd = if reverse {
                         Command::DropReverse(host.clone(), port)
+                    } else if dynamic {
+                        Command::DropDynamic(host.clone(), port)
                     } else {
                         Command::Drop(host.clone(), port)
                     };
@@ -447,7 +504,11 @@ pub(super) fn handle_key(
             }
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            if app.focus == Focus::Log {
+            if app.focus == Focus::Hosts {
+                let n = app.hosts_list().len();
+                let cur = app.hosts_state.selected().unwrap_or(0);
+                app.select_host_rail((cur + 1).min(n));
+            } else if app.focus == Focus::Log {
                 let n = app.visible_log().len();
                 if n > 0 {
                     let c = app.log_cursor.unwrap_or(n - 1);
@@ -465,7 +526,10 @@ pub(super) fn handle_key(
             }
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            if app.focus == Focus::Log {
+            if app.focus == Focus::Hosts {
+                let cur = app.hosts_state.selected().unwrap_or(0);
+                app.select_host_rail(cur.saturating_sub(1));
+            } else if app.focus == Focus::Log {
                 let n = app.visible_log().len();
                 if n > 0 {
                     let c = app.log_cursor.unwrap_or(n - 1);
@@ -501,6 +565,29 @@ pub(super) fn handle_key(
                 }
             }
         }
+        KeyCode::Char('D') if !app.show_hosts => {
+            let host = app
+                .host_filter
+                .clone()
+                .or_else(|| app.selected_entry().map(|e| e.host.clone()))
+                .or_else(|| {
+                    if app.masters.len() == 1 {
+                        app.masters.keys().next().cloned()
+                    } else {
+                        None
+                    }
+                });
+            match host {
+                Some(h) => app.dyn_input = Some((h, String::new())),
+                None => {
+                    app.flash = Some((
+                        "select a host first — which host gets the SOCKS proxy?".into(),
+                        MUTED,
+                        Instant::now(),
+                    ))
+                }
+            }
+        }
         KeyCode::Char('c') | KeyCode::Char('y') => {
             if app.focus == Focus::Log {
                 let text = app
@@ -521,8 +608,7 @@ pub(super) fn handle_key(
                     }
                 }
             } else if let Some(e) = app.selected_entry() {
-                let flag = if e.fwd.reverse { "-R" } else { "-L" };
-                let cmd = format!("ssh {flag} {} {}", e.fwd.spec(), e.host);
+                let cmd = e.fwd.ssh_command(&e.host);
                 match crate::clipboard::copy_to_clipboard(&cmd) {
                     Ok(()) => app.log.push((
                         Level::Info,
@@ -600,31 +686,30 @@ pub(super) fn handle_key(
             }
         }
         KeyCode::Tab | KeyCode::BackTab => {
-            // shift focus between the forwards list and the log panel;
-            // only meaningful while the log is on screen
-            if app.log_visible() {
-                app.focus = match app.focus {
-                    super::app::Focus::Forwards => super::app::Focus::Log,
-                    super::app::Focus::Log => super::app::Focus::Forwards,
-                };
-                if app.focus == super::app::Focus::Forwards {
-                    app.log_cursor = None;
-                }
+            let wide = app.term_width >= 110;
+            app.focus = match app.focus {
+                Focus::Forwards if wide => Focus::Hosts,
+                Focus::Forwards => Focus::Log,
+                Focus::Hosts => Focus::Log,
+                Focus::Log => Focus::Forwards,
+            };
+            if !app.log_visible() && app.focus == Focus::Log {
+                app.focus = Focus::Forwards;
             }
-        }
-        KeyCode::Char('v') => {
-            app.view = app.view.next();
-            if !app.log_visible() {
-                app.focus = super::app::Focus::Forwards;
+            if app.focus != Focus::Log {
                 app.log_cursor = None;
             }
         }
-        KeyCode::Char('V') => {
-            app.view = app.view.prev();
-            if !app.log_visible() {
-                app.focus = super::app::Focus::Forwards;
-                app.log_cursor = None;
-            }
+        KeyCode::Char('I') => {
+            app.icons = !app.icons;
+            app.flash = Some((
+                format!("process icons {}", if app.icons { "on" } else { "off" }),
+                MUTED,
+                Instant::now(),
+            ));
+        }
+        KeyCode::Char('i') if !app.show_hosts => {
+            app.inspect_overlay = !app.inspect_overlay;
         }
         KeyCode::Char('+') | KeyCode::Char('=') => {
             app.log_level = match app.log_level {
@@ -682,8 +767,8 @@ fn execute_palette(
         PaletteId::PauseHost => KeyCode::Char('p'),
         PaletteId::CopyCommand => KeyCode::Char('c'),
         PaletteId::OpenBrowser => KeyCode::Char('o'),
-        PaletteId::NextView => KeyCode::Char('v'),
-        PaletteId::PrevView => KeyCode::Char('V'),
+        PaletteId::AddDynamic => KeyCode::Char('D'),
+        PaletteId::ToggleIcons => KeyCode::Char('I'),
         PaletteId::ToggleFocus => KeyCode::Tab,
         PaletteId::FilterForwards => KeyCode::Char('/'),
         PaletteId::FilterLog => {
@@ -737,11 +822,12 @@ fn stop_host(app: &mut App, tx: &mut BTreeMap<String, Sender<Command>>, drop_for
 fn change_setting(app: &mut App, tx: &BTreeMap<String, Sender<Command>>, dir: i8) {
     match app.settings_sel {
         0 => {
-            app.view = if dir > 0 {
-                app.view.next()
-            } else {
-                app.view.prev()
-            };
+            app.icons = !app.icons;
+            app.flash = Some((
+                format!("process icons {}", if app.icons { "on" } else { "off" }),
+                MUTED,
+                Instant::now(),
+            ));
         }
         1 => {
             app.log_level = if dir > 0 {
@@ -809,7 +895,7 @@ fn open_in_browser(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::app::{test_app, test_entry, Focus, ViewMode};
+    use super::super::app::{test_app, test_entry, Focus};
     use super::*;
     use crate::watcher::Health;
 
@@ -857,15 +943,6 @@ mod tests {
     }
 
     #[test]
-    fn view_cycle_keys() {
-        let mut app = test_app();
-        key(&mut app, KeyCode::Char('v'));
-        assert_eq!(app.view, ViewMode::Detailed);
-        key(&mut app, KeyCode::Char('V'));
-        assert_eq!(app.view, ViewMode::Normal);
-    }
-
-    #[test]
     fn tab_toggles_focus_only_while_the_log_is_visible() {
         let mut app = test_app();
         app.term_width = 100;
@@ -875,17 +952,18 @@ mod tests {
         assert_eq!(app.focus, Focus::Log);
         key(&mut app, KeyCode::BackTab);
         assert_eq!(app.focus, Focus::Forwards);
-        // compact view hides the log → Tab is a no-op
-        app.view = ViewMode::Compact;
+        // a tiny terminal hides the log → Tab falls back to the list
+        app.term_height = 10;
         key(&mut app, KeyCode::Tab);
         assert_eq!(app.focus, Focus::Forwards);
-        // shrinking to compact while focused drops the focus back
-        app.view = ViewMode::Normal;
+        // on a wide terminal the host rail joins the focus cycle
+        app.term_height = 30;
+        app.term_width = 120;
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Hosts);
         key(&mut app, KeyCode::Tab);
         assert_eq!(app.focus, Focus::Log);
-        app.view = ViewMode::Detailed;
-        key(&mut app, KeyCode::Char('v')); // detailed -> compact hides the log
-        assert_eq!(app.view, ViewMode::Compact);
+        key(&mut app, KeyCode::Tab);
         assert_eq!(app.focus, Focus::Forwards);
     }
 
@@ -1110,6 +1188,51 @@ mod tests {
     }
 
     #[test]
+    fn capital_d_prompts_for_a_dynamic_spec_and_sends_it() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("a", 3000)];
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Char('D'));
+        let (host, _) = app.dyn_input.clone().expect("prompt opened");
+        assert_eq!(host, "a");
+        app.dyn_input.as_mut().unwrap().1 = "127.0.0.1:1081".into();
+        let (_, cmds) = key(&mut app, KeyCode::Enter);
+        assert!(app.dyn_input.is_none());
+        assert!(matches!(
+            cmds.as_slice(),
+            [Command::AddDynamic(h, s)] if h == "a" && s == "127.0.0.1:1081"
+        ));
+        // empty input defaults to 1080, garbage flashes without sending
+        key(&mut app, KeyCode::Char('D'));
+        let (_, cmds) = key(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            cmds.as_slice(),
+            [Command::AddDynamic(_, s)] if s == "127.0.0.1:1080"
+        ));
+        key(&mut app, KeyCode::Char('D'));
+        app.dyn_input.as_mut().unwrap().1 = "nope".into();
+        let (_, cmds) = key(&mut app, KeyCode::Enter);
+        assert!(cmds.is_empty());
+        assert!(app.flash.is_some());
+    }
+
+    #[test]
+    fn drop_on_a_dynamic_forward_sends_drop_dynamic() {
+        let mut app = test_app();
+        let mut e = test_entry("a", 1080);
+        e.fwd.dynamic = true;
+        app.entries = vec![e];
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Char('d'));
+        assert!(app.confirm_drop.is_some());
+        let (_, cmds) = key(&mut app, KeyCode::Char('y'));
+        assert!(matches!(
+            cmds.as_slice(),
+            [Command::DropDynamic(h, 1080)] if h == "a"
+        ));
+    }
+
+    #[test]
     fn parse_reverse_spec_variants() {
         assert_eq!(super::parse_reverse_spec("9090=3000"), Some((9090, 3000)));
         assert_eq!(super::parse_reverse_spec("9090:3000"), Some((9090, 3000)));
@@ -1232,7 +1355,6 @@ mod tests {
     fn bracket_keys_resize_log_panel_within_bounds() {
         let mut app = test_app();
         app.term_height = 24;
-        app.view = ViewMode::Normal; // height 8
         key(&mut app, KeyCode::Char(']'));
         assert_eq!(app.log_height_override, Some(9));
         key(&mut app, KeyCode::Char('['));
@@ -1278,14 +1400,14 @@ mod tests {
     }
 
     #[test]
-    fn settings_view_row_cycles_view_mode() {
+    fn settings_icons_row_toggles_icons() {
         let mut app = test_app();
         app.show_settings = true;
         app.settings_sel = 0;
         key(&mut app, KeyCode::Right);
-        assert_eq!(app.view, ViewMode::Detailed);
+        assert!(app.icons);
         key(&mut app, KeyCode::Left);
-        assert_eq!(app.view, ViewMode::Normal);
+        assert!(!app.icons);
     }
 
     #[test]
@@ -1504,31 +1626,29 @@ mod tests {
     }
 
     #[test]
-    fn mouse_click_maps_to_the_cell_in_the_compact_grid() {
+    fn mouse_click_on_host_rail_selects_and_filters() {
         let mut app = test_app();
-        app.entries = (0..6)
-            .map(|i| test_entry(&format!("h{i}"), 8000 + i as u16))
-            .collect();
-        app.list_area = ratatui::layout::Rect::new(0, 0, 80, 10);
-        app.compact_cols = 3;
-        app.compact_col_w = 20;
-        let click = |app: &mut App, col, row| {
+        app.masters.insert("a".into(), Health::Up);
+        app.masters.insert("b".into(), Health::Up);
+        app.entries = vec![test_entry("a", 8000), test_entry("b", 9000)];
+        app.hosts_area = ratatui::layout::Rect::new(0, 0, 22, 10);
+        let click = |app: &mut App, row| {
             handle_mouse(
                 app,
                 MouseEvent {
                     kind: MouseEventKind::Down(MouseButton::Left),
-                    column: col,
+                    column: 2,
                     row,
                     modifiers: KeyModifiers::NONE,
                 },
             );
         };
-        click(&mut app, 21 + 1, 1); // row 0, cell 1 → entry 1
-        assert_eq!(app.list_state.selected(), Some(1));
-        click(&mut app, 41 + 1, 2); // row 1, cell 2 → entry 5
-        assert_eq!(app.list_state.selected(), Some(5));
-        click(&mut app, 1, 3); // row 2 would be entry 6 — out of range
-        assert_eq!(app.list_state.selected(), Some(5));
+        click(&mut app, 2); // row 1 = host "a"
+        assert_eq!(app.host_filter.as_deref(), Some("a"));
+        assert_eq!(app.visible().len(), 1);
+        click(&mut app, 1); // row 0 = all hosts
+        assert_eq!(app.host_filter, None);
+        assert_eq!(app.visible().len(), 2);
     }
 
     #[test]
@@ -1537,14 +1657,14 @@ mod tests {
         // Ctrl-K opens; typing filters; Enter re-dispatches the command
         key(&mut app, KeyCode::Char(':'));
         assert!(app.palette.is_some());
-        for c in ['v', 'i', 'e', 'w'] {
+        for c in ['i', 'c', 'o', 'n', 's'] {
             key(&mut app, KeyCode::Char(c));
         }
         let (quit, _) = key(&mut app, KeyCode::Enter);
         assert!(!quit);
         assert!(app.palette.is_none());
-        assert_eq!(app.view, ViewMode::Detailed); // "next view mode" ran
-                                                  // Ctrl-K also opens; Esc closes without running anything
+        assert!(app.icons); // "toggle icons" ran
+                            // Ctrl-K also opens; Esc closes without running anything
         let ctrl_k = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
         let (tx, _rx) = std::sync::mpsc::channel();
         let mut map = BTreeMap::new();
@@ -1605,7 +1725,6 @@ mod tests {
     fn mouse_drag_resizes_log_panel() {
         let mut app = test_app();
         app.term_height = 24;
-        app.view = ViewMode::Normal; // log height 8, border row 15
         app.log_area = ratatui::layout::Rect::new(0, 15, 80, 8);
         let ev = |kind, row| MouseEvent {
             kind,
