@@ -51,13 +51,22 @@ PREV_TAG=$(git tag --sort=-v:refname | sed -n '2p' || true)
 ARCHIVE="wicket-$TAG-linux-x86_64.tar.gz"
 cp target/release/wicket "target/release/wicket-$TAG"
 strip "target/release/wicket-$TAG" 2>/dev/null || true
-tar -C target/release -czf "target/$ARCHIVE" "wicket-$TAG"
-rm "target/release/wicket-$TAG"
+cp contrib/install.sh target/release/install.sh
+cp README.md target/release/README.md
+tar -C target/release -czf "target/$ARCHIVE" "wicket-$TAG" install.sh README.md
+rm "target/release/wicket-$TAG" target/release/install.sh target/release/README.md
+
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd target && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256")
+else
+    (cd target && shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256")
+fi
 
 tea releases create --tag "$TAG" --target main \
     --title "wicket $TAG" \
     --note-file "$NOTES_FILE" \
-    --asset "target/$ARCHIVE"
+    --asset "target/$ARCHIVE" \
+    --asset "target/$ARCHIVE.sha256"
 
 rm -f "$NOTES_FILE"
 echo "released $TAG with $ARCHIVE"
