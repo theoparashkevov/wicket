@@ -1,0 +1,37 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+
+const keys = [
+  ['q', 'Quit (forwards survive via ControlPersist)'],
+  ['↑ / ↓ or j / k', 'Select forward, host, or log line'],
+  ['Enter', 'Port-details modal for the selected forward'],
+  ['A / R / D', 'Add local (-L) / reverse (-R) / dynamic SOCKS (-D) forward'],
+  ['d', 'Drop selected forward'],
+  ['Tab / Shift-Tab', 'Cycle focus: hosts → forwards → log'],
+  ['/', 'Filter forwards or log'],
+  ['a', 'Retry a port-conflicted forward on a free local port'],
+  ['m', 'Restart master and re-forward'],
+  ['p', 'Pause / resume watching'],
+  ['u', 'Check for updates / install when offered'],
+  ['I / i', 'Toggle icons / inspector on narrow terminals'],
+  ['c or y', 'Copy ssh command (or log line when log is focused)'],
+  ['?', 'Actions sheet; Ctrl-K opens the command palette'],
+  ['right-click', 'Context menu on a forward row or host'],
+];
+---
+<BaseLayout title="Keyboard and mouse — wicket" description="wicket keybindings and mouse interactions.">
+  <section class="prose">
+    <h1>Keyboard and mouse</h1>
+    <p class="sub">Keyboard and mouse are both first-class. Click rows, host rail items, action panels, footer suggestions and modal buttons; right-click opens a context menu.</p>
+    <table>
+      <thead><tr><th>Key</th><th>Action</th></tr></thead>
+      <tbody>
+        {keys.map(([key, action]) => (
+          <tr><td><code>{key}</code></td><td>{action}</td></tr>
+        ))}
+      </tbody>
+    </table>
+    <h2>Actions and suggestions</h2>
+    <p>The footer shows host health and up to three clickable suggestions ranked by context and how often you use each action. The side Actions panel lists the current context's actions and scrolls with the wheel. Suggestion counts persist best-effort in the state directory.</p>
+  </section>
+</BaseLayout>

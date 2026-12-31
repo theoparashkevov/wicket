@@ -1,0 +1,47 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import Features from '../components/Features.astro';
+
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+const url = (path = '') => `${base}${path}`;
+---
+<BaseLayout title="wicket — the port-forwarding companion your ssh config deserves">
+  <section class="hero">
+    <img class="banner" src={url('assets/banner.svg')} alt="wicket — auto-discovered listeners, process-aware ports, dynamic SOCKS" />
+    <div class="badges">
+      <a href="https://github.com/theoparashkevov/wicket/releases"><img src="https://img.shields.io/github/v/release/theoparashkevov/wicket" alt="latest release" /></a>
+      <a href="https://github.com/theoparashkevov/wicket/stargazers"><img src="https://img.shields.io/github/stars/theoparashkevov/wicket" alt="stars" /></a>
+    </div>
+    <p class="tagline">the port-forwarding companion your ssh config deserves.</p>
+    <p class="lede">
+      Start an app on a remote host; within seconds it is reachable on <code>localhost</code>.
+      Stop the app and the forward disappears. One Rust binary, driven by OpenSSH.
+    </p>
+    <div class="actions-row">
+      <a class="btn" href={url('install/')}>Get started</a>
+      <a class="btn secondary" href="https://github.com/theoparashkevov/wicket/releases">Download latest release</a>
+    </div>
+  </section>
+
+  <Features />
+
+  <section class="block">
+    <h2>Ready in three commands</h2>
+    <p class="sub">Everything multiplexes over the ControlMaster you already have configured in <code>~/.ssh/config</code>.</p>
+    <pre># add to the host's stanza in ~/.ssh/config:
+ControlMaster auto
+ControlPath ~/.ssh/cm-%r@%h:%p
+ControlPersist 30m
+
+# then run
+wicket dev-teo</pre>
+    <div class="pills">
+      <span class="pill">-L local forwards</span>
+      <span class="pill">-R reverse forwards</span>
+      <span class="pill">-D SOCKS5 proxies</span>
+      <span class="pill">Nerd Font icons (opt-out)</span>
+      <span class="pill">mouse + keyboard first-class</span>
+    </div>
+  </section>
+</BaseLayout>

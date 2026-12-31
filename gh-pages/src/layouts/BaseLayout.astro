@@ -1,0 +1,48 @@
+---
+import '../styles/global.css';
+
+const { title, description = 'wicket — auto SSH port-forwarding TUI' } = Astro.props;
+const rawBase = import.meta.env.BASE_URL;
+const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+const url = (path = '') => `${base}${path}`;
+---
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content={description} />
+  <link rel="icon" href={url('favicon.svg')} type="image/svg+xml" />
+  <title>{title}</title>
+</head>
+<body>
+  <header class="site">
+    <div class="nav">
+      <a class="brand" href={url()}>
+        <img src={url('assets/logo.svg')} alt="wicket logo" />
+        <span>wicket</span>
+      </a>
+      <nav>
+        <a href={url()}>Overview</a>
+        <a href={url('install/')}>Install</a>
+        <a href={url('configuration/')}>Configuration</a>
+        <a href={url('keys/')}>Keys</a>
+        <a href="https://github.com/theoparashkevov/wicket/releases">Releases</a>
+      </nav>
+    </div>
+  </header>
+  <main>
+    <slot />
+  </main>
+  <footer class="site">
+    <div class="wrap">
+      <span>wicket — built with OpenSSH, for OpenSSH.</span>
+      <span>
+        <a href="https://github.com/theoparashkevov/wicket">GitHub</a>
+        {' · '}
+        <a href="https://github.com/theoparashkevov/wicket/blob/main/README.md">README</a>
+      </span>
+    </div>
+  </footer>
+</body>
+</html>
