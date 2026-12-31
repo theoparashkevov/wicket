@@ -4,7 +4,7 @@
 use super::actions::ACTIONS;
 use super::app::{
     effective_log_height, fmt_bytes, fmt_elapsed, fmt_total, palette_matches, resize_hover, App,
-    Focus, FwdKind, Region, SortMode, Target, ACCENT, MUTED, PALETTE_COMMANDS,
+    Focus, FwdKind, Region, SortMode, Target, ACCENT, MUTED, PALETTE_COMMANDS, VIEWS,
 };
 use crate::watcher::{Health, Level};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -88,17 +88,26 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let show_log = !small;
     let log_height = if small { 3 } else { effective_log_height(app) };
 
-    let header_area = if app.view_titles {
-        Rect::new(area.x, area.y, area.width, 1)
+    let header_h = if app.view_titles {
+        if small || area.height < 32 {
+            2
+        } else {
+            3
+        }
+    } else {
+        0
+    };
+    let header_area = if header_h > 0 {
+        Rect::new(area.x, area.y, area.width, header_h)
     } else {
         Rect::default()
     };
-    let body = if app.view_titles {
+    let body = if header_h > 0 {
         Rect::new(
             area.x,
-            area.y + 1,
+            area.y + header_h,
             area.width,
-            area.height.saturating_sub(1),
+            area.height.saturating_sub(header_h),
         )
     } else {
         area
@@ -113,12 +122,12 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         .split(body);
 
     // dashboard layout: host rail | port table | inspector, log underneath
-    let wide = area.width >= 110 && !app.show_hosts && !small;
+    let wide = area.width >= 110 && !app.showing_hosts() && !small;
     let mut hosts_chunk = Rect::default();
     let mut table_chunk = chunks[0];
     let mut card_chunk = None;
     let mut actions_chunk = None;
-    if !app.show_hosts {
+    if !app.showing_hosts() {
         if wide {
             let horiz = Layout::default()
                 .direction(Direction::Horizontal)
@@ -132,7 +141,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             table_chunk = horiz[1];
             let right = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(10), Constraint::Length(5)])
+                .constraints([Constraint::Min(10), Constraint::Length(4)])
                 .split(horiz[2]);
             card_chunk = Some(right[0]);
             actions_chunk = Some(right[1]);
@@ -173,20 +182,54 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     }
 
     if !header_area.is_empty() {
-        let pill = |text: &str, color: Color| {
-            Span::styled(
-                text.to_string(),
+        let row_y = header_area.y + if header_h >= 3 { 1 } else { 0 };
+        let mut spans: Vec<Span> = Vec::new();
+        let mut x = header_area.x + 2usize as u16;
+        spans.push(Span::raw("  "));
+        let right = header_area.x + header_area.width;
+        for (i, view) in VIEWS.iter().enumerate() {
+            let active = app.view == *view;
+            let hovered = app.hover == Some(Target::ViewTab(i));
+            let style = if active {
                 Style::default()
                     .fg(Color::Black)
-                    .bg(color)
-                    .add_modifier(Modifier::BOLD),
-            )
-        };
-        let mut spans: Vec<Span> = Vec::new();
-        if app.show_hosts {
-            spans.push(pill(" HOSTS ", ACCENT));
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else if hovered {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(MUTED)
+            };
+            let label = format!(" {} ", view.label());
+            let w = Span::raw(&label).width() as u16;
+            spans.push(Span::styled(label, style));
+            if x < right {
+                app.regions.push(Region {
+                    rect: Rect::new(x, row_y, w.min(right - x), 1),
+                    target: Target::ViewTab(i),
+                });
+            }
+            x = x.saturating_add(w);
+            if active {
+                app.view_anchor = (x.saturating_sub(w), row_y + 1);
+                let chev = "▾ ";
+                let cw = Span::raw(chev).width() as u16;
+                spans.push(Span::styled(chev, style));
+                if x < right {
+                    app.regions.push(Region {
+                        rect: Rect::new(x, row_y, cw.min(right - x), 1),
+                        target: Target::ViewChevron,
+                    });
+                }
+                x = x.saturating_add(cw);
+            }
+            spans.push(Span::raw("  "));
+            x = x.saturating_add(2);
+        }
+        spans.push(Span::styled("│ ", Style::default().fg(MUTED)));
+        if app.showing_hosts() {
             spans.push(Span::styled(
-                format!("  ~/.ssh/config · {} aliases  ", app.ssh_hosts.len()),
+                format!("~/.ssh/config · {} aliases   ", app.ssh_hosts.len()),
                 Style::default().fg(Color::White),
             ));
             spans.push(Span::styled(
@@ -194,9 +237,8 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 Style::default().fg(MUTED),
             ));
         } else {
-            spans.push(pill(" PORTS ", ACCENT));
             spans.push(Span::styled(
-                format!("  {}  ", app.host_filter.as_deref().unwrap_or("all hosts")),
+                format!("{}   ", app.host_filter.as_deref().unwrap_or("all hosts")),
                 Style::default().fg(Color::White),
             ));
             spans.push(Span::styled("panes  ", Style::default().fg(MUTED)));
@@ -221,9 +263,24 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             }
         }
         f.render_widget(
-            Paragraph::new(truncate_line(Line::from(spans), area.width as usize)),
-            header_area,
+            Paragraph::new(truncate_line(Line::from(spans), header_area.width as usize)),
+            Rect::new(header_area.x, row_y, header_area.width, 1),
         );
+        if header_h >= 2 {
+            let rule = "─".repeat(header_area.width as usize);
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    rule,
+                    Style::default().fg(Color::Rgb(30, 41, 59)),
+                )),
+                Rect::new(
+                    header_area.x,
+                    header_area.y + header_h - 1,
+                    header_area.width,
+                    1,
+                ),
+            );
+        }
     }
 
     // --- host rail ---
@@ -299,7 +356,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     }
 
     // --- port table / host browser ---
-    if app.show_hosts {
+    if app.showing_hosts() {
         let items: Vec<ListItem> = app
             .ssh_hosts
             .iter()
@@ -811,6 +868,11 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         app.modal_area = area;
         app.regions.extend(regs);
     }
+    if let Some(sel) = app.view_menu {
+        let (area, regs) = render_view_menu(f, app, sel);
+        app.modal_area = area;
+        app.regions.extend(regs);
+    }
     if let Some(release) = app.update_modal.clone() {
         let (area, regs) = render_update_modal(f, &release, &app.update_status, app.hover);
         app.modal_area = area;
@@ -878,6 +940,66 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             app.askpass_max,
         );
     }
+}
+
+fn render_view_menu(f: &mut ratatui::Frame, app: &App, sel: usize) -> (Rect, Vec<Region>) {
+    use ratatui::widgets::Clear;
+    let width = 34u16.min(f.area().width.saturating_sub(2)).max(18);
+    let height = VIEWS.len() as u16 + 2;
+    let x = app.view_anchor.0.min(f.area().width.saturating_sub(width));
+    let y = app
+        .view_anchor
+        .1
+        .min(f.area().height.saturating_sub(height));
+    let area = Rect::new(x, y, width, height);
+    let mut lines = Vec::new();
+    let mut regs = Vec::new();
+    for (i, view) in VIEWS.iter().enumerate() {
+        let active = app.view == *view;
+        let selected = i == sel;
+        lines.push(
+            Line::from(vec![
+                Span::styled(
+                    if selected { " › " } else { "   " },
+                    Style::default().fg(ACCENT),
+                ),
+                Span::styled(
+                    if active { "● " } else { "○ " },
+                    Style::default().fg(if active { ACCENT } else { MUTED }),
+                ),
+                Span::styled(
+                    format!("{:<10}", view.label()),
+                    if selected {
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Span::styled(format!("key: {}", view.key()), Style::default().fg(MUTED)),
+            ])
+            .style(if selected {
+                Style::default().bg(Color::Rgb(30, 41, 59))
+            } else {
+                Style::default()
+            }),
+        );
+        regs.push(Region {
+            rect: Rect::new(
+                area.x + 1,
+                area.y + 1 + i as u16,
+                area.width.saturating_sub(2),
+                1,
+            ),
+            target: Target::ViewMenuItem(i),
+        });
+    }
+    let block = Block::default()
+        .title(" switch view ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    (area, regs)
 }
 
 fn render_context_menu(
@@ -2567,7 +2689,7 @@ fn render_help(f: &mut ratatui::Frame, app: &App) -> (Rect, Vec<Region>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::app::{test_app, test_entry, App};
+    use super::super::app::{test_app, test_entry, App, View};
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
@@ -2801,7 +2923,7 @@ mod tests {
     #[test]
     fn host_browser_lists_aliases_and_mux_state() {
         let mut app = test_app();
-        app.show_hosts = true;
+        app.set_view(View::Hosts);
         app.ssh_hosts = vec![crate::sshconfig::HostEntry {
             alias: "dev-a".into(),
             hostname: Some("10.0.0.5".into()),
@@ -3292,12 +3414,12 @@ mod tests {
         assert!(s.contains("PORTS"));
         assert!(s.contains("dev-a"));
         assert!(s.contains("forwards"));
-        app.show_hosts = true;
+        app.set_view(View::Hosts);
         let s = draw(&mut app, 120, 30);
         assert!(s.contains("HOSTS"));
         assert!(s.contains("x disconnect"));
         // turning the setting off removes the header row entirely
-        app.show_hosts = false;
+        app.set_view(View::Ports);
         app.view_titles = false;
         let s = draw(&mut app, 120, 30);
         assert!(!s.contains("PORTS"));
@@ -3307,5 +3429,33 @@ mod tests {
         for row in s.lines() {
             assert!(row.chars().count() <= 80);
         }
+    }
+
+    #[test]
+    fn header_tabs_are_clickable_and_view_dropdown_renders() {
+        let mut app = test_app();
+        let s = draw(&mut app, 120, 32);
+        assert!(s.contains("PORTS"));
+        assert!(s.contains("HOSTS"));
+        assert!(s.contains("▾"));
+        assert!(app
+            .regions
+            .iter()
+            .any(|r| matches!(r.target, Target::ViewTab(0))));
+        assert!(app
+            .regions
+            .iter()
+            .any(|r| matches!(r.target, Target::ViewChevron)));
+        app.view_menu = Some(0);
+        let s = draw(&mut app, 120, 32);
+        assert!(s.contains("switch view"));
+        assert!(app
+            .regions
+            .iter()
+            .any(|r| matches!(r.target, Target::ViewMenuItem(0))));
+        assert!(app
+            .regions
+            .iter()
+            .any(|r| matches!(r.target, Target::ViewMenuItem(1))));
     }
 }

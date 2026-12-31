@@ -187,9 +187,11 @@ watcher thread per host; the TUI routes commands by host).
   ControlPersist; the watcher exits on `Command::Stop`). With no host given
   anywhere (args/config), the TUI starts in the browser instead of exiting.
   Connecting from the browser closes it and jumps to the PORTS view filtered
-  to the new host. `view_titles` (default on) shows a top `PORTS`/`HOSTS`
-  heading plus the focused pane (`hosts · forwards · log`) and the host's
-  `x disconnect` hint.
+  to the new host. `view_titles` (default on) shows a padded header with
+  clickable `PORTS`/`HOSTS` view tabs (active tab/`▾`/`v` opens the view
+  dropdown; inactive tab switches directly) plus the focused pane
+  (`hosts · forwards · log`) and the host's `x disconnect` hint. Views come
+  from `app::VIEWS` / `App::view` so adding a third view is one enum entry.
 
 ## Operational notes
 
