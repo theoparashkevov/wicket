@@ -486,6 +486,20 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                     let len = app.active_list_len();
                     if idx < len {
                         app.list_state.select(Some(idx));
+                        if let Some(entry) = app.selected_port_entry() {
+                            let host = if entry.source == crate::explorer::PortSource::Remote {
+                                entry.host.clone()
+                            } else {
+                                app.host_filter.clone().unwrap_or_else(|| "local".into())
+                            };
+                            app.context_menu = Some(ContextMenu {
+                                host,
+                                items: vec![ContextItem::ForwardPort],
+                                x: m.column,
+                                y: m.row,
+                                sel: 0,
+                            });
+                        }
                     }
                 }
                 Some(Target::Pane(focus)) => {
