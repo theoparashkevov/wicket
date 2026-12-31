@@ -89,7 +89,8 @@ wicket --host dev-teo --poll 3    # same thing via the flag
   setting, default on).
 - Host rail with health, pause state and counts; wide terminals also get an
   inspector and a clickable Actions panel. Connecting from the host browser
-  jumps straight to that host's ports view.
+  stays there (password prompts included) and jumps to that host's ports
+  view once the connection is actually up.
 - A port table that shows app/process icons, local port, target, connection
   count, traffic rate and age.
 - A resizable log, filterable and scrollable, with line-level details.
