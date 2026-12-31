@@ -217,7 +217,9 @@ watcher thread per host; the TUI routes commands by host).
   against its `.sha256` asset before the current binary is replaced; on
   failure the old binary is restored. Headless mode only logs availability.
 - Forward failures are classified (`BindFailure`: port in use, permission
-  denied, remote refusal, other) from ssh stderr. In-use/permission failures
+  denied, remote refusal, other) from ssh stderr; generic "Port forwarding
+  failed" responses are re-checked against the local listener table so an
+  occupied local port is not mistaken for remote refusal. In-use/permission failures
   are permanent (no 30s auto-retry) and show the full stderr plus the local
   port owner / remote listener in the inspector and port-details modal;
   `a` rebinds on an unprivileged local port, config `map` is the permanent
