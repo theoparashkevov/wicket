@@ -4,7 +4,7 @@
 use super::actions::ACTIONS;
 use super::app::{
     effective_log_height, in_resize_grab_zone, palette_matches, set_log_height_at, AddForm, App,
-    ContextItem, ContextMenu, FilterTarget, Focus, FwdKind, PaletteId, Target, View, MUTED,
+    ContextItem, ContextMenu, FilterTarget, Focus, FwdKind, PaletteId, Target, MUTED,
     PALETTE_COMMANDS,
 };
 use super::render::SETTINGS_ROWS;
@@ -1409,7 +1409,7 @@ fn open_in_browser(url: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::app::{test_app, test_entry, Focus, Region, Target};
+    use super::super::app::{test_app, test_entry, Focus, Region, Target, View};
     use super::*;
     use crate::watcher::Health;
 
