@@ -328,6 +328,27 @@ fn clean_ssh_error(stderr: &str) -> String {
 }
 
 /// classify an `ssh -O forward` failure, preserving the raw detail separately
+/// classify and, for generic "Port forwarding failed" responses, check the
+/// local listener table so an in-use local port is not mistaken for remote
+/// refusal (OpenSSH's multiplexed error is deliberately generic).
+fn classify_with_owner(
+    stderr: &str,
+    local_port: u16,
+) -> (BindFailure, Option<crate::process::ProcInfo>) {
+    let mut kind = classify_add_error(stderr, local_port);
+    let mut owner = None;
+    if kind == BindFailure::Other {
+        if let Some(p) = crate::process::local_port_owner(local_port) {
+            kind = BindFailure::PortInUse;
+            owner = Some(p);
+        }
+    }
+    if kind == BindFailure::PortInUse {
+        owner = owner.or_else(|| crate::process::local_port_owner(local_port));
+    }
+    (kind, owner)
+}
+
 fn classify_add_error(stderr: &str, local_port: u16) -> BindFailure {
     let lower = stderr.to_lowercase();
     if lower.contains("already in use") {
@@ -993,16 +1014,35 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             changed = true;
                         }
                         Err(err) => {
-                            let kind = classify_add_error(&err, fwd.local_port());
+                            let (kind, owner) = classify_with_owner(&err, fwd.local_port());
+                            // privileged local ports can't bind without root:
+                            // auto-map to a free unprivileged local port once
+                            if kind == BindFailure::PermissionDenied
+                                && fwd.local_port() < 1024
+                                && fwd.alt_local.is_none()
+                            {
+                                if let Some(alt) = pick_free_port(&fwd.bind, p) {
+                                    let mut alt_fwd = fwd.clone();
+                                    alt_fwd.alt_local = Some(alt);
+                                    alt_fwd.attempts += 1;
+                                    if ssh.add_forward(&alt_fwd.spec()).is_ok() {
+                                        let _ = tx.send(Event::Log(
+                                            host.clone(),
+                                            Level::Info,
+                                            format!(
+                                                "forwarded   :{p}   (on local :{alt}; privileged local port auto-mapped)"
+                                            ),
+                                        ));
+                                        lp.registry.insert(p, alt_fwd);
+                                        changed = true;
+                                        continue;
+                                    }
+                                }
+                            }
                             let conflict = kind == BindFailure::PortInUse;
                             let first = !lp.registry.contains_key(&p)
                                 || prev.and_then(|f| f.bind_failure) != Some(kind);
                             let detail = clean_ssh_error(&err);
-                            let owner = if conflict {
-                                crate::process::local_port_owner(fwd.local_port())
-                            } else {
-                                None
-                            };
                             let message = match kind {
                                 BindFailure::PortInUse => {
                                     let mut m = format!(
@@ -1323,11 +1363,20 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             ));
                         }
                         Err(e) => {
-                            let kind = classify_add_error(&e, existing.local_port());
+                            let (kind, owner) = classify_with_owner(&e, existing.local_port());
                             existing.conflict = kind == BindFailure::PortInUse;
                             existing.bind_failure = Some(kind);
                             let detail = clean_ssh_error(&e);
-                            existing.error = Some(format!("{:?}: {detail}", kind));
+                            existing.error = Some(if let Some(o) = owner {
+                                format!(
+                                    "local port {} in use by {}{}: {detail}",
+                                    existing.local_port(),
+                                    o.name,
+                                    o.pid.map(|i| format!(" pid {i}")).unwrap_or_default()
+                                )
+                            } else {
+                                format!("{:?}: {detail}", kind)
+                            });
                             existing.error_since = Some(Instant::now());
                         }
                     }
@@ -1443,11 +1492,20 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             ));
                         }
                         Err(e) => {
-                            let kind = classify_add_error(&e, existing.local_port());
+                            let (kind, owner) = classify_with_owner(&e, existing.local_port());
                             existing.conflict = kind == BindFailure::PortInUse;
                             existing.bind_failure = Some(kind);
                             let detail = clean_ssh_error(&e);
-                            existing.error = Some(format!("{:?}: {detail}", kind));
+                            existing.error = Some(if let Some(o) = owner {
+                                format!(
+                                    "local port {} in use by {}{}: {detail}",
+                                    existing.local_port(),
+                                    o.name,
+                                    o.pid.map(|i| format!(" pid {i}")).unwrap_or_default()
+                                )
+                            } else {
+                                format!("{:?}: {detail}", kind)
+                            });
                             existing.error_since = Some(Instant::now());
                         }
                     }
@@ -1490,11 +1548,20 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                     ));
                 }
                 Err(e) => {
-                    let kind = classify_add_error(&e, fwd.local_port());
+                    let (kind, owner) = classify_with_owner(&e, fwd.local_port());
                     fwd.conflict = kind == BindFailure::PortInUse;
                     fwd.bind_failure = Some(kind);
                     let detail = clean_ssh_error(&e);
-                    fwd.error = Some(format!("{:?}: {detail}", kind));
+                    fwd.error = Some(if let Some(o) = owner {
+                        format!(
+                            "local port {} already in use by {}{}",
+                            fwd.local_port(),
+                            o.name,
+                            o.pid.map(|i| format!(" pid {i}")).unwrap_or_default()
+                        )
+                    } else {
+                        format!("{:?}: {detail}", kind)
+                    });
                     fwd.error_since = Some(Instant::now());
                     let _ = tx.send(Event::Log(
                         host.clone(),
@@ -3325,5 +3392,17 @@ exit 0
         assert!(!fwd.auto_retry());
         fwd.bind_failure = Some(BindFailure::Other);
         assert!(fwd.auto_retry());
+    }
+
+    #[test]
+    fn generic_forward_failure_detects_local_owner() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0u16)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (kind, owner) = classify_with_owner(
+            "mux_client_forward: forwarding request failed: Port forwarding failed",
+            port,
+        );
+        assert_eq!(kind, BindFailure::PortInUse);
+        assert!(owner.is_some(), "expected the test process to own :{port}");
     }
 }
