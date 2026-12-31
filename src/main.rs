@@ -16,13 +16,13 @@ use std::time::Duration;
 const USAGE: &str = "wicket — auto SSH port-forwarding TUI (VS Code Remote-style)
 
 USAGE:
-    wicket <host> [<host>...] [--host <host>]... [--poll <seconds>]
+    wicket [HOST]... [OPTIONS]
 
-ARGS:
-    host                ssh config alias (same as --host)
+HOSTS:
+    positional ssh-config aliases to watch (same as repeatable --host)
 
 OPTIONS:
-    --host <host>       ssh config alias to watch (repeatable)
+    --host <alias>      ssh config alias to watch (repeatable)
     --poll <seconds>    seconds between listener scans [default: 5]
     --headless          no TUI: log to stdout, run until killed
                         (for systemd/tmux; forwards survive via ControlPersist)
@@ -31,7 +31,11 @@ OPTIONS:
 
 Hosts must exist in ~/.ssh/config with ControlMaster/ControlPath configured.
 Multiple hosts can be watched at once; all forwards appear in one list.
-With no host given, wicket opens the ~/.ssh/config host browser to pick one.";
+With no host given, wicket opens the ~/.ssh/config host browser to pick one.
+
+ENVIRONMENT:
+    XDG_CONFIG_HOME     config root (fallback ~/.config)
+    XDG_STATE_HOME      state/log root (fallback ~/.local/state)";
 
 fn fail(msg: &str) -> ! {
     eprintln!("wicket: {msg}\n\n{USAGE}");
@@ -48,10 +52,25 @@ fn sshconfig_import_matches(pattern: &str) -> Vec<String> {
 }
 
 fn print_usage() {
-    println!(
-        "{USAGE}\n\nConfig: {} (keys: host, hosts, poll, view, log_level, include, exclude, notify; CLI flags override)",
-        config::path().display()
-    );
+    println!("{USAGE}");
+    println!();
+    println!("CONFIG FILE: {}", config::path().display());
+    println!("  keys: host, hosts, import, poll, per-host poll/bind/map/remote/dynamic,",);
+    println!("        include, exclude, forward_always, notify, icons, auto_update,",);
+    println!("        view_titles, log_level, askpass_max");
+    println!();
+    println!("LOG FILES: {}", config::log_dir().display());
+    println!("  session: wicket-YYYYMMDDHHMMSS.log (resumed per local calendar day)");
+    println!("  every log line is mirrored here in both TUI and headless mode");
+    println!();
+    println!("STATE DIR: {}", config::log_dir().display());
+    println!("  actions        usage-ranked suggestion counts");
+    println!("  update         skipped update version");
+    println!();
+    println!("EXAMPLES:");
+    println!("  wicket dev-box");
+    println!("  wicket --host dev-box --host prod --poll 3");
+    println!("  wicket --headless");
 }
 
 /// parse CLI args (without argv[0]); Err carries the message for `fail`
