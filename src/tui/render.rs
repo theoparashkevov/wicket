@@ -352,7 +352,9 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             let (mark, mark_color) = if waiting {
                 ("⏳", Color::Yellow)
             } else if fwd.error.is_some() {
-                if fwd.conflict {
+                if fwd.conflict
+                    || fwd.bind_failure == Some(crate::watcher::BindFailure::PermissionDenied)
+                {
                     ("✖", Color::Red)
                 } else {
                     ("⚠", Color::Yellow)
@@ -1008,6 +1010,33 @@ fn render_details_modal(f: &mut ratatui::Frame, app: &App) -> (Rect, Vec<Region>
         ));
         lines.push(Line::from(""));
 
+        if let Some(err) = &fwd.error {
+            lines.push(section_line("ERROR"));
+            lines.extend(kv_wrapped("detail", err, inner_w));
+            let hint = if fwd.conflict {
+                "local port is held by another process · press a for a free local port >=1024, drop it with d, or set a map like 80=8080"
+            } else if fwd.bind_failure == Some(crate::watcher::BindFailure::PermissionDenied) {
+                "privileged/busy local port · press a to retry on an unprivileged port, add with a local port >=1024, or set map in config"
+            } else if fwd.bind_failure == Some(crate::watcher::BindFailure::Remote) {
+                "the remote sshd refused forwarding · check AllowTcpForwarding in the host's sshd_config"
+            } else {
+                "transient failure · wicket retries automatically every 30s"
+            };
+            lines.extend(kv_wrapped("fix", hint, inner_w));
+            if let Some(p) = &fwd.remote_proc {
+                lines.extend(kv_wrapped(
+                    "remote",
+                    &format!(
+                        "listener is {}{}",
+                        p.name,
+                        p.pid.map(|i| format!(" (pid {i})")).unwrap_or_default()
+                    ),
+                    inner_w,
+                ));
+            }
+            lines.push(Line::from(""));
+        }
+
         lines.push(section_line("REMOTE LISTENER"));
         match &fwd.remote_proc {
             Some(p) => {
@@ -1414,13 +1443,157 @@ fn render_plain_update_result(
     (area, Vec::new())
 }
 
+fn field_help(form: &super::app::AddForm, fi: usize) -> &'static str {
+    match fi {
+        0 => "local -L exposes a remote port here; reverse -R exposes a local port there; dynamic -D is a SOCKS5 proxy",
+        1 => "which watched ssh host carries the tunnel",
+        2 => "local address to bind (127.0.0.1 = this machine only, 0.0.0.0 = LAN)",
+        3 => {
+            if form.kind == FwdKind::Reverse {
+                "local port on this machine that receives the remote traffic"
+            } else {
+                "port opened on this machine (below 1024 needs root)"
+            }
+        }
+        4 => "host the ssh side connects to (127.0.0.1 = the remote host itself)",
+        5 => {
+            if form.kind == FwdKind::Reverse {
+                "port exposed on the remote host"
+            } else {
+                "port the app listens on remotely"
+            }
+        }
+        _ => "",
+    }
+}
+
+fn add_example_lines(form: &super::app::AddForm, width: usize) -> Vec<Line<'static>> {
+    let host = if form.host.is_empty() {
+        "dev-teo"
+    } else {
+        &form.host
+    };
+    let bind = if form.bind.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        form.bind.trim()
+    };
+    let local = if form.local.trim().is_empty() {
+        match form.kind {
+            FwdKind::Local => "8080".to_string(),
+            FwdKind::Reverse => "3000".to_string(),
+            FwdKind::Dynamic => "1080".to_string(),
+        }
+    } else {
+        form.local.trim().to_string()
+    };
+    let rhost = if form.rhost.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        form.rhost.trim()
+    };
+    let rport = if form.rport.trim().is_empty() {
+        match form.kind {
+            FwdKind::Local => "3000".to_string(),
+            FwdKind::Reverse => "9090".to_string(),
+            FwdKind::Dynamic => "8080".to_string(),
+        }
+    } else {
+        form.rport.trim().to_string()
+    };
+    let (title, flow, steps): (&str, String, [&str; 3]) = match form.kind {
+        FwdKind::Local => (
+            "browse a remote dev server",
+            format!("{bind}:{local} (this machine)  ──ssh──▶  {host} {rhost}:{rport}",),
+            [
+                "you open http://localhost in a browser or curl",
+                "wicket listens locally and tunnels through the ssh master",
+                "the remote app on {rhost}:{rport} answers over the tunnel",
+            ],
+        ),
+        FwdKind::Reverse => (
+            "let the remote side reach your app",
+            format!("{host}:{rport} (remote)  ──ssh──▶  {bind}:{local} (this machine)",),
+            [
+                "a process on the remote host connects to its localhost:{rport}",
+                "wicket forwards that connection back over ssh",
+                "your app listening on this machine at {bind}:{local} answers",
+            ],
+        ),
+        FwdKind::Dynamic => (
+            "SOCKS5 proxy through the remote host",
+            format!("app ──socks5://{bind}:{local}──▶  {host}  ──▶  internal:5432 / web",),
+            [
+                "configure curl, a browser or a DB tool to use SOCKS5 {bind}:{local}",
+                "the proxy resolves targets from the remote host's network",
+                "any address {host} can reach works (e.g. {rhost}:{rport})",
+            ],
+        ),
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            title,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    for chunk in wrap_cells(&flow, width.saturating_sub(2).max(12)) {
+        lines.push(Line::from(Span::styled(chunk, Style::default().fg(ACCENT))));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "what happens",
+        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+    )));
+    for (i, step) in steps.iter().enumerate() {
+        let text = step
+            .replace("{bind}", bind)
+            .replace("{local}", &local)
+            .replace("{host}", host)
+            .replace("{rhost}", rhost)
+            .replace("{rport}", &rport);
+        for (j, chunk) in wrap_cells(
+            &format!("{}. {text}", i + 1),
+            width.saturating_sub(2).max(12),
+        )
+        .into_iter()
+        .enumerate()
+        {
+            lines.push(Line::from(vec![
+                Span::styled(if j == 0 { " " } else { "   " }, Style::default()),
+                Span::raw(chunk),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
+    if form.kind != FwdKind::Reverse {
+        for chunk in wrap_cells(
+            "tip: local ports below 1024 need root; use 8080+ or map an unprivileged local port",
+            width.saturating_sub(2).max(12),
+        ) {
+            lines.push(Line::from(Span::styled(
+                format!(" {chunk}"),
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
+    lines
+}
+
 fn render_add_modal(
     f: &mut ratatui::Frame,
     form: &super::app::AddForm,
     hover: Option<Target>,
 ) -> (Rect, Vec<Region>) {
     use ratatui::widgets::Clear;
-    let area = centered_modal(f, 62, 15);
+    let wide = f.area().width >= 100 && f.area().height >= 22;
+    let area = if wide {
+        centered_modal(f, 104, 24)
+    } else {
+        centered_modal(f, 66, 24)
+    };
     let mut regs = Vec::new();
     let inner = Rect::new(
         area.x + 1,
@@ -1444,6 +1617,11 @@ fn render_add_modal(
             5 => "remote port",
             _ => "",
         }
+    };
+    let left_w = if wide {
+        42
+    } else {
+        inner.width.saturating_sub(2)
     };
     let mut lines: Vec<Line> = Vec::new();
     let fields = form.fields();
@@ -1471,42 +1649,87 @@ fn render_add_modal(
         } else {
             Style::default()
         };
-        spans.push(Span::styled(ellipsize(&value, 34), value_style));
+        spans.push(Span::styled(ellipsize(&value, 24), value_style));
         if focused && editable {
             spans.push(Span::styled("▏", Style::default().fg(ACCENT)));
         }
         lines.push(Line::from(spans));
         regs.push(Region {
-            rect: Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
+            rect: Rect::new(inner.x, inner.y + row as u16, left_w, 1),
             target: Target::ModalField(fi),
         });
     }
-    if let Some(err) = &form.error {
-        lines.push(Line::from(Span::styled(
-            format!("   ⚠ {err}"),
-            Style::default().fg(Color::Yellow),
-        )));
+    lines.push(Line::from(""));
+    let help = field_help(form, form.field);
+    for chunk in wrap_cells(&format!(" {help}"), left_w as usize) {
+        lines.push(Line::from(Span::styled(chunk, Style::default().fg(MUTED))));
     }
     lines.push(Line::from(""));
+    let summary = match form.kind {
+        FwdKind::Local => "LOCAL -L: remote app → this machine",
+        FwdKind::Reverse => "REVERSE -R: this machine's app → remote host",
+        FwdKind::Dynamic => "DYNAMIC -D: SOCKS5 proxy via remote host",
+    };
     lines.push(Line::from(Span::styled(
-        format!(
-            "   {}",
-            match form.kind {
-                FwdKind::Local => "local :port → remote host:port (kept for this session)",
-                FwdKind::Reverse => "expose remote :port → local :port (-R)",
-                FwdKind::Dynamic => "SOCKS5 proxy on local bind:port (-D)",
-            }
-        ),
-        Style::default().fg(MUTED),
+        format!(" {summary}"),
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
     )));
+    if let Some(err) = &form.error {
+        for chunk in wrap_cells(&format!(" ⚠ {err}"), left_w as usize) {
+            lines.push(Line::from(Span::styled(
+                chunk,
+                Style::default().fg(Color::Yellow),
+            )));
+        }
+    }
     let block = Block::default()
         .title(" add forward — Tab fields · ↑↓ change · Enter add · Esc cancel ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(ACCENT));
     f.render_widget(Clear, area);
-    f.render_widget(Paragraph::new(lines).block(block), area);
+    f.render_widget(block, area);
+    let left = Rect::new(inner.x, inner.y, left_w, inner.height);
+    f.render_widget(Paragraph::new(lines), left);
+    if wide {
+        let right_x = inner.x + left_w + 1;
+        let right = Rect::new(
+            right_x,
+            inner.y,
+            inner.width.saturating_sub(left_w + 1),
+            inner.height,
+        );
+        let right_block = Block::default()
+            .title(" EXAMPLE ")
+            .borders(Borders::LEFT)
+            .border_style(Style::default().fg(MUTED));
+        let ex = add_example_lines(form, right.width.saturating_sub(1) as usize);
+        f.render_widget(Paragraph::new(ex).block(right_block), right);
+    } else {
+        // narrow fallback: example text below the form
+        let mut ex = vec![Line::from("")];
+        ex.extend(add_example_lines(form, inner.width as usize));
+        let start_y = inner.y + lines_len(form, left_w);
+        let ex_area = Rect::new(
+            inner.x,
+            start_y.min(inner.y + inner.height.saturating_sub(1)),
+            inner.width,
+            inner.height.saturating_sub(start_y.saturating_sub(inner.y)),
+        );
+        f.render_widget(Paragraph::new(ex), ex_area);
+    }
     render_confirm_buttons(f, area, "Esc Cancel", "Enter Add", hover, &mut regs);
     (area, regs)
+}
+
+/// rough line count of the left form column (for narrow fallback positioning)
+fn lines_len(form: &super::app::AddForm, width: u16) -> u16 {
+    let fields = form.fields().len() as u16;
+    let help = wrap_cells(
+        &format!(" {}", field_help(form, form.field)),
+        width as usize,
+    )
+    .len() as u16;
+    fields + 2 + help + 2
 }
 
 fn render_confirm_drop(
@@ -1826,6 +2049,10 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
                     "status",
                     vec![if fwd.conflict {
                         Span::styled("✖ port conflict", Style::default().fg(Color::Red))
+                    } else if fwd.bind_failure
+                        == Some(crate::watcher::BindFailure::PermissionDenied)
+                    {
+                        Span::styled("✖ cannot bind local port", Style::default().fg(Color::Red))
                     } else if fwd.error.is_some() {
                         Span::styled("⚠ error", Style::default().fg(Color::Yellow))
                     } else if fwd.dynamic {
@@ -1859,10 +2086,28 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
                 ),
                 field("uptime", vec![Span::raw(fmt_elapsed(fwd.since.elapsed()))]),
             ];
+            if let Some(err) = &fwd.error {
+                lines.push(field(
+                    "error",
+                    vec![Span::styled(
+                        ellipsize(err, 26),
+                        Style::default().fg(Color::Yellow),
+                    )],
+                ));
+            }
             if fwd.conflict {
                 lines.push(Line::from(Span::styled(
                     " press a to retry on a free local port",
                     Style::default().fg(Color::Red),
+                )));
+            } else if fwd.bind_failure == Some(crate::watcher::BindFailure::PermissionDenied) {
+                lines.push(Line::from(Span::styled(
+                    " press a for a free local port >=1024",
+                    Style::default().fg(Color::Red),
+                )));
+                lines.push(Line::from(Span::styled(
+                    " or map it in config (e.g. 80=8080)",
+                    Style::default().fg(MUTED),
                 )));
             }
             if fwd.remote_proc.is_some() || !fwd.client_procs.is_empty() {
@@ -2917,5 +3162,50 @@ mod tests {
             .regions
             .iter()
             .any(|r| matches!(r.target, Target::UpdateBanner)));
+    }
+
+    #[test]
+    fn add_modal_explains_each_forward_type() {
+        let mut app = test_app();
+        app.masters.insert("dev-teo".into(), Health::Up);
+        for (kind, needle) in [
+            (FwdKind::Local, "browse a remote dev server"),
+            (FwdKind::Reverse, "let the remote side reach your app"),
+            (FwdKind::Dynamic, "SOCKS5 proxy through the remote host"),
+        ] {
+            app.add_modal = Some(super::super::app::AddForm::new("dev-teo".into(), kind));
+            let s = draw(&mut app, 130, 34);
+            assert!(s.contains("EXAMPLE"));
+            assert!(s.contains(needle), "missing example for {kind:?}");
+            assert!(s.contains("what happens"));
+            assert!(s.contains("ports below 1024") || kind == FwdKind::Reverse);
+        }
+        // narrow fallback still shows the explanation
+        app.add_modal = Some(super::super::app::AddForm::new(
+            "dev-teo".into(),
+            FwdKind::Local,
+        ));
+        let s = draw(&mut app, 84, 28);
+        assert!(s.contains("LOCAL -L"));
+        assert!(s.contains("browse a remote dev server"));
+    }
+
+    #[test]
+    fn permission_error_shows_actionable_hint() {
+        let mut app = test_app();
+        let mut e = test_entry("dev-a", 80);
+        e.fwd.error =
+            Some("cannot bind 127.0.0.1:80: Permission denied (privileged port <1024)".into());
+        e.fwd.bind_failure = Some(crate::watcher::BindFailure::PermissionDenied);
+        app.entries = vec![e];
+        app.list_state.select(Some(0));
+        let s = draw(&mut app, 130, 34);
+        assert!(s.contains("cannot bind local port"));
+        assert!(s.contains("free local port >=1024"));
+        app.show_details = true;
+        let s = draw(&mut app, 130, 34);
+        assert!(s.contains("ERROR"));
+        assert!(s.contains("Permission denied"));
+        assert!(s.contains("press a"));
     }
 }

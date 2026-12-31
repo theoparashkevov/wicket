@@ -154,7 +154,8 @@ watcher thread per host; the TUI routes commands by host).
   dynamic `-D` SOCKS5, reverse `-R`) · `d` drop the selected forward
   (manual/dynamic/reverse included) · `Tab`/`Shift-Tab` cycle focus:
   hosts → forwards → log · `/` filter · `S` sort · `a` retry a
-  port-conflicted forward on a free local port · `m` restart selected host's
+  conflicted/privileged local port on a free unprivileged port (>=1024) ·
+  `m` restart selected host's
   master · `p` pause selected host · `c`/`y` copy ssh command (or log line
   when the log is focused) · `u` check for updates · `i` toggle inspector
   on narrow terminals · `I` toggle Nerd Font process icons (default on) ·
@@ -198,6 +199,13 @@ watcher thread per host; the TUI routes commands by host).
   offers Update now / Later / Skip this version. The archive is verified
   against its `.sha256` asset before the current binary is replaced; on
   failure the old binary is restored. Headless mode only logs availability.
+- Forward failures are classified (`BindFailure`: port in use, permission
+  denied, remote refusal, other) from ssh stderr. In-use/permission failures
+  are permanent (no 30s auto-retry) and show the full stderr plus the local
+  port owner / remote listener in the inspector and port-details modal;
+  `a` rebinds on an unprivileged local port, config `map` is the permanent
+  mapping. The add-forward modal explains `-L`/`-R`/`-D` with a live example
+  flow on the right (stacked fallback on narrow terminals).
 - `contrib/install.sh` is the public installer:
   `curl -fsSL https://wicket.parashkevov.me/install.sh | sh` downloads the
   latest GitHub release, verifies its checksum, and installs to

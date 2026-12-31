@@ -25,6 +25,8 @@ pub struct Forward {
     /// the failure was a local port conflict ("Address already in use");
     /// not auto-retried — the user resolves it ('a' = alternate local port)
     pub conflict: bool,
+    /// classified bind failure kind (None while healthy)
+    pub bind_failure: Option<BindFailure>,
     /// alternate local port chosen after a conflict (None = same as `port`)
     pub alt_local: Option<u16>,
     /// total add attempts (1 = first try; >1 = retries after failures)
@@ -84,6 +86,13 @@ impl Forward {
                 self.remote
             ),
         }
+    }
+
+    /// whether the watcher should auto-retry this failed forward
+    pub fn auto_retry(&self) -> bool {
+        self.error.is_some()
+            && !self.conflict
+            && self.bind_failure != Some(BindFailure::PermissionDenied)
     }
 
     /// the ssh command a user would run to recreate this forward
@@ -283,15 +292,73 @@ pub fn parse_local_spec(spec: &str) -> Option<(String, u16, String, u16)> {
     ))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BindFailure {
+    PortInUse,
+    PermissionDenied,
+    Remote,
+    Other,
+}
+
+impl BindFailure {
+    pub fn permanent(self) -> bool {
+        matches!(self, BindFailure::PortInUse | BindFailure::PermissionDenied)
+    }
+}
+
+#[cfg(test)]
 fn is_port_conflict(stderr: &str) -> bool {
     stderr.to_lowercase().contains("already in use")
 }
 
-/// first locally bindable port in `remote_port+1..=remote_port+99`
-/// (best-effort probe; ssh does the real bind)
+/// first non-empty line of ssh stderr, trimmed for display/logs
+fn clean_ssh_error(stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
+}
+
+/// classify an `ssh -O forward` failure, preserving the raw detail separately
+fn classify_add_error(stderr: &str, local_port: u16) -> BindFailure {
+    let lower = stderr.to_lowercase();
+    if lower.contains("already in use") {
+        BindFailure::PortInUse
+    } else if lower.contains("permission denied")
+        || lower.contains("cannot bind")
+        || lower.contains("not permitted")
+    {
+        BindFailure::PermissionDenied
+    } else if lower.contains("administratively prohibited")
+        || lower.contains("forwarding is disabled")
+        || lower.contains("allowtcpforwarding")
+    {
+        BindFailure::Remote
+    } else if local_port < 1024
+        && (stderr.trim().is_empty() || lower.contains("forwarding") || lower.contains("bind ["))
+    {
+        BindFailure::PermissionDenied
+    } else {
+        BindFailure::Other
+    }
+}
+
+/// first locally bindable unprivileged port near `remote_port` (best-effort
+/// probe; ssh does the real bind). Privileged remote ports start at 1024.
 fn pick_free_port(bind: &str, remote_port: u16) -> Option<u16> {
-    (1..100u16)
-        .filter_map(|off| remote_port.checked_add(off))
+    let start: u32 = if remote_port < 1024 {
+        1024
+    } else {
+        remote_port as u32 + 1
+    };
+    (start..=65535)
+        .take(200)
+        .filter_map(|p| u16::try_from(p).ok())
         .find(|p| std::net::TcpListener::bind((bind, *p)).is_ok())
 }
 
@@ -391,6 +458,7 @@ fn owned_reverse(remote_port: u16, local_port: u16, spec: String) -> Forward {
         since: Instant::now(),
         error: None,
         conflict: false,
+        bind_failure: None,
         alt_local: None,
         attempts: 1,
         error_since: None,
@@ -828,7 +896,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 let errored: Vec<u16> = lp
                     .registry
                     .values()
-                    .filter(|f| f.error.is_some() && !f.conflict)
+                    .filter(|f| f.auto_retry())
                     .map(|f| f.port)
                     .collect();
                 let (mut candidates, mut gone) = diff_ports(&registered, &errored, &ports);
@@ -849,8 +917,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
 
                 for p in candidates {
                     let retry_due = lp.registry.get(&p).is_none_or(|f| {
-                        f.error.is_some()
-                            && f.error_since.unwrap_or(f.since).elapsed() >= RETRY_AFTER
+                        f.auto_retry() && f.error_since.unwrap_or(f.since).elapsed() >= RETRY_AFTER
                     });
                     if lp.registry.contains_key(&p) && !retry_due {
                         continue;
@@ -865,6 +932,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                         since: prev.map_or_else(Instant::now, |f| f.since),
                         error: None,
                         conflict: false,
+                        bind_failure: None,
                         alt_local: prev.and_then(|f| f.alt_local),
                         attempts: prev.map_or(1, |f| f.attempts + 1),
                         error_since: None,
@@ -914,18 +982,58 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             changed = true;
                         }
                         Err(err) => {
-                            let conflict = is_port_conflict(&err);
-                            let newly_conflicted = conflict && !prev.is_some_and(|f| f.conflict);
-                            let first = !lp.registry.contains_key(&p);
+                            let kind = classify_add_error(&err, fwd.local_port());
+                            let conflict = kind == BindFailure::PortInUse;
+                            let first = !lp.registry.contains_key(&p)
+                                || prev.and_then(|f| f.bind_failure) != Some(kind);
+                            let detail = clean_ssh_error(&err);
+                            let owner = if conflict {
+                                crate::process::local_port_owner(fwd.local_port())
+                            } else {
+                                None
+                            };
+                            let message = match kind {
+                                BindFailure::PortInUse => {
+                                    let mut m = format!(
+                                        "local {}:{} already in use",
+                                        fwd.bind,
+                                        fwd.local_port()
+                                    );
+                                    if let Some(o) = &owner {
+                                        m.push_str(&format!(
+                                            " (held by {}{})",
+                                            o.name,
+                                            o.pid.map(|i| format!(" pid {i}")).unwrap_or_default()
+                                        ));
+                                    }
+                                    m
+                                }
+                                BindFailure::PermissionDenied => format!(
+                                    "cannot bind {}:{}: {}{}",
+                                    fwd.bind,
+                                    fwd.local_port(),
+                                    if detail.is_empty() {
+                                        "permission denied"
+                                    } else {
+                                        &detail
+                                    },
+                                    if fwd.local_port() < 1024 {
+                                        " (privileged port <1024)"
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                                BindFailure::Remote => {
+                                    format!("remote refused forwarding: {detail}")
+                                }
+                                BindFailure::Other => format!("add_forward failed: {detail}"),
+                            };
                             lp.registry.insert(
                                 p,
                                 Forward {
-                                    error: Some(if conflict {
-                                        "local port already in use".into()
-                                    } else {
-                                        "add_forward failed".into()
-                                    }),
+                                    error: Some(message.clone()),
                                     conflict,
+                                    bind_failure: Some(kind),
                                     // keep the original error start across retries
                                     // so last_error measures the whole episode
                                     error_since: prev
@@ -934,30 +1042,28 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                                     ..fwd
                                 },
                             );
-                            if newly_conflicted {
+                            if first {
+                                let hint = match kind {
+                                    BindFailure::PortInUse => {
+                                        "'a' retries on a free local port, 'd' drops, or map in config"
+                                    }
+                                    BindFailure::PermissionDenied => {
+                                        "'a' retries on an unprivileged port (>=1024), add with a high local port, or set map in config"
+                                    }
+                                    BindFailure::Remote => {
+                                        "check AllowTcpForwarding on the remote sshd"
+                                    }
+                                    BindFailure::Other => "see the inspector/details for stderr",
+                                };
+                                let retry_note = if kind.permanent() {
+                                    ""
+                                } else {
+                                    " — retrying every 30s"
+                                };
                                 let _ = tx.send(Event::Log(
                                     host.clone(),
                                     Level::Warn,
-                                    format!(
-                                        "⚠ :{p}   local port already in use — 'a' retries on a free port, 'd' drops"
-                                    ),
-                                ));
-                            } else if conflict {
-                                // already reported; stay quiet
-                            } else if first {
-                                let _ = tx.send(Event::Log(
-                                    host.clone(),
-                                    Level::Warn,
-                                    format!(
-                                        "⚠ :{p}   forward failed — retrying every {}s",
-                                        RETRY_AFTER.as_secs()
-                                    ),
-                                ));
-                            } else {
-                                let _ = tx.send(Event::Log(
-                                    host.clone(),
-                                    Level::Debug,
-                                    format!("⚠ :{p}   forward retry failed"),
+                                    format!("⚠ :{p}   {message} — {hint}{retry_note}"),
                                 ));
                             }
                             changed = true;
@@ -1114,6 +1220,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             since: Instant::now(),
                             error: None,
                             conflict: false,
+                            bind_failure: None,
                             alt_local: None,
                             attempts: 1,
                             error_since: None,
@@ -1185,14 +1292,14 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
             };
             if let Some(existing) = lp.dynamic.get_mut(&port) {
                 // retry failed dynamic forwards after the normal backoff
-                if existing.error.is_some()
-                    && !existing.conflict
+                if existing.auto_retry()
                     && existing.error_since.unwrap_or(existing.since).elapsed() >= RETRY_AFTER
                 {
                     existing.attempts += 1;
                     match ssh.add_dynamic_forward(&existing.spec()) {
                         Ok(()) => {
                             existing.error = None;
+                            existing.bind_failure = None;
                             existing.error_since = None;
                             let _ = tx.send(Event::Log(
                                 host.clone(),
@@ -1205,8 +1312,11 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             ));
                         }
                         Err(e) => {
-                            existing.conflict = is_port_conflict(&e);
-                            existing.error = Some(e);
+                            let kind = classify_add_error(&e, existing.local_port());
+                            existing.conflict = kind == BindFailure::PortInUse;
+                            existing.bind_failure = Some(kind);
+                            let detail = clean_ssh_error(&e);
+                            existing.error = Some(format!("{:?}: {detail}", kind));
                             existing.error_since = Some(Instant::now());
                         }
                     }
@@ -1220,6 +1330,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 since: Instant::now(),
                 error: None,
                 conflict: false,
+                bind_failure: None,
                 alt_local: None,
                 attempts: 1,
                 error_since: None,
@@ -1248,8 +1359,11 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                     ));
                 }
                 Err(e) => {
-                    fwd.conflict = is_port_conflict(&e);
-                    fwd.error = Some(e.clone());
+                    let kind = classify_add_error(&e, fwd.local_port());
+                    fwd.conflict = kind == BindFailure::PortInUse;
+                    fwd.bind_failure = Some(kind);
+                    let detail = clean_ssh_error(&e);
+                    fwd.error = Some(format!("{:?}: {detail}", kind));
                     fwd.error_since = Some(Instant::now());
                     let _ = tx.send(Event::Log(
                         host.clone(),
@@ -1298,14 +1412,14 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 if !existing.manual {
                     continue;
                 }
-                if existing.error.is_some()
-                    && !existing.conflict
+                if existing.auto_retry()
                     && existing.error_since.unwrap_or(existing.since).elapsed() >= RETRY_AFTER
                 {
                     existing.attempts += 1;
                     match ssh.add_forward(&existing.spec()) {
                         Ok(()) => {
                             existing.error = None;
+                            existing.bind_failure = None;
                             existing.error_since = None;
                             let _ = tx.send(Event::Log(
                                 host.clone(),
@@ -1318,8 +1432,11 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                             ));
                         }
                         Err(e) => {
-                            existing.conflict = is_port_conflict(&e);
-                            existing.error = Some(e);
+                            let kind = classify_add_error(&e, existing.local_port());
+                            existing.conflict = kind == BindFailure::PortInUse;
+                            existing.bind_failure = Some(kind);
+                            let detail = clean_ssh_error(&e);
+                            existing.error = Some(format!("{:?}: {detail}", kind));
                             existing.error_since = Some(Instant::now());
                         }
                     }
@@ -1333,6 +1450,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 since: Instant::now(),
                 error: None,
                 conflict: false,
+                bind_failure: None,
                 alt_local: None,
                 attempts: 1,
                 error_since: None,
@@ -1361,8 +1479,11 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                     ));
                 }
                 Err(e) => {
-                    fwd.conflict = is_port_conflict(&e);
-                    fwd.error = Some(e.clone());
+                    let kind = classify_add_error(&e, fwd.local_port());
+                    fwd.conflict = kind == BindFailure::PortInUse;
+                    fwd.bind_failure = Some(kind);
+                    let detail = clean_ssh_error(&e);
+                    fwd.error = Some(format!("{:?}: {detail}", kind));
                     fwd.error_since = Some(Instant::now());
                     let _ = tx.send(Event::Log(
                         host.clone(),
@@ -1642,7 +1763,10 @@ fn process_command(
                     None => return false,
                 },
             };
-            if !prev.conflict {
+            let bind_blocked = prev.conflict
+                || prev.bind_failure == Some(BindFailure::PermissionDenied)
+                || (port < 1024 && prev.error.is_some());
+            if !bind_blocked {
                 return false;
             }
             let Some(alt) = pick_free_port(&prev.bind, port) else {
@@ -1666,6 +1790,7 @@ fn process_command(
                     let recovered = fwd.error_since.map(|t| t.elapsed());
                     fwd.error = None;
                     fwd.conflict = false;
+                    fwd.bind_failure = None;
                     fwd.error_since = None;
                     fwd.last_error = recovered.or(fwd.last_error);
                     let _ = tx.send(Event::Log(
@@ -1681,11 +1806,16 @@ fn process_command(
                     }
                 }
                 Err(err) => {
-                    fwd.conflict = is_port_conflict(&err);
-                    fwd.error = Some(if fwd.conflict {
-                        format!("local port {alt} also in use")
-                    } else {
-                        "add_forward failed".into()
+                    let kind = classify_add_error(&err, alt);
+                    fwd.bind_failure = Some(kind);
+                    fwd.conflict = kind == BindFailure::PortInUse;
+                    let detail = clean_ssh_error(&err);
+                    fwd.error = Some(match kind {
+                        BindFailure::PortInUse => format!("local port {alt} also in use"),
+                        BindFailure::PermissionDenied => {
+                            format!("cannot bind local port {alt}: {detail}")
+                        }
+                        _ => format!("add_forward failed: {detail}"),
                     });
                     let _ = tx.send(Event::Log(
                         host.clone(),
@@ -2387,6 +2517,7 @@ exit 0
                 since: Instant::now(),
                 error: Some("local port already in use".into()),
                 conflict: true,
+                bind_failure: None,
                 alt_local: None,
                 attempts: 1,
                 error_since: Some(Instant::now()),
@@ -2769,6 +2900,7 @@ exit 0
             since: Instant::now(),
             error: Some("local port already in use".into()),
             conflict: true,
+            bind_failure: None,
             alt_local: None,
             attempts: 1,
             error_since: None,
@@ -2880,6 +3012,7 @@ exit 0
             since: Instant::now(),
             error: None,
             conflict: false,
+            bind_failure: None,
             alt_local: None,
             attempts: 1,
             error_since: None,
@@ -2965,6 +3098,7 @@ exit 0
             since: Instant::now(),
             error: None,
             conflict: false,
+            bind_failure: None,
             alt_local: None,
             attempts: 1,
             error_since: None,
@@ -3127,5 +3261,58 @@ exit 0
             }
         }
         panic!("no snapshot within {wait:?}");
+    }
+
+    #[test]
+    fn forward_errors_classify_and_privileged_alternates_are_unprivileged() {
+        assert_eq!(
+            classify_add_error("bind [127.0.0.1]:80: Permission denied", 80),
+            BindFailure::PermissionDenied
+        );
+        assert_eq!(
+            classify_add_error("mux_client_forward: forwarding request failed: bind [127.0.0.1]:25: Address already in use", 25),
+            BindFailure::PortInUse
+        );
+        assert_eq!(
+            classify_add_error("administratively prohibited", 8080),
+            BindFailure::Remote
+        );
+        assert_eq!(classify_add_error("", 631), BindFailure::PermissionDenied);
+        assert!(BindFailure::PermissionDenied.permanent());
+        assert!(!BindFailure::Other.permanent());
+        let alt = pick_free_port("127.0.0.1", 80).unwrap();
+        assert!(alt >= 1024);
+        let alt = pick_free_port("127.0.0.1", 631).unwrap();
+        assert!(alt >= 1024);
+        let mut fwd = Forward {
+            port: 80,
+            remote: 80,
+            bind: "127.0.0.1".into(),
+            since: Instant::now(),
+            error: Some("cannot bind".into()),
+            conflict: false,
+            bind_failure: Some(BindFailure::PermissionDenied),
+            alt_local: None,
+            attempts: 1,
+            error_since: Some(Instant::now()),
+            last_error: None,
+            reverse: false,
+            dynamic: false,
+            manual: false,
+            remote_proc: None,
+            client_procs: Vec::new(),
+            remote_details: None,
+            client_details: Vec::new(),
+            owned: true,
+            raw_spec: None,
+            conns: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+            rate_sent: None,
+            rate_received: None,
+        };
+        assert!(!fwd.auto_retry());
+        fwd.bind_failure = Some(BindFailure::Other);
+        assert!(fwd.auto_retry());
     }
 }

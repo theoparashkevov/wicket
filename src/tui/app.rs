@@ -905,6 +905,7 @@ pub(super) fn test_entry(host: &str, port: u16) -> Entry {
             since: Instant::now(),
             error: None,
             conflict: false,
+            bind_failure: None,
             alt_local: None,
             attempts: 1,
             error_since: None,
