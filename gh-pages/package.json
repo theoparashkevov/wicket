@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "astro dev",
     "build": "astro build",
-    "preview": "astro preview"
+    "preview": "astro preview",
+    "prebuild": "sh scripts/copy-install.sh"
   },
   "dependencies": {
     "astro": "7.5.5"
