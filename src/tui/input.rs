@@ -53,7 +53,21 @@ fn open_add_modal(app: &mut App, kind: FwdKind) {
         });
     match host {
         Some(h) => {
-            app.add_modal = Some(AddForm::new(h, kind));
+            let mut form = AddForm::new(h, kind);
+            if kind == FwdKind::Local {
+                if let Some(entry) = app.selected_port_entry() {
+                    if entry.source == crate::explorer::PortSource::Remote {
+                        form.local = if entry.port < 1024 {
+                            "8080".to_string()
+                        } else {
+                            entry.port.to_string()
+                        };
+                        form.rhost = "127.0.0.1".into();
+                        form.rport = entry.port.to_string();
+                    }
+                }
+            }
+            app.add_modal = Some(form);
             app.hover = None;
         }
         None => {
@@ -327,6 +341,27 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                     app.select_host_rail(i);
                     app.focus = Focus::Forwards;
                 }
+                Some(Target::PortRow(idx)) => {
+                    let len = app.active_list_len();
+                    if idx < len {
+                        app.list_state.select(Some(idx));
+                    }
+                }
+                Some(Target::Pane(focus)) => {
+                    app.focus = focus;
+                    if focus != Focus::Log {
+                        app.log_cursor = None;
+                    }
+                    let n = app.active_list_len();
+                    match app.list_state.selected() {
+                        Some(i) if i >= n => {
+                            app.list_state
+                                .select(if n == 0 { None } else { Some(n - 1) })
+                        }
+                        None if n > 0 => app.list_state.select(Some(0)),
+                        _ => {}
+                    }
+                }
                 Some(Target::ForwardRow(idx)) => {
                     let len = app.active_list_len();
                     if idx < len {
@@ -381,6 +416,27 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
         }
         MouseEventKind::Down(MouseButton::Right) => {
             match under {
+                Some(Target::PortRow(idx)) => {
+                    let len = app.active_list_len();
+                    if idx < len {
+                        app.list_state.select(Some(idx));
+                    }
+                }
+                Some(Target::Pane(focus)) => {
+                    app.focus = focus;
+                    if focus != Focus::Log {
+                        app.log_cursor = None;
+                    }
+                    let n = app.active_list_len();
+                    match app.list_state.selected() {
+                        Some(i) if i >= n => {
+                            app.list_state
+                                .select(if n == 0 { None } else { Some(n - 1) })
+                        }
+                        None if n > 0 => app.list_state.select(Some(0)),
+                        _ => {}
+                    }
+                }
                 Some(Target::ForwardRow(idx)) => {
                     let vis = app.visible();
                     if let Some(&ei) = vis.get(idx) {
@@ -881,7 +937,13 @@ pub(super) fn handle_key(
                 ));
             }
         }
-        KeyCode::Char('S') => app.sort = app.sort.next(),
+        KeyCode::Char('S') => {
+            if app.focus == Focus::Local || app.focus == Focus::Remote {
+                app.explorer_sort = app.explorer_sort.next();
+            } else {
+                app.sort = app.sort.next();
+            }
+        }
         KeyCode::Char('/') if !app.showing_hosts() => {
             app.filter_target = if app.focus == Focus::Log {
                 FilterTarget::Log
@@ -1067,6 +1129,23 @@ pub(super) fn handle_key(
                         )),
                     }
                 }
+            } else if let Some(entry) = app.selected_port_entry() {
+                let cmd = entry
+                    .primary()
+                    .map(|p| p.details.argv.clone())
+                    .unwrap_or_default();
+                match crate::clipboard::copy_to_clipboard(&cmd) {
+                    Ok(()) => app.log.push((
+                        Level::Info,
+                        super::app::fmt_time(),
+                        format!("copied process command to clipboard: {cmd}"),
+                    )),
+                    Err(e) => app.log.push((
+                        Level::Warn,
+                        super::app::fmt_time(),
+                        format!("clipboard: {e}"),
+                    )),
+                }
             } else if let Some(e) = app.selected_entry() {
                 let cmd = e.fwd.ssh_command(&e.host);
                 match crate::clipboard::copy_to_clipboard(&cmd) {
@@ -1087,7 +1166,21 @@ pub(super) fn handle_key(
             app.pending_update_check = true;
         }
         KeyCode::Char('o') => {
-            if let Some(e) = app.selected_entry() {
+            if let Some(entry) = app.selected_port_entry() {
+                let url = format!("http://localhost:{}", entry.port);
+                match open_in_browser(&url) {
+                    Ok(()) => app.log.push((
+                        Level::Info,
+                        super::app::fmt_time(),
+                        format!("opened {url} in browser"),
+                    )),
+                    Err(e) => app.log.push((
+                        Level::Warn,
+                        super::app::fmt_time(),
+                        format!("open browser: {e}"),
+                    )),
+                }
+            } else if let Some(e) = app.selected_entry() {
                 let url = format!("http://localhost:{}", e.fwd.local_port());
                 match open_in_browser(&url) {
                     Ok(()) => app.log.push((
@@ -1160,15 +1253,22 @@ pub(super) fn handle_key(
         }
         KeyCode::Tab | KeyCode::BackTab => {
             let wide = app.term_width >= 110;
-            app.focus = match app.focus {
-                Focus::Forwards if wide => Focus::Hosts,
-                Focus::Forwards => Focus::Log,
-                Focus::Hosts => Focus::Log,
-                Focus::Log => Focus::Forwards,
-            };
-            if !app.log_visible() && app.focus == Focus::Log {
-                app.focus = Focus::Forwards;
+            let mut order = vec![Focus::Forwards];
+            if wide {
+                order.push(Focus::Hosts);
             }
+            order.push(Focus::Local);
+            order.push(Focus::Remote);
+            if app.log_visible() {
+                order.push(Focus::Log);
+            }
+            let pos = order.iter().position(|f| *f == app.focus).unwrap_or(0);
+            let next = if key.code == KeyCode::BackTab {
+                (pos + order.len() - 1) % order.len()
+            } else {
+                (pos + 1) % order.len()
+            };
+            app.focus = order[next];
             if app.focus != Focus::Log {
                 app.log_cursor = None;
             }
@@ -1488,18 +1588,24 @@ mod tests {
         app.term_height = 30;
         assert_eq!(app.focus, Focus::Forwards);
         key(&mut app, KeyCode::Tab);
-        assert_eq!(app.focus, Focus::Log);
+        assert_eq!(app.focus, Focus::Local);
         key(&mut app, KeyCode::BackTab);
         assert_eq!(app.focus, Focus::Forwards);
-        // a tiny terminal hides the log → Tab falls back to the list
+        // a tiny terminal hides the log → cycle skips it
         app.term_height = 10;
+        app.focus = Focus::Remote;
         key(&mut app, KeyCode::Tab);
         assert_eq!(app.focus, Focus::Forwards);
         // on a wide terminal the host rail joins the focus cycle
         app.term_height = 30;
         app.term_width = 120;
+        app.focus = Focus::Forwards;
         key(&mut app, KeyCode::Tab);
         assert_eq!(app.focus, Focus::Hosts);
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Local);
+        key(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Remote);
         key(&mut app, KeyCode::Tab);
         assert_eq!(app.focus, Focus::Log);
         key(&mut app, KeyCode::Tab);
@@ -1516,7 +1622,7 @@ mod tests {
         }
         app.entries = vec![test_entry("a", 80)];
         app.list_state.select(Some(0));
-        key(&mut app, KeyCode::Tab); // focus log
+        app.focus = Focus::Log;
         key(&mut app, KeyCode::Char('j'));
         assert_eq!(app.log_cursor, Some(2)); // starts at the tail
         key(&mut app, KeyCode::Char('k'));
@@ -2650,5 +2756,55 @@ mod tests {
         handle_mouse(&mut app, m);
         assert!(app.resize_drag.is_none());
         assert_eq!(app.actions_scroll, 3);
+    }
+
+    #[test]
+    fn explorer_panes_switch_filter_sort_and_prefill() {
+        let mut app = test_app();
+        app.masters.insert("dev-box".into(), Health::Up);
+        let entry = crate::explorer::PortEntry {
+            source: crate::explorer::PortSource::Remote,
+            host: "dev-box".into(),
+            port: 3000,
+            proto: "tcp".into(),
+            bind: "127.0.0.1".into(),
+            state: "LISTEN".into(),
+            owners: vec![crate::process::KnownProc {
+                info: crate::process::ProcInfo {
+                    name: "node".into(),
+                    pid: Some(42),
+                },
+                details: crate::process::ProcDetails {
+                    user: "demo".into(),
+                    argv: "node server.js --port 3000".into(),
+                    ..Default::default()
+                },
+            }],
+        };
+        app.port_entries.insert("dev-box".into(), vec![entry]);
+        // pane click switches focus
+        app.regions = vec![Region {
+            rect: ratatui::layout::Rect::new(30, 1, 5, 1),
+            target: Target::Pane(Focus::Remote),
+        }];
+        handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 31,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.focus, Focus::Remote);
+        assert_eq!(app.active_list_len(), 1);
+        // sort cycles in explorer mode only
+        key(&mut app, KeyCode::Char('S'));
+        assert_eq!(app.explorer_sort, super::super::app::ExplorerSort::App);
+        // remote entry prefills add-forward
+        key(&mut app, KeyCode::Char('A'));
+        let form = app.add_modal.as_ref().unwrap();
+        assert_eq!(form.host, "dev-box");
+        assert_eq!(form.rport, "3000");
     }
 }

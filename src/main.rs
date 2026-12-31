@@ -1,6 +1,7 @@
 mod askpass;
 mod clipboard;
 mod config;
+mod explorer;
 mod process;
 mod ssh;
 mod sshconfig;
@@ -166,6 +167,10 @@ fn main() {
     if cfg.auto_update {
         spawn_update(None);
     }
+
+    // local port explorer scanner (thread spawning stays in main)
+    let local_ports_tx = ev_tx.clone();
+    std::thread::spawn(move || crate::explorer::run_local_scanner(local_ports_tx));
 
     if !headless {
         // bring up the askpass socket BEFORE any watcher spawns ssh, so the

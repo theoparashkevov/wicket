@@ -2,6 +2,7 @@
 //! and the handler that folds watcher `Event`s into state.
 
 use super::actions::ActionId;
+use crate::explorer::PortEntry;
 use crate::update::{Release, UpdateStatus};
 use crate::watcher::{Event, Forward, Health, Level};
 use ratatui::layout::Rect;
@@ -60,7 +61,34 @@ impl View {
 pub(super) enum Focus {
     Forwards,
     Hosts,
+    Local,
+    Remote,
     Log,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExplorerSort {
+    Port,
+    App,
+    Pid,
+}
+
+impl ExplorerSort {
+    pub(super) fn next(self) -> Self {
+        match self {
+            ExplorerSort::Port => ExplorerSort::App,
+            ExplorerSort::App => ExplorerSort::Pid,
+            ExplorerSort::Pid => ExplorerSort::Port,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            ExplorerSort::Port => "port",
+            ExplorerSort::App => "app",
+            ExplorerSort::Pid => "pid",
+        }
+    }
 }
 
 pub(super) use super::actions::{
@@ -208,6 +236,8 @@ pub(super) enum Target {
     ViewMenuItem(usize),
     ActionsPrev,
     ActionsNext,
+    PortRow(usize),
+    Pane(Focus),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -319,6 +349,10 @@ pub(super) struct App {
     pub(super) hosts_state: ListState,
     /// host rail filter (None = all hosts)
     pub(super) host_filter: Option<String>,
+    /// port explorer rows by host (`local` key = this machine)
+    pub(super) port_entries: BTreeMap<String, Vec<PortEntry>>,
+    /// sort order for the local/remote explorer tables
+    pub(super) explorer_sort: ExplorerSort,
     /// geometry of the host rail at last render
     pub(super) hosts_area: ratatui::layout::Rect,
     /// Nerd Font process icons (config `icons`)
@@ -627,7 +661,7 @@ impl App {
             return super::actions::Context::Hosts;
         }
         match self.focus {
-            Focus::Forwards => super::actions::Context::Forwards,
+            Focus::Forwards | Focus::Local | Focus::Remote => super::actions::Context::Forwards,
             Focus::Hosts => super::actions::Context::Hosts,
             Focus::Log => super::actions::Context::Log,
         }
@@ -689,6 +723,8 @@ impl App {
     pub(super) fn active_list_len(&self) -> usize {
         if self.showing_hosts() {
             self.ssh_hosts.len()
+        } else if self.focus == Focus::Local || self.focus == Focus::Remote {
+            self.visible_ports().len()
         } else {
             self.visible().len()
         }
@@ -704,6 +740,77 @@ impl App {
             .selected()
             .and_then(|i| vis.get(i))
             .map(|&i| &self.entries[i])
+    }
+
+    /// explorer rows for the current scope: local listeners, or the selected
+    /// host's remote listeners (all hosts when none is selected)
+    pub(super) fn explorer_rows(&self) -> Vec<&PortEntry> {
+        if self.focus == Focus::Local {
+            return self
+                .port_entries
+                .get("local")
+                .map(|v| v.iter().collect())
+                .unwrap_or_default();
+        }
+        match &self.host_filter {
+            Some(host) => self
+                .port_entries
+                .get(host)
+                .map(|v| v.iter().collect())
+                .unwrap_or_default(),
+            None => self
+                .port_entries
+                .iter()
+                .filter(|(k, _)| k.as_str() != "local")
+                .flat_map(|(_, v)| v.iter())
+                .collect(),
+        }
+    }
+
+    /// indices into `explorer_rows` passing the current filter, sorted
+    pub(super) fn visible_ports(&self) -> Vec<usize> {
+        let rows = self.explorer_rows();
+        let mut idx: Vec<usize> = (0..rows.len())
+            .filter(|&i| {
+                self.filter.as_deref().is_none_or(|f| {
+                    crate::explorer::search_terms(rows[i])
+                        .to_lowercase()
+                        .contains(&f.to_lowercase())
+                })
+            })
+            .collect();
+        match self.explorer_sort {
+            ExplorerSort::Port => idx.sort_by(|&a, &b| {
+                rows[a]
+                    .port
+                    .cmp(&rows[b].port)
+                    .then(rows[a].host.cmp(&rows[b].host))
+            }),
+            ExplorerSort::App => idx.sort_by(|&a, &b| {
+                rows[a]
+                    .label()
+                    .cmp(&rows[b].label())
+                    .then(rows[a].port.cmp(&rows[b].port))
+            }),
+            ExplorerSort::Pid => idx.sort_by(|&a, &b| {
+                rows[a]
+                    .primary()
+                    .and_then(|p| p.info.pid)
+                    .cmp(&rows[b].primary().and_then(|p| p.info.pid))
+                    .then(rows[a].port.cmp(&rows[b].port))
+            }),
+        }
+        idx
+    }
+
+    pub(super) fn selected_port_entry(&self) -> Option<&PortEntry> {
+        if self.focus != Focus::Local && self.focus != Focus::Remote {
+            return None;
+        }
+        let rows = self.explorer_rows();
+        let vis = self.visible_ports();
+        let i = self.list_state.selected()?;
+        vis.get(i).and_then(|&idx| rows.get(idx)).copied()
     }
 
     /// indices into `log` passing the level and log filters, oldest first
@@ -930,6 +1037,20 @@ pub(super) fn handle_event(
         Event::Meta(host, secs) => {
             app.polls.insert(host, secs);
         }
+        Event::Ports(host, entries) => {
+            app.port_entries.insert(host, entries);
+            if app.focus == Focus::Local || app.focus == Focus::Remote {
+                let n = app.visible_ports().len();
+                match app.list_state.selected() {
+                    Some(i) if i >= n => {
+                        app.list_state
+                            .select(if n == 0 { None } else { Some(n - 1) })
+                    }
+                    None if n > 0 => app.list_state.select(Some(0)),
+                    _ => {}
+                }
+            }
+        }
         Event::Update(status) => {
             let newer = matches!(&status, UpdateStatus::Newer(_));
             if let UpdateStatus::Newer(release) = &status {
@@ -1065,6 +1186,8 @@ pub(super) fn test_app() -> App {
         view_menu: None,
         view_anchor: (0, 0),
         pending_connect: None,
+        port_entries: BTreeMap::new(),
+        explorer_sort: ExplorerSort::Port,
         ssh_hosts: Vec::new(),
         term_height: 0,
         term_width: 0,
