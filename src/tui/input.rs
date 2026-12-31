@@ -287,6 +287,19 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
 
     match m.kind {
         MouseEventKind::Down(MouseButton::Left)
+            if matches!(under, Some(Target::ActionsPrev) | Some(Target::ActionsNext)) =>
+        {
+            let page = app.actions_area.height.saturating_sub(3).max(1) as usize;
+            if under == Some(Target::ActionsNext) {
+                let len = app.action_panel().len();
+                let max_scroll = len.saturating_sub(page);
+                app.actions_scroll = (app.actions_scroll + page).min(max_scroll);
+            } else {
+                app.actions_scroll = app.actions_scroll.saturating_sub(page);
+            }
+            None
+        }
+        MouseEventKind::Down(MouseButton::Left)
             if !app.log_area.is_empty() && in_resize_grab_zone(app, m.row) =>
         {
             app.resize_drag = Some(ResizeDrag::Log);
@@ -361,16 +374,6 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 }
                 Some(Target::ViewChevron) => {
                     app.view_menu = Some(app.view.index());
-                }
-                Some(Target::ActionsPrev) => {
-                    let page = app.actions_area.height.saturating_sub(2).max(1) as usize;
-                    app.actions_scroll = app.actions_scroll.saturating_sub(page);
-                }
-                Some(Target::ActionsNext) => {
-                    let page = app.actions_area.height.saturating_sub(2).max(1) as usize;
-                    let len = app.action_panel().len();
-                    let max_scroll = len.saturating_sub(page);
-                    app.actions_scroll = (app.actions_scroll + page).min(max_scroll);
                 }
                 _ => {}
             }
@@ -2576,11 +2579,11 @@ mod tests {
         assert!(total > 4);
         app.regions = vec![
             Region {
-                rect: ratatui::layout::Rect::new(90, 15, 8, 1),
+                rect: ratatui::layout::Rect::new(90, 11, 8, 1),
                 target: Target::ActionsNext,
             },
             Region {
-                rect: ratatui::layout::Rect::new(81, 15, 8, 1),
+                rect: ratatui::layout::Rect::new(81, 11, 8, 1),
                 target: Target::ActionsPrev,
             },
         ];
@@ -2595,12 +2598,12 @@ mod tests {
                 },
             );
         };
-        click(&mut app, 92, 15);
-        assert_eq!(app.actions_scroll, 4);
-        click(&mut app, 90, 15);
-        assert_eq!(app.actions_scroll, 8.min(total.saturating_sub(4)));
-        click(&mut app, 83, 15);
-        assert_eq!(app.actions_scroll, 4.min(total.saturating_sub(4)));
+        click(&mut app, 92, 11);
+        assert_eq!(app.actions_scroll, 3);
+        click(&mut app, 90, 11);
+        assert_eq!(app.actions_scroll, 6.min(total.saturating_sub(3)));
+        click(&mut app, 83, 11);
+        assert_eq!(app.actions_scroll, 3.min(total.saturating_sub(3)));
 
         // dragging the border above the actions panel resizes it
         let down = MouseEvent {
@@ -2628,5 +2631,24 @@ mod tests {
         };
         handle_mouse(&mut app, up);
         assert!(app.resize_drag.is_none());
+
+        // pager arrows sit just above the log border but must not start a
+        // log resize drag when clicked
+        let mut app = test_app();
+        app.actions_area = ratatui::layout::Rect::new(80, 6, 42, 6);
+        app.log_area = ratatui::layout::Rect::new(0, 12, 120, 8);
+        app.regions = vec![Region {
+            rect: ratatui::layout::Rect::new(90, 7, 8, 1),
+            target: Target::ActionsNext,
+        }];
+        let m = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 92,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, m);
+        assert!(app.resize_drag.is_none());
+        assert_eq!(app.actions_scroll, 3);
     }
 }

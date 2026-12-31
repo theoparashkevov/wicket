@@ -2152,7 +2152,7 @@ fn process_cell(app: &App, fwd: &crate::watcher::Forward) -> String {
 fn render_actions_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     let items = app.action_panel();
     let inner_h = area.height.saturating_sub(2) as usize;
-    let page_rows = inner_h.max(1);
+    let page_rows = inner_h.saturating_sub(1).max(1);
     let max_scroll = items.len().saturating_sub(page_rows);
     app.actions_scroll = app.actions_scroll.min(max_scroll);
     let mut lines: Vec<Line> = Vec::new();
@@ -2179,7 +2179,7 @@ fn render_actions_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         app.regions.push(Region {
             rect: Rect::new(
                 area.x + 1,
-                area.y + 1 + (r - app.actions_scroll) as u16,
+                area.y + 2 + (r - app.actions_scroll) as u16,
                 area.width.saturating_sub(2),
                 1,
             ),
@@ -2242,13 +2242,25 @@ fn render_actions_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     ]);
     let block = Block::default()
         .title(title)
-        .title_bottom(pager)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color));
-    f.render_widget(Paragraph::new(lines).block(block), area);
-    let pager_y = area.y + area.height.saturating_sub(1);
+    let pager_y = area.y + 1;
     let prev_x = area.x + 1;
     let next_x = area.x + 1 + 8 + page_w;
+    f.render_widget(block, area);
+    f.render_widget(
+        Paragraph::new(pager),
+        Rect::new(area.x + 1, pager_y, area.width.saturating_sub(2), 1),
+    );
+    f.render_widget(
+        Paragraph::new(lines),
+        Rect::new(
+            area.x + 1,
+            area.y + 2,
+            area.width.saturating_sub(2),
+            inner_h.saturating_sub(1) as u16,
+        ),
+    );
     app.regions.push(Region {
         rect: area,
         target: Target::ActionsArea,
