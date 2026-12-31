@@ -1,0 +1,30 @@
+---
+const { text, label = 'copy' } = Astro.props;
+---
+<button type="button" class="copy-btn" data-copy={text}>{label}</button>
+<script>
+  document.querySelectorAll('[data-copy]').forEach((btn) => {
+    const text = btn.getAttribute('data-copy') || '';
+    const original = btn.textContent;
+    btn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+      }
+      btn.textContent = 'copied ✓';
+      btn.classList.add('copied');
+      setTimeout(() => {
+        btn.textContent = original;
+        btn.classList.remove('copied');
+      }, 1600);
+    });
+  });
+</script>

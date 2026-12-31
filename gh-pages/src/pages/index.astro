@@ -1,47 +1,89 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
 import Features from '../components/Features.astro';
+import CopyButton from '../components/CopyButton.astro';
+import TerminalWindow from '../components/TerminalWindow.astro';
 
 const rawBase = import.meta.env.BASE_URL;
 const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
 const url = (path = '') => `${base}${path}`;
+const installOneLiner = 'curl -fsSL https://wicket.parashkevov.me/install.sh | sh';
 ---
 <BaseLayout title="wicket — the port-forwarding companion your ssh config deserves">
   <section class="hero">
-    <img class="banner" src={url('assets/banner.svg')} alt="wicket — auto-discovered listeners, process-aware ports, dynamic SOCKS" />
     <div class="badges">
       <a href="https://github.com/theoparashkevov/wicket/releases"><img src="https://img.shields.io/github/v/release/theoparashkevov/wicket" alt="latest release" /></a>
       <a href="https://github.com/theoparashkevov/wicket/stargazers"><img src="https://img.shields.io/github/stars/theoparashkevov/wicket" alt="stars" /></a>
     </div>
+    <h1><span class="gradient-text">wicket</span></h1>
     <p class="tagline">the port-forwarding companion your ssh config deserves.</p>
     <p class="lede">
       Start an app on a remote host; within seconds it is reachable on <code>localhost</code>.
       Stop the app and the forward disappears. One Rust binary, driven by OpenSSH.
     </p>
+
+    <div class="curl-card">
+      <div class="topline">
+        <span>install in one line</span>
+        <CopyButton text={installOneLiner} />
+      </div>
+      <pre>curl -fsSL https://wicket.parashkevov.me/install.sh | sh</pre>
+    </div>
+
     <div class="actions-row">
       <a class="btn" href={url('install/')}>Get started</a>
       <a class="btn secondary" href="https://github.com/theoparashkevov/wicket/releases">Download latest release</a>
     </div>
+
+    <TerminalWindow title="~/dev — bash" />
   </section>
 
   <Features />
 
   <section class="block">
-    <h2>Ready in three commands</h2>
-    <p class="sub">Everything multiplexes over the ControlMaster you already have configured in <code>~/.ssh/config</code>.</p>
-    <pre># add to the host's stanza in ~/.ssh/config:
-ControlMaster auto
-ControlPath ~/.ssh/cm-%r@%h:%p
-ControlPersist 30m
-
-# then run
-wicket dev-teo</pre>
+    <h2>No tunnel should be a mystery.</h2>
+    <p class="sub">Every forward tells you who owns it, who's using it, and exactly how to recreate it.</p>
+    <div class="two-col">
+      <div class="card">
+        <h3>REMOTE LISTENER</h3>
+        <pre>python3  pid 3011  user teo  ppid 1
+exe   /usr/bin/python3.12
+cwd   /home/teo/api
+cmd   uvicorn app:app --port 9000 --reload
+user  teo · started 3m42s ago · system.slice/api.service</pre>
+      </div>
+      <div class="card">
+        <h3>LOCAL CLIENTS (2)</h3>
+        <pre>firefox  pid  7766
+  /usr/lib/firefox/firefox https://localhost:9000
+curl     pid 12014
+  curl --socks5-hostname 127.0.0.1:1080 http://db:5432</pre>
+      </div>
+    </div>
     <div class="pills">
       <span class="pill">-L local forwards</span>
       <span class="pill">-R reverse forwards</span>
       <span class="pill">-D SOCKS5 proxies</span>
-      <span class="pill">Nerd Font icons (opt-out)</span>
-      <span class="pill">mouse + keyboard first-class</span>
+      <span class="pill">icons on by default</span>
+      <span class="pill">usage-ranked actions</span>
+    </div>
+  </section>
+
+  <section class="block">
+    <h2>One dashboard. Every direction.</h2>
+    <p class="sub">Hosts on the left, aligned port table in the center, inspector and actions on the right — with a log that knows how to scroll.</p>
+    <pre>┌ hosts ──────┐┌ forwards · 2 active ─────────────────┐┌ PROCESS ──────┐
+│● dev-teo   2││ APP      LOCAL  TARGET       CONN  RATE││ python3 pid 9 │
+│○ prod      0││ node     :3000  dev-teo:3000  2    ↑1.2K││ user teo      │
+└─────────────┘└─────────┴───────┴──────────────┴──────┴──┘└───────────────┘</pre>
+  </section>
+
+  <section class="block">
+    <h2>Safe updates, not surprises.</h2>
+    <p class="sub">wicket checks GitHub releases, verifies the <code>.sha256</code> before touching your binary, and restores the old one on any mismatch.</p>
+    <div class="actions-row">
+      <a class="btn secondary" href={url('install/')}>Install and configure</a>
+      <a class="btn secondary" href={url('keys/')}>See keys and mouse</a>
     </div>
   </section>
 </BaseLayout>
