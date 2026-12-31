@@ -132,7 +132,7 @@ restart. `host`/`hosts`/`import` still need one.
 | `A` / `R` / `D` | add local / reverse / dynamic SOCKS5 forward |
 | `d` | drop selected forward |
 | `Tab` | cycle focus: hosts → forwards → log |
-| `a` | retry a port-conflicted forward on a free local port |
+| `a` | retry a conflicted or privileged/busy local port on a free unprivileged port (>=1024) |
 | `m` | restart master + re-forward |
 | `p` | pause / resume watching |
 | `u` | check for updates / install when offered |
@@ -187,7 +187,10 @@ ControlPersist.
 1. Ensure a ControlMaster connection exists (`ssh -MNf`).
 2. Poll remote listening sockets (`ss -tlnHp`) and listener processes.
 3. Diff against the registry; `ssh -O forward` for new ports, `-O cancel`
-   for gone ones.
+   for gone ones. Local ports below 1024 need root: use `a` to rebind on an
+   unprivileged port, or map them in config (`dev-teo.map = "8080=80"`).
+   Failures keep the real `ssh` stderr, name the local port holder when known,
+   and show an actionable fix in the inspector and port-details modal.
 4. Repeat; survive death of terminals, TUI, and network.
 5. `Enter` shows the listener’s user, pid, executable, cwd, start time,
    container/cgroup hint and full command line, plus each local client.

@@ -253,6 +253,71 @@ pub struct Listener {
     pub proc: Option<ProcInfo>,
 }
 
+/// port part of an `ss` / `lsof` endpoint (`0.0.0.0:80`, `[::]:80`, `*:80`)
+pub fn endpoint_port(addr: &str) -> Option<u16> {
+    let addr = addr.trim();
+    let (_host, port) = addr.rsplit_once(':')?;
+    port.parse::<u16>().ok()
+}
+
+/// owner of a local listening port from `ss -tlnHp` output
+pub fn local_listener_owner_from_ss(out: &str, port: u16) -> Option<ProcInfo> {
+    parse_ss_listeners(out).into_iter().find_map(|l| {
+        (endpoint_port(&l.addr_port) == Some(port))
+            .then_some(l.proc)
+            .flatten()
+    })
+}
+
+/// owner of a local listening port from `lsof -nP -iTCP:<port> -sTCP:LISTEN`
+pub fn local_listener_owner_from_lsof(out: &str, port: u16) -> Option<ProcInfo> {
+    for line in out.lines() {
+        let Some((before, _state)) = line.split_once(" (") else {
+            continue;
+        };
+        let Some(endpoint) = before.split_whitespace().last() else {
+            continue;
+        };
+        if endpoint_port(endpoint) != Some(port) {
+            continue;
+        }
+        let mut cols = before.split_whitespace();
+        let Some(name) = cols.next() else { continue };
+        let pid = cols.next().and_then(|p| p.parse::<u32>().ok());
+        return Some(ProcInfo {
+            name: name.to_string(),
+            pid,
+        });
+    }
+    None
+}
+
+/// best-effort local listener owner for error messages (never affects fwd)
+pub fn local_port_owner(port: u16) -> Option<ProcInfo> {
+    if let Ok(out) = Command::new("ss")
+        .args(["-tlnHp"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            if let Some(p) =
+                local_listener_owner_from_ss(&String::from_utf8_lossy(&out.stdout), port)
+            {
+                return Some(p);
+            }
+        }
+    }
+    let out = Command::new("lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    local_listener_owner_from_lsof(&String::from_utf8_lossy(&out.stdout), port)
+}
+
 /// Nerd Font devicon for a process name; None = render the text name.
 pub fn icon_for(name: &str) -> Option<&'static str> {
     let n = name.to_ascii_lowercase();
@@ -704,5 +769,18 @@ curl 200 teo 3u IPv4 0x2 0t0 TCP 127.0.0.1:51001->127.0.0.1:3000 (ESTABLISHED)
         ] {
             assert!(icon_for(name).is_some(), "{name} should have an icon");
         }
+    }
+
+    #[test]
+    fn local_listener_owner_parsers() {
+        let ss = "LISTEN 0 128 127.0.0.1:80 0.0.0.0:* users:((\"nginx\",pid=123,fd=6))\n";
+        let p = local_listener_owner_from_ss(ss, 80).unwrap();
+        assert_eq!(p.name, "nginx");
+        assert_eq!(p.pid, Some(123));
+        assert!(local_listener_owner_from_ss(ss, 81).is_none());
+        let lsof = "nginx 123 teo 6u IPv4 0x1 0t0 TCP 127.0.0.1:80 (LISTEN)\n";
+        let p = local_listener_owner_from_lsof(lsof, 80).unwrap();
+        assert_eq!(p.name, "nginx");
+        assert!(local_listener_owner_from_lsof(lsof, 8080).is_none());
     }
 }
