@@ -27,7 +27,7 @@ the forward disappears.
 - **Every forwarding direction** — local `-L`, reverse `-R`, and dynamic
   `-D` SOCKS5 proxies, with an optional verified self-update.
 
-Docs: <https://theoparashkevov.github.io/wicket/>
+Docs: <https://wicket.parashkevov.me/>
 
 ## Install
 

@@ -1,6 +1,6 @@
 # wicket website
 
-Astro static site for `https://theoparashkevov.github.io/wicket/`.
+Astro static site for `https://wicket.parashkevov.me/`.
 
 ## Local development
 
