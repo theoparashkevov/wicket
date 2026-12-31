@@ -248,6 +248,8 @@ pub(super) struct App {
     pub(super) help_sel: usize,
     /// self-update: auto-check toggle (config `auto_update`)
     pub(super) auto_update: bool,
+    /// show top view/pane title bar (config `view_titles`, default on)
+    pub(super) view_titles: bool,
     /// last update status reported by the checker thread
     pub(super) update_status: Option<UpdateStatus>,
     /// update prompt modal content (None = closed)
@@ -446,6 +448,41 @@ impl App {
             }
         }
         idx
+    }
+
+    /// the host most relevant to a host-wide action (`x` disconnect): host
+    /// browser selection → host rail → selected forward → filter → only host
+    pub(super) fn target_host(&self) -> Option<String> {
+        if self.show_hosts {
+            if let Some(i) = self.list_state.selected() {
+                if let Some(h) = self.ssh_hosts.get(i) {
+                    return Some(h.alias.clone());
+                }
+            }
+        }
+        if self.focus == Focus::Hosts || self.hosts_state.selected().is_some_and(|i| i > 0) {
+            if let Some(h) = self.host_filter.clone() {
+                return Some(h);
+            }
+            if let Some(i) = self.hosts_state.selected() {
+                if i > 0 {
+                    if let Some(h) = self.hosts_list().get(i - 1) {
+                        return Some(h.clone());
+                    }
+                }
+            }
+        }
+        if let Some(e) = self.selected_entry() {
+            return Some(e.host.clone());
+        }
+        if let Some(h) = &self.host_filter {
+            return Some(h.clone());
+        }
+        if self.masters.len() == 1 {
+            self.masters.keys().next().cloned()
+        } else {
+            None
+        }
     }
 
     /// action context for the focused panel
@@ -767,6 +804,9 @@ pub(super) fn handle_event(
             if let Some(au) = update.auto_update {
                 app.auto_update = au;
             }
+            if let Some(vt) = update.view_titles {
+                app.view_titles = vt;
+            }
             if let Some(l) = update.log_level {
                 if let Some(level) = parse_level(&l) {
                     app.log_level = level;
@@ -840,6 +880,7 @@ pub(super) fn test_app() -> App {
         hover: None,
         help_sel: 0,
         auto_update: true,
+        view_titles: true,
         update_status: None,
         update_modal: None,
         update_skipped: None,

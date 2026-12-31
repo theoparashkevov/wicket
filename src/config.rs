@@ -42,6 +42,8 @@ pub struct Config {
     pub icons: bool,
     /// check GitHub releases for a newer version on startup / demand
     pub auto_update: bool,
+    /// show top view/pane title bar
+    pub view_titles: bool,
     /// glob of ~/.ssh/config Host aliases to also watch at startup
     /// (e.g. "dev-*"); composable with explicit hosts
     pub import: Option<String>,
@@ -69,6 +71,7 @@ impl Default for Config {
             notify: false,
             icons: true,
             auto_update: true,
+            view_titles: true,
             import: None,
             askpass_max: None,
         }
@@ -287,6 +290,7 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
             "notify" => cfg.notify = matches!(value, "true" | "yes" | "1" | "on"),
             "icons" => cfg.icons = matches!(value, "true" | "yes" | "1" | "on"),
             "auto_update" => cfg.auto_update = matches!(value, "true" | "yes" | "1" | "on"),
+            "view_titles" => cfg.view_titles = matches!(value, "true" | "yes" | "1" | "on"),
             "import" => cfg.import = Some(value.to_string()),
             "askpass_max" => match value.parse::<u32>() {
                 Ok(n) => cfg.askpass_max = Some(n),
@@ -313,7 +317,7 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
                 Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1),
             },
             other => eprintln!(
-                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, forward_always, notify, icons, auto_update, import, askpass_max) — skipping",
+                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, forward_always, notify, icons, auto_update, view_titles, import, askpass_max) — skipping",
                 src,
                 lineno + 1
             ),
@@ -598,5 +602,13 @@ a.remote = "9090=3000"
         assert!(cfg.auto_update);
         let cfg = load_from_str("auto_update = false\n", "test");
         assert!(!cfg.auto_update);
+    }
+
+    #[test]
+    fn view_titles_defaults_on_and_parses_opt_out() {
+        let cfg = load_from_str("", "test");
+        assert!(cfg.view_titles);
+        let cfg = load_from_str("view_titles = false\n", "test");
+        assert!(!cfg.view_titles);
     }
 }

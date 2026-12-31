@@ -83,8 +83,11 @@ wicket --host dev-teo --poll 3    # same thing via the flag
 
 ## What you see
 
+- Top headings (`PORTS` / `HOSTS`) with the focused pane highlighted
+  (`view_titles` setting, default on).
 - Host rail with health, pause state and counts; wide terminals also get an
-  inspector and a clickable Actions panel.
+  inspector and a clickable Actions panel. Connecting from the host browser
+  jumps straight to that host's ports view.
 - A port table that shows app/process icons, local port, target, connection
   count, traffic rate and age.
 - A resizable log, filterable and scrollable, with line-level details.
@@ -113,6 +116,7 @@ exclude = [5432]            # otherwise forward all except these (and :22)
 forward_always = [3000]     # keep local listeners up before the app starts
 notify = true               # desktop notification on forward add/drop
 auto_update = true          # check GitHub releases for a newer wicket
+view_titles = true          # top PORTS/HOSTS view + pane heading bar (default on)
 askpass_max = 3             # password/passphrase popup attempts per host
 ```
 
@@ -136,6 +140,7 @@ restart. `host`/`hosts`/`import` still need one.
 | `m` | restart master + re-forward |
 | `p` | pause / resume watching |
 | `u` | check for updates / install when offered |
+| `x` | disconnect the selected/active host (works from host rail, forward row, or host browser) |
 | `i` | toggle the inspector on narrow terminals |
 | `I` | toggle Nerd Font process icons |
 | `?` | actions sheet; `Ctrl-K` searchable palette |

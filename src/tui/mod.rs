@@ -64,6 +64,7 @@ pub fn run(
         hover: None,
         help_sel: 0,
         auto_update: cfg.auto_update,
+        view_titles: cfg.view_titles,
         update_status: None,
         update_modal: None,
         update_skipped: crate::update::load_skipped(),

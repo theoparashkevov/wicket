@@ -817,6 +817,16 @@ pub(super) fn handle_key(
                         match spawn_host(alias.clone()) {
                             Some(sender) => {
                                 tx.insert(alias.clone(), sender);
+                                // jump straight to the host's ports dashboard
+                                app.show_hosts = false;
+                                app.focus = Focus::Forwards;
+                                app.host_filter = Some(alias.clone());
+                                if let Some(pos) = app.hosts_list().iter().position(|h| *h == alias)
+                                {
+                                    app.hosts_state.select(Some(pos + 1));
+                                }
+                                app.list_state.select(Some(0));
+                                app.log_cursor = None;
                                 app.flash = Some((
                                     format!("+ watching {alias}"),
                                     Color::Green,
@@ -1020,13 +1030,23 @@ pub(super) fn handle_key(
                 }
             }
         }
-        KeyCode::Char('x') => {
-            if let Some(host) = app.selected_entry().map(|e| e.host.clone()) {
-                if tx.contains_key(&host) {
-                    app.confirm_stop = Some(host);
-                }
+        KeyCode::Char('x') => match app.target_host() {
+            Some(host) if tx.contains_key(&host) => app.confirm_stop = Some(host),
+            Some(host) => {
+                app.flash = Some((
+                    format!("{host} is not watched by wicket"),
+                    MUTED,
+                    Instant::now(),
+                ));
             }
-        }
+            None => {
+                app.flash = Some((
+                    "select a watched host first — which one should disconnect?".into(),
+                    MUTED,
+                    Instant::now(),
+                ));
+            }
+        },
         KeyCode::Char('m') => {
             if let Some(host) = app.selected_entry().map(|e| e.host.clone()) {
                 if tx
@@ -1255,6 +1275,14 @@ fn change_setting(app: &mut App, tx: &BTreeMap<String, Sender<Command>>, dir: i8
             ));
         }
         3 => {
+            app.view_titles = !app.view_titles;
+            app.flash = Some((
+                format!("view titles {}", if app.view_titles { "on" } else { "off" }),
+                MUTED,
+                Instant::now(),
+            ));
+        }
+        4 => {
             app.notify = !app.notify;
             for ch in tx.values() {
                 let _ = ch.send(Command::SetNotify(app.notify));
@@ -1822,7 +1850,7 @@ mod tests {
     fn settings_notify_row_broadcasts_to_all_watchers() {
         let mut app = test_app();
         app.show_settings = true;
-        app.settings_sel = 3;
+        app.settings_sel = 4;
         let (tx_a, rx_a) = std::sync::mpsc::channel();
         let (tx_b, rx_b) = std::sync::mpsc::channel();
         let mut map = BTreeMap::new();
@@ -1838,7 +1866,7 @@ mod tests {
     fn settings_pause_all_only_flips_hosts_that_need_it() {
         let mut app = test_app();
         app.show_settings = true;
-        app.settings_sel = 4;
+        app.settings_sel = 5;
         app.masters.insert("a".into(), Health::Up);
         app.masters.insert("b".into(), Health::Up);
         app.paused.insert("a".into(), true); // a already paused, b not
@@ -2040,6 +2068,41 @@ mod tests {
         assert!(spawned.get());
         assert!(map.contains_key("new"));
         assert!(app.confirm_stop.is_none());
+        // connecting redirects to the new host's ports view
+        assert!(!app.show_hosts);
+        assert_eq!(app.host_filter.as_deref(), Some("new"));
+        assert_eq!(app.focus, Focus::Forwards);
+    }
+
+    #[test]
+    fn x_disconnects_the_selected_host_from_the_host_rail() {
+        let mut app = test_app();
+        app.masters.insert("a".into(), Health::Up);
+        app.masters.insert("b".into(), Health::Up);
+        app.focus = Focus::Hosts;
+        app.hosts_state.select(Some(2)); // hosts sorted: a, b -> b
+        app.host_filter = Some("b".into());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut map = BTreeMap::new();
+        map.insert("b".to_string(), tx);
+        handle_key(&mut app, press(KeyCode::Char('x')), &mut map, &mut |_| None);
+        assert_eq!(app.confirm_stop.as_deref(), Some("b"));
+        assert!(rx.try_recv().is_err());
+        // no watched host target flashes a hint instead of doing nothing
+        let mut app = test_app();
+        key(&mut app, KeyCode::Char('x'));
+        assert!(app.flash.is_some());
+    }
+
+    #[test]
+    fn settings_view_titles_row_toggles_header() {
+        let mut app = test_app();
+        app.show_settings = true;
+        app.settings_sel = 3;
+        key(&mut app, KeyCode::Right);
+        assert!(!app.view_titles);
+        key(&mut app, KeyCode::Left);
+        assert!(app.view_titles);
     }
 
     #[test]

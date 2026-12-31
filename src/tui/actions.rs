@@ -128,7 +128,7 @@ pub const ACTIONS: &[Action] = &[
         name: "disconnect host",
         key: "x",
         id: ActionId::DisconnectHost,
-        contexts: FWD,
+        contexts: &[Context::Forwards, Context::Hosts],
     },
     Action {
         name: "retry conflicted forward on free port",

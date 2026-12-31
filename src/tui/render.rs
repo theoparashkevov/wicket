@@ -88,6 +88,21 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let show_log = !small;
     let log_height = if small { 3 } else { effective_log_height(app) };
 
+    let header_area = if app.view_titles {
+        Rect::new(area.x, area.y, area.width, 1)
+    } else {
+        Rect::default()
+    };
+    let body = if app.view_titles {
+        Rect::new(
+            area.x,
+            area.y + 1,
+            area.width,
+            area.height.saturating_sub(1),
+        )
+    } else {
+        area
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -95,7 +110,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             Constraint::Length(log_height),
             Constraint::Length(1),
         ])
-        .split(area);
+        .split(body);
 
     // dashboard layout: host rail | port table | inspector, log underneath
     let wide = area.width >= 110 && !app.show_hosts && !small;
@@ -117,7 +132,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             table_chunk = horiz[1];
             let right = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(10), Constraint::Length(6)])
+                .constraints([Constraint::Min(10), Constraint::Length(5)])
                 .split(horiz[2]);
             card_chunk = Some(right[0]);
             actions_chunk = Some(right[1]);
@@ -155,6 +170,60 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             rect: chunks[1],
             target: Target::LogArea,
         });
+    }
+
+    if !header_area.is_empty() {
+        let pill = |text: &str, color: Color| {
+            Span::styled(
+                text.to_string(),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(color)
+                    .add_modifier(Modifier::BOLD),
+            )
+        };
+        let mut spans: Vec<Span> = Vec::new();
+        if app.show_hosts {
+            spans.push(pill(" HOSTS ", ACCENT));
+            spans.push(Span::styled(
+                format!("  ~/.ssh/config · {} aliases  ", app.ssh_hosts.len()),
+                Style::default().fg(Color::White),
+            ));
+            spans.push(Span::styled(
+                "Enter connect · x disconnect",
+                Style::default().fg(MUTED),
+            ));
+        } else {
+            spans.push(pill(" PORTS ", ACCENT));
+            spans.push(Span::styled(
+                format!("  {}  ", app.host_filter.as_deref().unwrap_or("all hosts")),
+                Style::default().fg(Color::White),
+            ));
+            spans.push(Span::styled("panes  ", Style::default().fg(MUTED)));
+            let panes = [
+                ("hosts", Focus::Hosts),
+                ("forwards", Focus::Forwards),
+                ("log", Focus::Log),
+            ];
+            for (i, (name, focus)) in panes.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::styled(" · ", Style::default().fg(MUTED)));
+                }
+                let active = app.focus == *focus && (*focus != Focus::Hosts || wide);
+                spans.push(Span::styled(
+                    *name,
+                    if active {
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(MUTED)
+                    },
+                ));
+            }
+        }
+        f.render_widget(
+            Paragraph::new(truncate_line(Line::from(spans), area.width as usize)),
+            header_area,
+        );
     }
 
     // --- host rail ---
@@ -207,7 +276,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         let list = List::new(items)
             .block(
                 Block::default()
-                    .title(" hosts ")
+                    .title(" hosts · x disconnect ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(border)),
             )
@@ -275,7 +344,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             })
             .collect();
         let title = format!(
-            " ssh hosts · {} in ~/.ssh/config · Enter connect/disconnect · s back ",
+            " ssh hosts · {} in ~/.ssh/config · Enter connect · x disconnect · s back ",
             app.ssh_hosts.len()
         );
         let list = List::new(items)
@@ -2340,7 +2409,7 @@ fn render_askpass(
     f.render_widget(para, area);
 }
 
-pub(super) const SETTINGS_ROWS: usize = 5;
+pub(super) const SETTINGS_ROWS: usize = 6;
 
 fn render_settings(f: &mut ratatui::Frame, app: &App) -> (Rect, Vec<Region>) {
     use ratatui::layout::Alignment;
@@ -2368,6 +2437,10 @@ fn render_settings(f: &mut ratatui::Frame, app: &App) -> (Rect, Vec<Region>) {
         (
             "auto-update",
             format!("‹ {} ›", if app.auto_update { "on" } else { "off" }),
+        ),
+        (
+            "view titles",
+            format!("‹ {} ›", if app.view_titles { "on" } else { "off" }),
         ),
         (
             "notifications",
@@ -2740,7 +2813,7 @@ mod tests {
         }];
         app.masters.insert("dev-a".into(), Health::Up);
         let s = draw(&mut app, 100, 30);
-        assert!(s.contains("ssh hosts · 1 in ~/.ssh/config · Enter connect/disconnect"));
+        assert!(s.contains("ssh hosts · 1 in ~/.ssh/config · Enter connect · x disconnect"));
         assert!(s.contains("dev-a"));
         assert!(s.contains("teo@10.0.0.5"));
         assert!(s.contains(":2222"));
@@ -3207,5 +3280,32 @@ mod tests {
         assert!(s.contains("ERROR"));
         assert!(s.contains("Permission denied"));
         assert!(s.contains("press a"));
+    }
+
+    #[test]
+    fn top_titles_show_current_view_and_toggle_off() {
+        let mut app = test_app();
+        app.masters.insert("dev-a".into(), Health::Up);
+        app.entries = vec![test_entry("dev-a", 8080)];
+        app.host_filter = Some("dev-a".into());
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains("PORTS"));
+        assert!(s.contains("dev-a"));
+        assert!(s.contains("forwards"));
+        app.show_hosts = true;
+        let s = draw(&mut app, 120, 30);
+        assert!(s.contains("HOSTS"));
+        assert!(s.contains("x disconnect"));
+        // turning the setting off removes the header row entirely
+        app.show_hosts = false;
+        app.view_titles = false;
+        let s = draw(&mut app, 120, 30);
+        assert!(!s.contains("PORTS"));
+        // narrow terminals truncate instead of overflowing
+        app.view_titles = true;
+        let s = draw(&mut app, 80, 26);
+        for row in s.lines() {
+            assert!(row.chars().count() <= 80);
+        }
     }
 }
