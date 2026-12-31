@@ -93,6 +93,8 @@ wicket --host dev-teo --poll 3    # same thing via the flag
   view once the connection is actually up.
 - A port table that shows app/process icons, local port, target, connection
   count, traffic rate and age.
+- Host aliases show their ssh-config details in brackets
+  (`dev-box (demo@demo.internal)`).
 - Local and Remote port explorers (`local` / `remote` panes): tables of every
   listening port with its app, PID, user, bind/protocol and command. `/`
   filters by app/port/pid/user/cmd and `S` sorts by port, app, or pid;
@@ -142,7 +144,7 @@ restart. `host`/`hosts`/`import` still need one.
 | `↑`/`↓`/`jk` | select forward / host / log line |
 | `Enter` | port-details modal for the selected forward |
 | `local`/`remote` | switch to the local/remote port explorers (also in `Tab` cycle) |
-| `A` / `R` / `D` | add local / reverse / dynamic SOCKS5 forward |
+| `A` / `R` / `D` | add local / reverse / dynamic SOCKS5 forward (addresses validated live) |
 | `d` | drop selected forward |
 | `Tab` | cycle focus: hosts → forwards → log |
 | `a` | retry a conflicted or privileged/busy local port on a free unprivileged port (>=1024) |
