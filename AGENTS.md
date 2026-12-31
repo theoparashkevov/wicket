@@ -41,12 +41,12 @@ binary, and repo directory are all named `wicket`.
 - `src/watcher.rs` — the state machine that owns the master connection and
   the forward registry. Manual `-L` forwards (`Command::AddLocal`) live in
   `Loop::user_local` with `Forward.manual`, are re-added across master
-  restarts and are never culled by listener discovery. Runs on its own thread; talks to the TUI only via
-  `Event`/`Command` channels (`watcher::Event`, `watcher::Command`). Owns
-  `-L` forwards and the `-R` forwards from the config `remote` allowlist
-  (plus ones added live from the TUI); external `-R` forwards seen on the
-  master are reported read-only. `watcher::Forward.owned` separates the
-  two.
+  restarts and are never culled by listener discovery. Runs on its own
+  thread; talks to the TUI only via `Event`/`Command` channels
+  (`watcher::Event`, `watcher::Command`). Owns `-L` forwards and the `-R`
+  forwards from the config `remote` allowlist (plus ones added live from the
+  TUI); external `-R` forwards seen on the master are reported read-only.
+  `watcher::Forward.owned` separates the two.
 - `src/tui/` — ratatui/crossterm frontend. Renders `Event` state, sends
   `Command`s. Must not call `ssh` directly. Split into submodules:
   `mod.rs` (terminal lifecycle + main UI loop only), `actions.rs`
@@ -58,6 +58,12 @@ binary, and repo directory are all named `wicket`.
   the log below. Render records clickable `Region`s each frame; mouse
   handling resolves regions and returns `MouseOutcome`s (an action or a
   key) so clicks go through the same guarded paths as keys.
+- `gh-pages/` — Astro website source for `https://wicket.parashkevov.me`
+  (root serving, `public/CNAME`). Built and deployed only by GitHub Actions
+  in `.github/workflows/gh-pages.yml`. `prebuild` copies
+  `contrib/install.sh` to `public/install.sh`; `.astro/`, `node_modules/`
+  and `dist/` are ignored; commit `package-lock.json`.
+- `docs/` — static assets referenced by `README.md` only; not a Pages source.
 
 Dependency direction: `main → {tui, watcher} → watcher → ssh`. The TUI and
 watchers communicate over mpsc: one shared `Event` channel (every event is
@@ -66,7 +72,9 @@ watcher thread per host; the TUI routes commands by host).
 
 ## Conventions
 
-- Rust 2021 edition. Dependencies: `ratatui 0.29`, `crossterm 0.28`.
+- Rust 2021 edition. Rust dependencies: `ratatui 0.29`, `crossterm 0.28`,
+  `libc 0.2`, `ureq` (rustls), `serde_json`, `sha2`. Website build uses
+  Node ≥ 22.23.4 locally and Node 24 in CI.
 - `cargo build --release` is the build; `cargo test` runs the std-only unit
   tests. Quality gate (also the CI workflow): `cargo fmt --check`,
   `cargo test --release`, `cargo clippy --all-targets -- -D warnings` —
@@ -85,6 +93,27 @@ watcher thread per host; the TUI routes commands by host).
   `feature/<short-kebab-name>`; when done it is merged back into
   `development`. Releases merge `development` into `main`.
 - Never commit features directly on `main` or `development`.
+
+## Sync policy: Forgejo first
+
+- Forgejo is the source of truth for history, releases, and CI. GitHub is a
+  mirror/deploy target for the public website and release assets only.
+- Direct GitHub interventions are allowed only when:
+  - the action cannot be done in Forgejo (public GitHub Pages, GitHub
+    releases for the public installer and auto-update), or
+  - it is a sync action that mirrors Forgejo content to GitHub and can be
+    verified (`git rev-parse` / `git ls-remote` / `gh api` commit and
+    release parity).
+- Order of operations: branch from `development`, merge back, push Forgejo
+  first; then mirror to GitHub (via `https://github.com/theoparashkevov/wicket.git`
+  or the existing mirror). Always confirm GitHub `main` equals Forgejo
+  `main` before and after a sync deploy.
+- Never leave content existing only on GitHub. Anything mirrored must come
+  from Forgejo history or be merged back immediately.
+- GitHub releases are secondary and critical-only (public installer and
+  auto-update). When published, they must mirror the Forgejo release with
+  the same tag, title, notes, and assets (`*.tar.gz` + `.tar.gz.sha256`) —
+  never a divergent release.
 
 ## CI/CD separation (Forgejo vs GitHub Pages)
 
@@ -105,60 +134,49 @@ watcher thread per host; the TUI routes commands by host).
 
 - `scripts/release.sh <version>` (e.g. `0.2.0`) is the release flow:
   ff-merges `origin/development` into `main`, bumps `Cargo.toml`, builds,
-  tests, tags `v<version>`, packages `wicket-v<version>-linux-x86_64.tar.gz`,
-  and publishes a Forgejo release with the archive attached via `tea`.
+  tests, tags `v<version>`, packages `wicket-v<version>-linux-x86_64.tar.gz`
+  (binary + `contrib/install.sh` + `README.md`), generates the
+  `.tar.gz.sha256` asset, and publishes a Forgejo release with both attached
+  via `tea`.
 - The version-bump commit on `main` is the ONLY commit allowed directly on
   `main` (a tag needs something to point at).
 - `.forgejo/workflows/release.yml` optionally rebuilds/attaches on tag push;
   it needs an Actions runner + `GITEA_TOKEN` secret and is not the primary
   path. `wicket --version` prints `CARGO_PKG_VERSION`.
+- Pages-only deploys may merge `development` into `main` without a version
+  tag when the user explicitly asks for a website deploy; binary releases
+  still go through `scripts/release.sh`.
 
 ## TUI keybinds
 
-- `q` quit · `↑↓`/`jk` select · `d` drop forward (double-clicking a row
-  does the same; works for wicket-owned `-R` forwards too — a config-owned
-  pair is suppressed for the session) · `R` add a reverse forward
-  (`remote=local` prompt, config `remote` syntax) on the selected host ·
-  `x` disconnect the selected forward's host (same y/n
-  prompt as the browser) · `a` retry a port-conflicted forward on a free
-  alternate local port · `m` restart selected host's master · `p` pause
-  selected host · `c`/`y` copy selected forward's `ssh -L` command to
-  clipboard. The footer's hint strip leads with the essentials
-  (`q`/`s`/`jk`/`Tab`/`d`/`x`) and degrades gracefully on narrow terminals.
-- The dashboard replaces the old compact/normal/detailed view modes. The
-  host rail (≥110 cols) filters the table by host; `/` filter and `S` sort
-  still apply. `i` toggles the inspector on narrow terminals, `I` toggles
-  Nerd Font process icons (`icons` config, default off, text fallback).
-- `A` / `D` / `R` open the add-forward dialog (local `-L`, dynamic `-D`
-  SOCKS5, reverse `-R`) on the selected host; `Tab` moves fields, `↑↓`
-  changes type/host, `Enter` adds, `Esc` cancels. `d` drops the selected
-  forward (manual/dynamic/reverse included). The inspector shows the remote
-  listener process (name + pid), local client processes, and the exact ssh
-  command.
-- The footer is a status line with up to three clickable suggested actions
+- `q` quit · `↑↓`/`jk` select · `Enter` open the port-details modal for the
+  selected forward · `A`/`D`/`R` open the add-forward dialog (local `-L`,
+  dynamic `-D` SOCKS5, reverse `-R`) · `d` drop the selected forward
+  (manual/dynamic/reverse included) · `Tab`/`Shift-Tab` cycle focus:
+  hosts → forwards → log · `/` filter · `S` sort · `a` retry a
+  port-conflicted forward on a free local port · `m` restart selected host's
+  master · `p` pause selected host · `c`/`y` copy ssh command (or log line
+  when the log is focused) · `u` check for updates · `i` toggle inspector
+  on narrow terminals · `I` toggle Nerd Font process icons (default on) ·
+  right-click opens a context menu on a forward or host.
+- The dashboard is a single layout: host rail (≥110 cols) | aligned port
+  table | inspector + actions panel, with the resizable log below. The
+  footer is a status line with up to three clickable suggested actions
   (context + usage ranked; counts persist in `<state dir>/wicket/actions`).
-  The wide layout has a clickable Actions panel under the inspector; `?`
-  opens the full action sheet and `Ctrl-K` the searchable palette. Remaining
-  prompts (filter, drop/disconnect confirm) are centered modals.
-- `Tab`/`Shift-Tab` switch focus between the forwards list and the log
-  panel (only while the log is visible). The focused panel gets the accent
-  border. With the log focused: `j`/`k` move a log cursor (`g`/`G` jump to
-  oldest / re-follow the tail), `Enter` opens the full line in a wrapped
-  overlay, `c`/`y` copy the line, `/`/`f` filter log messages (the filter
-  prompt targets whichever panel is focused)
+  `?` opens the full action sheet; `Ctrl-K` or `:` opens the searchable
+  palette. Remaining prompts (add-forward, filter, drop/disconnect confirm,
+  update) are centered modals.
+- With the log focused: `j`/`k` move a log cursor (`g`/`G` jump to
+  oldest/re-follow tail), `Enter` opens the full line in a wrapped overlay,
+  `c`/`y` copy the line, `/`/`f` filter log messages.
 - `+`/`-` raise/lower log verbosity (debug / info / warn)
 - `PgUp`/`PgDown` scroll the log, `g`/`G` jump to oldest/newest; log
   auto-follows new lines when scrolled to the bottom
 - `[`/`]` or dragging the border with the mouse resize the log panel;
   `Esc` resets the panel size and cancels prompts
-- `?` opens the keybind help popup (`?`/`Esc` closes it; it swallows other
-  keys while open)
-- `Ctrl-K` or `:` opens the command palette: substring-filtered list of
-  every action; `Enter` re-dispatches the chosen command as its key
-  equivalent (so guards/prompts behave identically), `Esc` closes
 - `F2`/`Ctrl-s` opens the settings panel: process icons, log level,
-  notifications (broadcast `Command::SetNotify` to all watchers),
-  pause/resume all hosts
+  auto-update, notifications (broadcast `Command::SetNotify` to all
+  watchers), pause/resume all hosts
 - `s` toggles the `~/.ssh/config` host browser; `Enter` on a host connects
   (spawns a watcher via the closure `main` passes to `tui::run` — thread
   spawning stays in `main`) or, when already watched, disconnects after a
@@ -172,9 +190,19 @@ watcher thread per host; the TUI routes commands by host).
   (CLI `--poll` still wins), include/exclude, forward_always, per-host
   bind/map (new forwards only), the `remote` allowlist (delisted pairs
   are cancelled by the desired-set sweep in the tick loop), notify,
-  askpass_max, icons and log level (the TUI-facing ones travel in
+  askpass_max, icons (default on; `icons = false` opts out), auto_update
+  and log level (the TUI-facing ones travel in
   `Event::Config(ConfigUpdate)`), plus `host.dynamic` (like `remote`).
   host/hosts/import need a restart. `view` is accepted but ignored.
+- `auto_update` checks GitHub releases at startup and on `u`; the modal
+  offers Update now / Later / Skip this version. The archive is verified
+  against its `.sha256` asset before the current binary is replaced; on
+  failure the old binary is restored. Headless mode only logs availability.
+- `contrib/install.sh` is the public installer:
+  `curl -fsSL https://wicket.parashkevov.me/install.sh | sh` downloads the
+  latest GitHub release, verifies its checksum, and installs to
+  `~/.local/bin` by default. `gh-pages/public/install.sh` is generated from
+  it at build time.
 - Remote host must be in `~/.ssh/config` with ControlMaster/ControlPath/
   ControlPersist (see README).
 - The host has no built-in default: pass it as an argument, `--host`, or
