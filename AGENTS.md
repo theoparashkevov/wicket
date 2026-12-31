@@ -93,12 +93,12 @@ watcher thread per host; the TUI routes commands by host).
   `scripts/release.sh`. `.forgejo` CI ignores `gh-pages/**` and `docs/**` so
   website edits never run Rust CI. `docs/assets/` holds README images only.
 - The public website is an Astro static project in `/gh-pages/` (`site` =
-  `https://theoparashkevov.github.io`, `base` = `/wicket`; local link helper
+  `https://wicket.parashkevov.me`, no `base` (root serving, `public/CNAME`); local link helper
   uses `import.meta.env.BASE_URL`). It builds and deploys only via GitHub
   Actions in `.github/workflows/gh-pages.yml` (`.github/` is ignored by
   Forgejo), uploading `gh-pages/dist` via `upload-pages-artifact` and
   `deploy-pages`. Pages source on GitHub must be set to **GitHub Actions**;
-  there is no `gh-pages` branch. Commit `package-lock.json`, never
+  custom domain is set via `gh-pages/public/CNAME` (`wicket.parashkevov.me`); there is no `gh-pages` branch. Commit `package-lock.json`, never
   `node_modules` or `dist`.
 
 ## Releases
