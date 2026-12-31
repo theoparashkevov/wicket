@@ -10,8 +10,14 @@ const url = (path = '') => `${base}${path}`;
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <script is:inline>
+    if (location.protocol === 'http:' && location.hostname === 'wicket.parashkevov.me') {
+      location.replace('https://' + location.host + location.pathname + location.search + location.hash);
+    }
+  </script>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="description" content={description} />
+  <link rel="canonical" href={new URL(Astro.url.pathname, Astro.site).toString()} />
   <link rel="icon" href={url('favicon.svg')} type="image/svg+xml" />
   <title>{title}</title>
 </head>
