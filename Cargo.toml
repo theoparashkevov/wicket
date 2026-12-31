@@ -1,6 +1,6 @@
 [package]
 name = "wicket"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Auto SSH port-forwarding TUI (VS Code Remote-style listener autodiscovery)"
 license = "MIT"
