@@ -37,7 +37,58 @@ fn request_drop(app: &mut App) {
     }
 }
 
-/// open the add-forward modal on a host: the selected forward's host, the
+/// open the add-forward dialog prefilled from the selected explorer row
+fn open_explorer_add(app: &mut App) {
+    let Some(entry) = app.selected_port_entry().cloned() else {
+        app.flash = Some(("select a port/process first".into(), MUTED, Instant::now()));
+        return;
+    };
+    if entry.source == crate::explorer::PortSource::Remote {
+        let mut form = AddForm::new(entry.host.clone(), FwdKind::Local);
+        form.local = if entry.port < 1024 {
+            "8080".to_string()
+        } else {
+            entry.port.to_string()
+        };
+        form.rhost = "127.0.0.1".into();
+        form.rport = entry.port.to_string();
+        app.add_modal = Some(form);
+    } else {
+        let target = app
+            .host_filter
+            .clone()
+            .or_else(|| {
+                if app.masters.len() == 1 {
+                    app.masters.keys().next().cloned()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| app.target_host());
+        match target {
+            Some(host) => {
+                let mut form = AddForm::new(host, FwdKind::Reverse);
+                form.local = entry.port.to_string();
+                form.rport = if entry.port < 1024 {
+                    (18080 + entry.port as u32).to_string()
+                } else {
+                    entry.port.to_string()
+                };
+                app.add_modal = Some(form);
+            }
+            None => {
+                app.flash = Some((
+                    "select a watched host first — where should this local port be exposed?".into(),
+                    MUTED,
+                    Instant::now(),
+                ))
+            }
+        }
+    }
+    app.hover = None;
+}
+
+/// open the add-forward modal on a host: the selected forward's host, the/// open the add-forward modal on a host: the selected forward's host, the
 /// host-rail filter, or the only watched host
 fn open_add_modal(app: &mut App, kind: FwdKind) {
     let host = app
@@ -1016,6 +1067,11 @@ pub(super) fn handle_key(
             app.show_log_detail = true;
         }
         KeyCode::Enter
+            if !app.showing_hosts() && matches!(app.focus, Focus::Local | Focus::Remote) =>
+        {
+            open_explorer_add(app);
+        }
+        KeyCode::Enter
             if !app.showing_hosts()
                 && app.focus == Focus::Forwards
                 && app.selected_entry().is_some() =>
@@ -1123,7 +1179,13 @@ pub(super) fn handle_key(
         }
         KeyCode::Char('d') => request_drop(app),
         KeyCode::Char('R') if !app.showing_hosts() => open_add_modal(app, FwdKind::Reverse),
-        KeyCode::Char('A') if !app.showing_hosts() => open_add_modal(app, FwdKind::Local),
+        KeyCode::Char('A') if !app.showing_hosts() => {
+            if app.focus == Focus::Local || app.focus == Focus::Remote {
+                open_explorer_add(app);
+            } else {
+                open_add_modal(app, FwdKind::Local);
+            }
+        }
         KeyCode::Char('D') if !app.showing_hosts() => open_add_modal(app, FwdKind::Dynamic),
         KeyCode::Char('c') | KeyCode::Char('y') => {
             if app.focus == Focus::Log {
@@ -1370,6 +1432,7 @@ fn execute_context_item(
             app.host_filter = Some(host.clone());
             app.add_modal = Some(AddForm::new(host, kind));
         }
+        ContextItem::ForwardPort => open_explorer_add(app),
         ContextItem::Drop => request_drop(app),
         ContextItem::Disconnect => {
             if tx.contains_key(&host) {
@@ -2821,5 +2884,65 @@ mod tests {
         let form = app.add_modal.as_ref().unwrap();
         assert_eq!(form.host, "dev-box");
         assert_eq!(form.rport, "3000");
+    }
+
+    #[test]
+    fn enter_and_a_open_forward_dialog_from_explorer_rows() {
+        let mut app = test_app();
+        app.masters.insert("dev-box".into(), Health::Up);
+        let remote = crate::explorer::PortEntry {
+            source: crate::explorer::PortSource::Remote,
+            host: "dev-box".into(),
+            port: 3000,
+            proto: "tcp".into(),
+            bind: "127.0.0.1".into(),
+            state: "LISTEN".into(),
+            owners: vec![crate::process::KnownProc {
+                info: crate::process::ProcInfo {
+                    name: "node".into(),
+                    pid: Some(42),
+                },
+                details: Default::default(),
+            }],
+        };
+        app.port_entries.insert("dev-box".into(), vec![remote]);
+        app.focus = Focus::Remote;
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Enter);
+        let form = app.add_modal.as_ref().unwrap();
+        assert_eq!(form.kind, FwdKind::Local);
+        assert_eq!(form.host, "dev-box");
+        assert_eq!(form.local, "3000");
+        assert_eq!(form.rport, "3000");
+        app.add_modal = None;
+
+        // local row -> reverse -R to the selected/single host
+        let local = crate::explorer::PortEntry {
+            source: crate::explorer::PortSource::Local,
+            host: "local".into(),
+            port: 9000,
+            proto: "tcp".into(),
+            bind: "127.0.0.1".into(),
+            state: "LISTEN".into(),
+            owners: vec![],
+        };
+        app.port_entries.insert("local".into(), vec![local]);
+        app.focus = Focus::Local;
+        app.list_state.select(Some(0));
+        key(&mut app, KeyCode::Char('A'));
+        let form = app.add_modal.as_ref().unwrap();
+        assert_eq!(form.kind, FwdKind::Reverse);
+        assert_eq!(form.host, "dev-box");
+        assert_eq!(form.local, "9000");
+        assert_eq!(form.rport, "9000");
+    }
+
+    #[test]
+    fn explorer_forward_without_selection_flashes() {
+        let mut app = test_app();
+        app.focus = Focus::Remote;
+        key(&mut app, KeyCode::Enter);
+        assert!(app.add_modal.is_none());
+        assert!(app.flash.is_some());
     }
 }
