@@ -4,8 +4,8 @@
 use super::actions::ACTIONS;
 use super::app::{
     actions_resize_hover, effective_actions_height, effective_log_height, fmt_bytes, fmt_elapsed,
-    fmt_total, palette_matches, resize_hover, App, Focus, FwdKind, Region, SortMode, Target,
-    ACCENT, MUTED, PALETTE_COMMANDS, VIEWS,
+    fmt_total, palette_matches, resize_hover, valid_bind, valid_remote_host, App, Focus, FwdKind,
+    Region, SortMode, Target, ACCENT, MUTED, PALETTE_COMMANDS, VIEWS,
 };
 use crate::explorer::{PortEntry, PortSource};
 use crate::watcher::{Health, Level};
@@ -327,10 +327,11 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             let count = app.entries.iter().filter(|e| e.host == *h).count();
             let paused = app.paused.get(h).copied().unwrap_or(false);
             let active = app.host_filter.as_deref() == Some(h.as_str());
+            let label = app.host_label(h);
             let mut spans = vec![
                 Span::styled(format!("{dot} "), Style::default().fg(color)),
                 Span::styled(
-                    format!("{:<13}", ellipsize(h, 13)),
+                    format!("{:<13}", ellipsize(&label, 13)),
                     Style::default().fg(if active { ACCENT } else { Color::White }),
                 ),
                 Span::styled(format!(" {count:>2}"), Style::default().fg(MUTED)),
@@ -1872,7 +1873,15 @@ fn render_add_modal(
             format!("{:<12}", label(fi)),
             Style::default().fg(MUTED),
         ));
-        let value_style = if focused {
+        let invalid = !value.trim().is_empty()
+            && match fi {
+                2 if form.kind != FwdKind::Reverse => !valid_bind(&value),
+                4 if form.kind == FwdKind::Local => !valid_remote_host(&value),
+                _ => false,
+            };
+        let value_style = if invalid {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        } else if focused {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
             Style::default()
@@ -1882,6 +1891,12 @@ fn render_add_modal(
             spans.push(Span::styled("▏", Style::default().fg(ACCENT)));
         }
         lines.push(Line::from(spans));
+        if invalid {
+            lines.push(Line::from(Span::styled(
+                "      ⚠ not a valid address",
+                Style::default().fg(Color::Red),
+            )));
+        }
         regs.push(Region {
             rect: Rect::new(inner.x, inner.y + row as u16, left_w, 1),
             target: Target::ModalField(fi),
@@ -2592,7 +2607,10 @@ fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: 
                 section_line("PORT"),
                 field(
                     "host",
-                    vec![Span::styled(e.host.clone(), Style::default().fg(ACCENT))],
+                    vec![Span::styled(
+                        app.host_label(&e.host),
+                        Style::default().fg(ACCENT),
+                    )],
                 ),
                 field(
                     "status",
@@ -4081,5 +4099,36 @@ mod tests {
         assert!(s.contains("node server.js"));
         assert!(s.contains("PROCESS"));
         assert!(s.contains("demo"));
+    }
+
+    #[test]
+    fn invalid_address_in_add_modal_renders_red_hint() {
+        let mut app = test_app();
+        let mut form = super::super::app::AddForm::new("dev-box".into(), FwdKind::Local);
+        form.bind = "999.1.1.1".into();
+        form.local = "8080".into();
+        form.rhost = "bad host".into();
+        form.rport = "3000".into();
+        app.add_modal = Some(form);
+        let s = draw(&mut app, 130, 34);
+        assert!(s.contains("not a valid address"));
+    }
+
+    #[test]
+    fn host_labels_include_ssh_config_details() {
+        let mut app = test_app();
+        app.ssh_hosts = vec![crate::sshconfig::HostEntry {
+            alias: "dev-box".into(),
+            hostname: Some("demo.internal".into()),
+            user: Some("demo".into()),
+            port: Some(22),
+            control_master: None,
+            control_path: None,
+            control_persist: None,
+        }];
+        app.masters.insert("dev-box".into(), Health::Up);
+        assert_eq!(app.host_label("dev-box"), "dev-box (demo@demo.internal)");
+        let s = draw(&mut app, 130, 34);
+        assert!(s.contains("dev-box"));
     }
 }

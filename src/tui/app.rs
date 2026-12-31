@@ -655,6 +655,19 @@ impl App {
         }
     }
 
+    /// descriptive `alias (user@hostname)` label from parsed ~/.ssh/config
+    pub(super) fn host_label(&self, alias: &str) -> String {
+        let Some(entry) = self.ssh_hosts.iter().find(|h| h.alias == alias) else {
+            return alias.to_string();
+        };
+        match (&entry.user, &entry.hostname) {
+            (Some(user), Some(host)) => format!("{alias} ({user}@{host})"),
+            (Some(user), None) => format!("{alias} ({user})"),
+            (None, Some(host)) => format!("{alias} ({host})"),
+            (None, None) => alias.to_string(),
+        }
+    }
+
     /// action context for the focused panel
     pub(super) fn action_context(&self) -> super::actions::Context {
         if self.showing_hosts() {
@@ -895,6 +908,78 @@ pub(super) fn fmt_bytes(bps: u64) -> String {
 /// human-readable cumulative byte count: 1.2K, 3.4M, 1.1G
 pub(super) fn fmt_total(b: u64) -> String {
     fmt_mag(b)
+}
+
+pub(super) fn valid_ipv4(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let mut count = 0u8;
+    for part in parts.by_ref() {
+        if part.is_empty() {
+            return false;
+        }
+        if !part.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        match part.parse::<u8>() {
+            Ok(_) => count += 1,
+            Err(_) => return false,
+        }
+        if count > 4 {
+            return false;
+        }
+    }
+    count == 4
+}
+
+pub(super) fn valid_hostname(s: &str) -> bool {
+    if s.is_empty() || s.len() > 253 {
+        return false;
+    }
+    let mut labels = 0usize;
+    for label in s.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || !label
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            || !label
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return false;
+        }
+        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return false;
+        }
+        labels += 1;
+    }
+    labels > 0
+}
+
+pub(super) fn valid_ipv6_bracket(s: &str) -> bool {
+    if !(s.starts_with('[') && s.ends_with(']')) {
+        return false;
+    }
+    let inner = &s[1..s.len() - 1];
+    inner == "::" || inner == "::1" || inner.contains(':')
+}
+
+pub(super) fn valid_bind(s: &str) -> bool {
+    let s = s.trim();
+    if s.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return valid_ipv4(s);
+    }
+    s == "0.0.0.0" || valid_ipv6_bracket(s) || valid_hostname(s)
+}
+
+pub(super) fn valid_remote_host(s: &str) -> bool {
+    let s = s.trim();
+    if s.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return valid_ipv4(s);
+    }
+    valid_ipv6_bracket(s) || valid_hostname(s)
 }
 
 pub(super) fn parse_level(s: &str) -> Option<Level> {
@@ -1650,5 +1735,22 @@ mod tests {
         app.mouse = Some((85, 17));
         assert!(in_actions_resize_grab_zone(&app, 85, 17));
         assert!(!in_actions_resize_grab_zone(&app, 10, 17));
+    }
+
+    #[test]
+    fn endpoint_validation_helpers() {
+        assert!(valid_ipv4("127.0.0.1"));
+        assert!(valid_ipv4("0.0.0.0"));
+        assert!(!valid_ipv4("999.1.1.1"));
+        assert!(!valid_ipv4("1.2.3"));
+        assert!(valid_hostname("localhost"));
+        assert!(valid_hostname("dev-box.internal"));
+        assert!(!valid_hostname("-bad.example"));
+        assert!(valid_bind("0.0.0.0"));
+        assert!(valid_bind("127.0.0.1"));
+        assert!(valid_bind("[::1]"));
+        assert!(!valid_bind("999.1.1.1"));
+        assert!(valid_remote_host("localhost"));
+        assert!(!valid_remote_host("999.1.1.1"));
     }
 }

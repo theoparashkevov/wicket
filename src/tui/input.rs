@@ -90,6 +90,21 @@ fn submit_add_form(app: &mut App, tx: &mut BTreeMap<String, Sender<Command>>) {
     let rport: Option<u16> = form.rport.trim().parse().ok().filter(|p| *p > 0);
     let ok_local = local.is_some();
     let ok_remote = rport.is_some();
+    if form.kind == FwdKind::Local && !super::app::valid_bind(&form.bind) {
+        form.error = Some("bind address is not a valid IPv4/hostname".into());
+        app.add_modal = Some(form);
+        return;
+    }
+    if form.kind == FwdKind::Local && !super::app::valid_remote_host(&form.rhost) {
+        form.error = Some("remote host is not a valid IPv4/hostname".into());
+        app.add_modal = Some(form);
+        return;
+    }
+    if form.kind == FwdKind::Dynamic && !super::app::valid_bind(&form.bind) {
+        form.error = Some("bind address is not a valid IPv4/hostname".into());
+        app.add_modal = Some(form);
+        return;
+    }
     let cmd = match form.kind {
         FwdKind::Dynamic => {
             if !ok_local {
