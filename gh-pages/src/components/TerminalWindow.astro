@@ -1,0 +1,42 @@
+---
+const { title = 'wicket' } = Astro.props;
+---
+<div class="term" role="img" aria-label="Animated demo of wicket discovering remote listeners">
+  <div class="term-bar">
+    <span class="dot red"></span>
+    <span class="dot yellow"></span>
+    <span class="dot green"></span>
+    <span class="term-title">{title}</span>
+  </div>
+  <div class="term-body">
+    <pre data-term-lines>wicket dev-teo
+[09:12:03] watching — polling every 5s; forwards survive via ControlPersist
+[09:12:04] settings.poll ok — 3 remote listener(s)
+[09:12:04] forwarded   :3000   (127.0.0.1:3000 -> dev-teo:3000)   node · pid 4211
+[09:12:04] forwarded   :5432   (127.0.0.1:5432 -> dev-teo:5432)   postgres · pid 188
+[09:12:04] forwarded   :9000   (127.0.0.1:9000 -> dev-teo:9000)   python3 · pid 3011
+[09:12:05] dynamic SOCKS :1080   (socks5h://127.0.0.1:1080)
+</pre>
+  </div>
+</div>
+<script>
+  const pre = document.querySelector('[data-term-lines]');
+  if (pre && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const text = pre.textContent || '';
+    const final = text;
+    let idx = 0;
+    pre.textContent = '';
+    const caret = document.createElement('span');
+    caret.className = 'caret';
+    caret.textContent = '▮';
+    pre.appendChild(caret);
+    const tick = () => {
+      idx = Math.min(idx + 2, final.length);
+      pre.textContent = final.slice(0, idx);
+      pre.appendChild(caret);
+      if (idx < final.length) setTimeout(tick, 18);
+      else setTimeout(() => caret.remove(), 2600);
+    };
+    setTimeout(tick, 250);
+  }
+</script>

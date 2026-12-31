@@ -1,0 +1,69 @@
+<canvas id="matrix-rain" aria-hidden="true"></canvas>
+<style>
+  #matrix-rain {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: -2;
+    opacity: 0.55;
+    pointer-events: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #matrix-rain { opacity: 0.2; }
+  }
+</style>
+<script>
+  const canvas = document.getElementById('matrix-rain');
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (canvas && canvas.getContext) {
+    const ctx = canvas.getContext('2d');
+    const chars = 'アカサタナハマヤラワ0123456789:;/=-LRD→⇤⬡▮▯'.split('');
+    const fontSize = 16;
+    let width = 0;
+    let height = 0;
+    let drops = [];
+    let raf = 0;
+    let last = 0;
+
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = canvas.width = Math.floor(innerWidth * dpr);
+      height = canvas.height = Math.floor(innerHeight * dpr);
+      canvas.style.width = innerWidth + 'px';
+      canvas.style.height = innerHeight + 'px';
+      ctx.font = `${fontSize * dpr}px ui-monospace, monospace`;
+      const cols = Math.max(1, Math.floor(width / fontSize));
+      drops = Array.from({ length: cols }, () => Math.random() * -100);
+      ctx.fillStyle = '#070d19';
+      ctx.fillRect(0, 0, width, height);
+    }
+
+    function frame(ts) {
+      if (!document.hidden && ts - last > 66) {
+        last = ts;
+        ctx.fillStyle = 'rgba(7, 13, 25, 0.16)';
+        ctx.fillRect(0, 0, width, height);
+        drops.forEach((y, i) => {
+          const ch = chars[(Math.random() * chars.length) | 0];
+          const head = Math.random() > 0.975;
+          ctx.fillStyle = head ? '#a7fff1' : (i % 7 === 0 ? '#38bdf8' : '#5eead4');
+          ctx.globalAlpha = head ? 0.95 : 0.55;
+          ctx.fillText(ch, i * fontSize, y * fontSize);
+          drops[i] = y * fontSize > height && Math.random() > 0.975 ? 0 : y + 1;
+        });
+        ctx.globalAlpha = 1;
+      }
+      raf = requestAnimationFrame(frame);
+    }
+
+    resize();
+    window.addEventListener('resize', resize);
+    if (!reduced) raf = requestAnimationFrame(frame);
+    else frame(0), cancelAnimationFrame(raf);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) cancelAnimationFrame(raf);
+      else if (!reduced) raf = requestAnimationFrame(frame);
+    });
+  }
+</script>
