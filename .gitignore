@@ -5,3 +5,5 @@
 /gh-pages/node_modules/
 /gh-pages/dist/
 
+
+/gh-pages/.astro/
