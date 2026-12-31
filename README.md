@@ -83,8 +83,10 @@ wicket --host dev-teo --poll 3    # same thing via the flag
 
 ## What you see
 
-- Top headings (`PORTS` / `HOSTS`) with the focused pane highlighted
-  (`view_titles` setting, default on).
+- A padded header with clickable `PORTS` / `HOSTS` tabs: click an inactive
+  tab to switch, click the active tab (or `▾` / `v`) for a view dropdown that
+  scales to future views; the focused pane is highlighted (`view_titles`
+  setting, default on).
 - Host rail with health, pause state and counts; wide terminals also get an
   inspector and a clickable Actions panel. Connecting from the host browser
   jumps straight to that host's ports view.
@@ -143,6 +145,8 @@ restart. `host`/`hosts`/`import` still need one.
 | `x` | disconnect the selected/active host (works from host rail, forward row, or host browser) |
 | `i` | toggle the inspector on narrow terminals |
 | `I` | toggle Nerd Font process icons |
+| `s` | toggle PORTS / HOSTS views |
+| `v` | open the view switcher dropdown (or click the header tabs) |
 | `?` | actions sheet; `Ctrl-K` searchable palette |
 | right-click | context menu on a forward or host |
 

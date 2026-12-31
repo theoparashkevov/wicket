@@ -96,7 +96,13 @@ pub fn run(
         notify: cfg.notify,
         askpass_max: crate::config::askpass_max(&cfg),
         askpass_counts: BTreeMap::new(),
-        show_hosts: start_in_browser,
+        view: if start_in_browser {
+            app::View::Hosts
+        } else {
+            app::View::Ports
+        },
+        view_menu: None,
+        view_anchor: (0, 0),
         ssh_hosts: crate::sshconfig::parse(),
         term_height: 0,
         term_width: 0,

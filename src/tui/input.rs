@@ -4,7 +4,7 @@
 use super::actions::ACTIONS;
 use super::app::{
     effective_log_height, in_resize_grab_zone, palette_matches, set_log_height_at, AddForm, App,
-    ContextItem, ContextMenu, FilterTarget, Focus, FwdKind, PaletteId, Target, MUTED,
+    ContextItem, ContextMenu, FilterTarget, Focus, FwdKind, PaletteId, Target, View, MUTED,
     PALETTE_COMMANDS,
 };
 use super::render::SETTINGS_ROWS;
@@ -172,6 +172,28 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
         app.resize_drag = false;
     }
 
+    if app.view_menu.is_some() {
+        if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+            match under {
+                Some(Target::ViewMenuItem(i)) => {
+                    if let Some(view) = super::app::VIEWS.get(i) {
+                        app.set_view(*view);
+                    } else {
+                        app.view_menu = None;
+                    }
+                }
+                Some(Target::ViewTab(i)) => {
+                    // clicking a tab while the menu is open switches
+                    if let Some(view) = super::app::VIEWS.get(i) {
+                        app.set_view(*view);
+                    }
+                }
+                Some(Target::ViewChevron) => app.view_menu = None,
+                _ => app.view_menu = None,
+            }
+        }
+        return None;
+    }
     let modal = app.add_modal.is_some()
         || app.confirm_drop.is_some()
         || app.confirm_stop.is_some()
@@ -182,6 +204,7 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
         || app.show_log_detail
         || app.show_details
         || app.context_menu.is_some()
+        || app.view_menu.is_some()
         || app.update_modal.is_some();
 
     if modal {
@@ -284,7 +307,7 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                     let len = app.active_list_len();
                     if idx < len {
                         app.list_state.select(Some(idx));
-                        if app.show_hosts {
+                        if app.showing_hosts() {
                             return None;
                         }
                         app.focus = Focus::Forwards;
@@ -315,6 +338,18 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                     if let Some(crate::update::UpdateStatus::Newer(release)) = &app.update_status {
                         app.update_modal = Some(release.clone());
                     }
+                }
+                Some(Target::ViewTab(i)) => {
+                    if let Some(&view) = super::app::VIEWS.get(i) {
+                        if view != app.view {
+                            app.set_view(view);
+                        } else {
+                            app.view_menu = Some(i);
+                        }
+                    }
+                }
+                Some(Target::ViewChevron) => {
+                    app.view_menu = Some(app.view.index());
                 }
                 _ => {}
             }
@@ -470,6 +505,7 @@ pub(super) fn handle_key(
         || app.filter_input.is_some()
         || app.palette.is_some()
         || app.context_menu.is_some()
+        || app.view_menu.is_some()
         || app.update_modal.is_some()
         || app.show_details
         || app.add_modal.is_some()
@@ -580,6 +616,31 @@ pub(super) fn handle_key(
             }
             _ => {}
         },
+        // view dropdown (`v` or clicking the active header tab)
+        _ if app.view_menu.is_some() => {
+            let n = super::app::VIEWS.len();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('v') => app.view_menu = None,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if let Some(sel) = app.view_menu.as_mut() {
+                        *sel = sel.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(sel) = app.view_menu.as_mut() {
+                        *sel = (*sel + 1).min(n.saturating_sub(1));
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(sel) = app.view_menu.take() {
+                        if let Some(view) = super::app::VIEWS.get(sel) {
+                            app.set_view(*view);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         // update prompt: Esc/Later closes, Enter installs, s skips the version
         _ if app.update_modal.is_some() => match key.code {
             KeyCode::Esc => app.update_modal = None,
@@ -781,9 +842,20 @@ pub(super) fn handle_key(
             app.show_settings = true;
         }
         KeyCode::Char('?') => app.show_help = true,
-        KeyCode::Char('s') => app.show_hosts = !app.show_hosts,
+        KeyCode::Char('s') => app.toggle_view(),
+        KeyCode::Char('v') => {
+            if app.view_titles {
+                app.view_menu = Some(app.view.index());
+            } else {
+                app.flash = Some((
+                    "enable view titles to use the view switcher".into(),
+                    MUTED,
+                    Instant::now(),
+                ));
+            }
+        }
         KeyCode::Char('S') => app.sort = app.sort.next(),
-        KeyCode::Char('/') if !app.show_hosts => {
+        KeyCode::Char('/') if !app.showing_hosts() => {
             app.filter_target = if app.focus == Focus::Log {
                 FilterTarget::Log
             } else {
@@ -791,7 +863,7 @@ pub(super) fn handle_key(
             };
             app.filter_input = Some(String::new());
         }
-        KeyCode::Char('f') if !app.show_hosts => {
+        KeyCode::Char('f') if !app.showing_hosts() => {
             // quick re-open with the current filter for editing
             app.filter_target = if app.focus == Focus::Log {
                 FilterTarget::Log
@@ -806,7 +878,7 @@ pub(super) fn handle_key(
                 .unwrap_or_default(),
             );
         }
-        KeyCode::Enter if app.show_hosts => {
+        KeyCode::Enter if app.showing_hosts() => {
             if let Some(i) = app.list_state.selected() {
                 if let Some(h) = app.ssh_hosts.get(i) {
                     let alias = h.alias.clone();
@@ -818,7 +890,7 @@ pub(super) fn handle_key(
                             Some(sender) => {
                                 tx.insert(alias.clone(), sender);
                                 // jump straight to the host's ports dashboard
-                                app.show_hosts = false;
+                                app.set_view(View::Ports);
                                 app.focus = Focus::Forwards;
                                 app.host_filter = Some(alias.clone());
                                 if let Some(pos) = app.hosts_list().iter().position(|h| *h == alias)
@@ -847,7 +919,7 @@ pub(super) fn handle_key(
             app.show_log_detail = true;
         }
         KeyCode::Enter
-            if !app.show_hosts
+            if !app.showing_hosts()
                 && app.focus == Focus::Forwards
                 && app.selected_entry().is_some() =>
         {
@@ -952,9 +1024,9 @@ pub(super) fn handle_key(
             }
         }
         KeyCode::Char('d') => request_drop(app),
-        KeyCode::Char('R') if !app.show_hosts => open_add_modal(app, FwdKind::Reverse),
-        KeyCode::Char('A') if !app.show_hosts => open_add_modal(app, FwdKind::Local),
-        KeyCode::Char('D') if !app.show_hosts => open_add_modal(app, FwdKind::Dynamic),
+        KeyCode::Char('R') if !app.showing_hosts() => open_add_modal(app, FwdKind::Reverse),
+        KeyCode::Char('A') if !app.showing_hosts() => open_add_modal(app, FwdKind::Local),
+        KeyCode::Char('D') if !app.showing_hosts() => open_add_modal(app, FwdKind::Dynamic),
         KeyCode::Char('c') | KeyCode::Char('y') => {
             if app.focus == Focus::Log {
                 let text = app
@@ -1088,7 +1160,7 @@ pub(super) fn handle_key(
                 Instant::now(),
             ));
         }
-        KeyCode::Char('i') if !app.show_hosts => {
+        KeyCode::Char('i') if !app.showing_hosts() => {
             app.inspect_overlay = !app.inspect_overlay;
         }
         KeyCode::Char('+') | KeyCode::Char('=') => {
@@ -1955,7 +2027,7 @@ mod tests {
     #[test]
     fn double_click_in_host_browser_does_not_drop() {
         let mut app = test_app();
-        app.show_hosts = true;
+        app.set_view(View::Hosts);
         app.ssh_hosts = vec![crate::sshconfig::HostEntry {
             alias: "dev".into(),
             hostname: None,
@@ -2014,7 +2086,7 @@ mod tests {
     #[test]
     fn enter_on_watched_host_prompts_disconnect_and_y_drops_forwards() {
         let mut app = test_app();
-        app.show_hosts = true;
+        app.set_view(View::Hosts);
         app.ssh_hosts = vec![host_entry("a")];
         app.masters.insert("a".into(), Health::Up);
         app.polls.insert("a".into(), 5);
@@ -2035,7 +2107,7 @@ mod tests {
     #[test]
     fn disconnect_prompt_n_keeps_forwards_esc_cancels() {
         let mut app = test_app();
-        app.show_hosts = true;
+        app.set_view(View::Hosts);
         app.ssh_hosts = vec![host_entry("a")];
         app.masters.insert("a".into(), Health::Up);
         app.list_state.select(Some(0));
@@ -2052,7 +2124,7 @@ mod tests {
     #[test]
     fn enter_on_unwatched_host_spawns_watcher() {
         let mut app = test_app();
-        app.show_hosts = true;
+        app.set_view(View::Hosts);
         app.ssh_hosts = vec![host_entry("new")];
         app.list_state.select(Some(0));
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -2069,7 +2141,7 @@ mod tests {
         assert!(map.contains_key("new"));
         assert!(app.confirm_stop.is_none());
         // connecting redirects to the new host's ports view
-        assert!(!app.show_hosts);
+        assert!(!app.showing_hosts());
         assert_eq!(app.host_filter.as_deref(), Some("new"));
         assert_eq!(app.focus, Focus::Forwards);
     }
@@ -2184,7 +2256,7 @@ mod tests {
             assert!(!quit);
         }
         assert_eq!(app.filter_input.as_deref(), Some("qsvd"));
-        assert!(!app.show_hosts);
+        assert!(!app.showing_hosts());
     }
 
     #[test]
@@ -2245,7 +2317,7 @@ mod tests {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         app.askpass = Some(("h".into(), "pw?".into(), String::new(), reply_tx, 1));
         key(&mut app, KeyCode::Char('s')); // must not toggle host browser
-        assert!(!app.show_hosts);
+        assert!(!app.showing_hosts());
         key(&mut app, KeyCode::Char('e'));
         key(&mut app, KeyCode::Char('c'));
         key(&mut app, KeyCode::Backspace);
@@ -2406,5 +2478,57 @@ mod tests {
             app.pending_install.as_ref().map(|r| r.tag.as_str()),
             Some("v0.4.0")
         );
+    }
+
+    #[test]
+    fn header_tabs_and_dropdown_switch_views_by_mouse_and_keyboard() {
+        let mut app = test_app();
+        app.masters.insert("a".into(), Health::Up);
+        app.regions = vec![
+            Region {
+                rect: ratatui::layout::Rect::new(2, 1, 7, 1),
+                target: Target::ViewTab(0),
+            },
+            Region {
+                rect: ratatui::layout::Rect::new(11, 1, 7, 1),
+                target: Target::ViewTab(1),
+            },
+        ];
+        let click = |app: &mut App, col, row| {
+            handle_mouse(
+                app,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+        };
+        // clicking the inactive HOSTS tab switches immediately
+        click(&mut app, 12, 1);
+        assert_eq!(app.view, View::Hosts);
+        // clicking the active tab opens the dropdown
+        click(&mut app, 12, 1);
+        assert_eq!(app.view_menu, Some(1));
+        // selecting PORTS from the menu switches and closes it
+        app.regions.push(Region {
+            rect: ratatui::layout::Rect::new(2, 4, 20, 1),
+            target: Target::ViewMenuItem(0),
+        });
+        click(&mut app, 3, 4);
+        assert_eq!(app.view, View::Ports);
+        assert!(app.view_menu.is_none());
+        // clicking outside closes the menu without switching
+        app.view_menu = Some(0);
+        click(&mut app, 60, 20);
+        assert!(app.view_menu.is_none());
+        // keyboard: v opens, arrows move, Enter switches
+        key(&mut app, KeyCode::Char('v'));
+        assert_eq!(app.view_menu, Some(0));
+        key(&mut app, KeyCode::Down);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.view, View::Hosts);
+        assert!(app.view_menu.is_none());
     }
 }

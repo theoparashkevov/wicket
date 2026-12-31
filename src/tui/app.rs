@@ -26,6 +26,35 @@ pub(super) enum SortMode {
     PortGlobal,
 }
 
+/// top-level views shown as clickable tabs in the header
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum View {
+    Ports,
+    Hosts,
+}
+
+pub(super) const VIEWS: &[View] = &[View::Ports, View::Hosts];
+
+impl View {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            View::Ports => "PORTS",
+            View::Hosts => "HOSTS",
+        }
+    }
+
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            View::Ports => "s",
+            View::Hosts => "s",
+        }
+    }
+
+    pub(super) fn index(self) -> usize {
+        VIEWS.iter().position(|v| *v == self).unwrap_or(0)
+    }
+}
+
 /// which panel owns j/k and friends
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Focus {
@@ -168,6 +197,9 @@ pub(super) enum Target {
     HelpRow(usize),
     ContextRow(usize),
     UpdateBanner,
+    ViewTab(usize),
+    ViewChevron,
+    ViewMenuItem(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -300,8 +332,12 @@ pub(super) struct App {
     pub(super) settings_sel: usize,
     /// desktop-notification switch (mirrored to all watchers via Command)
     pub(super) notify: bool,
-    /// ssh config host browser view (replaces the forwards list)
-    pub(super) show_hosts: bool,
+    /// active top-level view (ports dashboard or ssh config host browser)
+    pub(super) view: View,
+    /// open view dropdown: selected index in VIEWS (None = closed)
+    pub(super) view_menu: Option<usize>,
+    /// row/column anchor of the active view tab (dropdown placement)
+    pub(super) view_anchor: (u16, u16),
     /// parsed ~/.ssh/config entries for the browser
     pub(super) ssh_hosts: Vec<crate::sshconfig::HostEntry>,
     /// terminal height at last layout, for mouse-drag resize math
@@ -450,10 +486,41 @@ impl App {
         idx
     }
 
+    pub(super) fn showing_hosts(&self) -> bool {
+        self.view == View::Hosts
+    }
+
+    /// switch top-level views, resetting focus/selection like the old `s` toggle
+    pub(super) fn set_view(&mut self, view: View) {
+        if self.view == view {
+            self.view_menu = None;
+            return;
+        }
+        self.view = view;
+        self.view_menu = None;
+        self.focus = Focus::Forwards;
+        self.log_cursor = None;
+        self.list_state.select(if self.active_list_len() == 0 {
+            None
+        } else {
+            Some(0)
+        });
+    }
+
+    /// toggle between the two views (legacy `s` key)
+    pub(super) fn toggle_view(&mut self) {
+        let next = if self.showing_hosts() {
+            View::Ports
+        } else {
+            View::Hosts
+        };
+        self.set_view(next);
+    }
+
     /// the host most relevant to a host-wide action (`x` disconnect): host
     /// browser selection → host rail → selected forward → filter → only host
     pub(super) fn target_host(&self) -> Option<String> {
-        if self.show_hosts {
+        if self.showing_hosts() {
             if let Some(i) = self.list_state.selected() {
                 if let Some(h) = self.ssh_hosts.get(i) {
                     return Some(h.alias.clone());
@@ -487,7 +554,7 @@ impl App {
 
     /// action context for the focused panel
     pub(super) fn action_context(&self) -> super::actions::Context {
-        if self.show_hosts {
+        if self.showing_hosts() {
             return super::actions::Context::Hosts;
         }
         match self.focus {
@@ -551,7 +618,7 @@ impl App {
 
     /// length of whichever list the main panel is showing
     pub(super) fn active_list_len(&self) -> usize {
-        if self.show_hosts {
+        if self.showing_hosts() {
             self.ssh_hosts.len()
         } else {
             self.visible().len()
@@ -560,7 +627,7 @@ impl App {
 
     /// the forward entry currently selected in the (possibly filtered) list
     pub(super) fn selected_entry(&self) -> Option<&Entry> {
-        if self.show_hosts {
+        if self.showing_hosts() {
             return None;
         }
         let vis = self.visible();
@@ -723,7 +790,7 @@ pub(super) fn handle_event(
                     .then(a.fwd.reverse.cmp(&b.fwd.reverse))
             });
 
-            let n = if app.show_hosts {
+            let n = if app.showing_hosts() {
                 app.ssh_hosts.len()
             } else {
                 app.visible().len()
@@ -907,7 +974,9 @@ pub(super) fn test_app() -> App {
         show_settings: false,
         settings_sel: 0,
         notify: false,
-        show_hosts: false,
+        view: View::Ports,
+        view_menu: None,
+        view_anchor: (0, 0),
         ssh_hosts: Vec::new(),
         term_height: 0,
         term_width: 0,
@@ -1129,7 +1198,7 @@ mod tests {
         app.filter = Some("443".into());
         app.list_state.select(Some(0));
         assert_eq!(app.selected_entry().map(|e| e.host.as_str()), Some("b"));
-        app.show_hosts = true;
+        app.set_view(View::Hosts);
         assert!(app.selected_entry().is_none());
     }
 
