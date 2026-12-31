@@ -5,6 +5,7 @@ mod process;
 mod ssh;
 mod sshconfig;
 mod tui;
+mod update;
 mod watcher;
 
 use std::sync::mpsc::{channel, Sender};
@@ -151,6 +152,21 @@ fn main() {
     let (ev_tx, ev_rx) = channel::<watcher::Event>();
     let mut cmd_txs: Vec<(String, Sender<watcher::Command>)> = Vec::new();
 
+    // update checker/installer: thread spawning stays in main
+    let update_tx = ev_tx.clone();
+    let exe_path = std::env::current_exe().unwrap_or_default();
+    let spawn_update = move |release: Option<update::Release>| {
+        let tx = update_tx.clone();
+        let exe = exe_path.clone();
+        std::thread::spawn(move || match release {
+            Some(r) => update::install_once(r, update::default_fetch(), exe, &tx),
+            None => update::check_once(update::default_fetch(), &tx),
+        });
+    };
+    if cfg.auto_update {
+        spawn_update(None);
+    }
+
     if !headless {
         // bring up the askpass socket BEFORE any watcher spawns ssh, so the
         // SSH_ASKPASS env (set here, read by ssh.rs) is inherited; password /
@@ -241,6 +257,9 @@ fn main() {
         let mut log_file = config::open_log_file();
         loop {
             match ev_rx.recv() {
+                Ok(watcher::Event::Update(status)) => {
+                    println!("[{}] [update] {:?}", tui::fmt_time(), status);
+                }
                 Ok(watcher::Event::Log(host, level, msg)) => {
                     let line = format!("[{}] [{host}] {}: {msg}", tui::fmt_time(), level.label());
                     println!("{line}");
@@ -262,6 +281,7 @@ fn main() {
         ev_rx,
         cmd_txs,
         spawn_host,
+        spawn_update,
     ) {
         eprintln!("wicket: {e}");
         std::process::exit(1);

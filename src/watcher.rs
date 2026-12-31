@@ -181,6 +181,8 @@ pub enum Event {
     Meta(String, u64),
     /// hot config reload: runtime-safe keys that changed (TUI-facing)
     Config(ConfigUpdate),
+    /// self-update status from the update checker thread
+    Update(crate::update::UpdateStatus),
     /// ssh needs a secret (password / key passphrase): host, prompt, reply
     /// channel — send Some(secret) to submit, None to cancel. Emitted by the
     /// askpass bridge thread, not by watchers.
@@ -195,6 +197,7 @@ pub struct ConfigUpdate {
     pub log_level: Option<String>,
     pub notify: Option<bool>,
     pub icons: Option<bool>,
+    pub auto_update: Option<bool>,
     pub askpass_max: Option<u32>,
 }
 
@@ -468,6 +471,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
     // runtime toggle made via the settings panel
     let mut last_notify = Some(settings.notify);
     let mut last_icons = None::<bool>;
+    let mut last_auto_update = None::<bool>;
     let mut last_askpass_max = None::<u32>;
     let mut warned_restart_keys = false;
     let mut lp = Loop {
@@ -693,6 +697,10 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 last_icons = Some(cfg.icons);
                 update.icons = Some(cfg.icons);
             }
+            if last_auto_update != Some(cfg.auto_update) {
+                last_auto_update = Some(cfg.auto_update);
+                update.auto_update = Some(cfg.auto_update);
+            }
             if last_notify != Some(cfg.notify) {
                 last_notify = Some(cfg.notify);
                 settings.notify = cfg.notify;
@@ -723,6 +731,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 || update.log_level.is_some()
                 || update.notify.is_some()
                 || update.icons.is_some()
+                || update.auto_update.is_some()
                 || update.askpass_max.is_some()
             {
                 let _ = tx.send(Event::Config(update));

@@ -40,6 +40,8 @@ pub struct Config {
     pub notify: bool,
     /// render Nerd Font icons for process names (default true; `icons = false` = text)
     pub icons: bool,
+    /// check GitHub releases for a newer version on startup / demand
+    pub auto_update: bool,
     /// glob of ~/.ssh/config Host aliases to also watch at startup
     /// (e.g. "dev-*"); composable with explicit hosts
     pub import: Option<String>,
@@ -66,6 +68,7 @@ impl Default for Config {
             forward_always: Vec::new(),
             notify: false,
             icons: true,
+            auto_update: true,
             import: None,
             askpass_max: None,
         }
@@ -283,6 +286,7 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
             "log_level" => cfg.log_level = Some(value.to_string()),
             "notify" => cfg.notify = matches!(value, "true" | "yes" | "1" | "on"),
             "icons" => cfg.icons = matches!(value, "true" | "yes" | "1" | "on"),
+            "auto_update" => cfg.auto_update = matches!(value, "true" | "yes" | "1" | "on"),
             "import" => cfg.import = Some(value.to_string()),
             "askpass_max" => match value.parse::<u32>() {
                 Ok(n) => cfg.askpass_max = Some(n),
@@ -309,7 +313,7 @@ pub fn load_from_str(text: &str, src: &str) -> Config {
                 Err(msg) => eprintln!("wicket: {}:{}: {msg}, skipping", src, lineno + 1),
             },
             other => eprintln!(
-                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, forward_always, notify, icons, import, askpass_max) — skipping",
+                "wicket: {}:{}: unknown key `{other}` (known: host, hosts, poll, view, log_level, include, exclude, forward_always, notify, icons, auto_update, import, askpass_max) — skipping",
                 src,
                 lineno + 1
             ),
@@ -586,5 +590,13 @@ a.remote = "9090=3000"
         let cfg = load_from_str("icons = false\n", "test");
         assert!(!cfg.icons);
         assert!(cfg.host_dynamic.is_empty());
+    }
+
+    #[test]
+    fn auto_update_defaults_on_and_parses_opt_out() {
+        let cfg = load_from_str("", "test");
+        assert!(cfg.auto_update);
+        let cfg = load_from_str("auto_update = false\n", "test");
+        assert!(!cfg.auto_update);
     }
 }

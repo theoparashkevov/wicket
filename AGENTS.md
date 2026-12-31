@@ -28,6 +28,12 @@ binary, and repo directory are all named `wicket`.
   wrapper script (`install_helper`, written next to the socket) that
   re-execs wicket with the hidden `--askpass` flag — pointing it at the
   binary directly would start a full TUI with the prompt as its host.
+- `src/update.rs` — self-update: pure-Rust HTTP (`ureq` + rustls) checks
+  GitHub releases, verifies the `.sha256` asset with `sha2`, extracts with
+  system `tar`, and replaces the executable with rollback. Thread spawning
+  stays in `main`: `tui::run` receives an `spawn_update` closure used for
+  the startup/manual check and installs; status travels as
+  `Event::Update`. Setting: `auto_update` (default on, settings row).
 - `src/sshconfig.rs` — hand-rolled parser for `~/.ssh/config` (pure file
   reading, no processes): host aliases, HostName/User/Port, and the
   ControlMaster/ControlPath/ControlPersist settings wicket validates.

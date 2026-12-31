@@ -34,6 +34,7 @@ pub fn run(
     rx: Receiver<Event>,
     tx: Vec<(String, Sender<Command>)>,
     mut spawn_host: impl FnMut(String) -> Option<Sender<Command>>,
+    mut spawn_update: impl FnMut(Option<crate::update::Release>),
 ) -> io::Result<()> {
     let mut tx: BTreeMap<String, Sender<Command>> = tx.into_iter().collect();
     enable_raw_mode()?;
@@ -62,6 +63,12 @@ pub fn run(
         regions: Vec::new(),
         hover: None,
         help_sel: 0,
+        auto_update: cfg.auto_update,
+        update_status: None,
+        update_modal: None,
+        update_skipped: crate::update::load_skipped(),
+        pending_install: None,
+        pending_update_check: false,
         context_menu: None,
         show_details: false,
         detail_scroll: 0,
@@ -193,6 +200,14 @@ pub fn run(
                     _ => {}
                 }
             }
+        }
+
+        if app.pending_update_check {
+            app.pending_update_check = false;
+            spawn_update(None);
+        }
+        if let Some(release) = app.pending_install.take() {
+            spawn_update(Some(release));
         }
 
         // heartbeat: uptime counters, flash expiry and spinners still need

@@ -78,6 +78,7 @@ forward_always = [3000] # pinned: forward these ports even when no remote
                         # listener exists yet — you can open localhost:3000
                         # before the dev server starts
 notify = true           # desktop notification on forward add/drop (default off)
+auto_update = true      # check GitHub releases for a newer wicket (default on)
 askpass_max = 3         # password/passphrase popup attempts per host before
                         # auto-cancelling (1-10, default 3)
 ```
@@ -108,6 +109,7 @@ apply without a restart. Changing `host`/`hosts`/`import` still needs one.
 | `a`      | retry a port-conflicted forward on a free local port |
 | `o`      | open selected forward in browser |
 | `m`      | restart master + re-forward|
+| `u`      | check for updates / install when offered |
 | `p`      | pause / resume watching    |
 | `?`      | actions sheet (every action, ordered by context + usage) |
 | `Ctrl-K` | searchable command palette |
@@ -143,6 +145,15 @@ scrollable/clickable; `?` shows the full list.
    user, pid, ppid, executable, cwd, start time, container/cgroup hint and
    full command line, plus each local client's command. Processes owned by
    other users show name/pid only.
+
+## Auto-update
+
+When `auto_update` is on, wicket checks the latest release on
+<https://github.com/theoparashkevov/wicket> at startup (and on `u`). If a
+newer version exists, a modal offers **Update now**, **Later**, or **Skip
+this version**. The archive is verified against its `.sha256` asset before
+the current binary is replaced; on failure the old binary is restored. A
+manual restart runs the new version. Headless mode only logs availability.
 
 ## Headless / systemd
 

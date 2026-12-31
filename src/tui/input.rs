@@ -181,7 +181,8 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
         || app.show_help
         || app.show_log_detail
         || app.show_details
-        || app.context_menu.is_some();
+        || app.context_menu.is_some()
+        || app.update_modal.is_some();
 
     if modal {
         if app.show_details
@@ -216,7 +217,14 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                     return None;
                 }
                 Target::ModalButton(0) => return Some(MouseOutcome::Key(KeyCode::Esc)),
-                Target::ModalButton(2) => return Some(MouseOutcome::Key(KeyCode::Char('c'))),
+                Target::ModalButton(2) => {
+                    let key = if app.update_modal.is_some() {
+                        KeyCode::Char('s')
+                    } else {
+                        KeyCode::Char('c')
+                    };
+                    return Some(MouseOutcome::Key(key));
+                }
                 Target::ModalButton(1) => {
                     let key = if app.confirm_drop.is_some() || app.confirm_stop.is_some() {
                         KeyCode::Char('y')
@@ -302,6 +310,11 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 }
                 Some(Target::LogArea) => {
                     app.focus = Focus::Log;
+                }
+                Some(Target::UpdateBanner) => {
+                    if let Some(crate::update::UpdateStatus::Newer(release)) = &app.update_status {
+                        app.update_modal = Some(release.clone());
+                    }
                 }
                 _ => {}
             }
@@ -423,6 +436,7 @@ fn key_action(app: &App, key: KeyEvent) -> Option<PaletteId> {
         KeyCode::Char('p') => Some(A::PauseHost),
         KeyCode::Char('c') | KeyCode::Char('y') => Some(A::CopyCommand),
         KeyCode::Char('o') => Some(A::OpenBrowser),
+        KeyCode::Char('u') => Some(A::CheckForUpdates),
         KeyCode::Char('I') => Some(A::ToggleIcons),
         KeyCode::Tab | KeyCode::BackTab => Some(A::ToggleFocus),
         KeyCode::Char('/') | KeyCode::Char('f') => Some(if app.focus == Focus::Log {
@@ -456,6 +470,7 @@ pub(super) fn handle_key(
         || app.filter_input.is_some()
         || app.palette.is_some()
         || app.context_menu.is_some()
+        || app.update_modal.is_some()
         || app.show_details
         || app.add_modal.is_some()
         || app.confirm_drop.is_some()
@@ -561,6 +576,29 @@ pub(super) fn handle_key(
                             format!("clipboard: {err}"),
                         )),
                     }
+                }
+            }
+            _ => {}
+        },
+        // update prompt: Esc/Later closes, Enter installs, s skips the version
+        _ if app.update_modal.is_some() => match key.code {
+            KeyCode::Esc => app.update_modal = None,
+            KeyCode::Enter => {
+                if let Some(release) = app.update_modal.as_ref() {
+                    let installing = matches!(
+                        app.update_status,
+                        Some(crate::update::UpdateStatus::Installing(_))
+                    );
+                    if !installing {
+                        app.pending_install = Some(release.clone());
+                    }
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some(release) = app.update_modal.take() {
+                    app.update_skipped = Some(release.tag.clone());
+                    crate::update::save_skipped(&release.tag);
+                    app.flash = Some((format!("skipped {}", release.tag), MUTED, Instant::now()));
                 }
             }
             _ => {}
@@ -942,6 +980,9 @@ pub(super) fn handle_key(
                 }
             }
         }
+        KeyCode::Char('u') => {
+            app.pending_update_check = true;
+        }
         KeyCode::Char('o') => {
             if let Some(e) = app.selected_entry() {
                 let url = format!("http://localhost:{}", e.fwd.local_port());
@@ -1133,6 +1174,7 @@ pub(super) fn execute_palette(
         PaletteId::AddLocal => KeyCode::Char('A'),
         PaletteId::ToggleIcons => KeyCode::Char('I'),
         PaletteId::ToggleFocus => KeyCode::Tab,
+        PaletteId::CheckForUpdates => KeyCode::Char('u'),
         PaletteId::FilterForwards => KeyCode::Char('/'),
         PaletteId::FilterLog => {
             if app.log_visible() {
@@ -1200,6 +1242,19 @@ fn change_setting(app: &mut App, tx: &BTreeMap<String, Sender<Command>>, dir: i8
             };
         }
         2 => {
+            app.auto_update = !app.auto_update;
+            if app.auto_update {
+                app.pending_update_check = true;
+                app.update_skipped = None;
+                crate::update::clear_skipped();
+            }
+            app.flash = Some((
+                format!("auto-update {}", if app.auto_update { "on" } else { "off" }),
+                MUTED,
+                Instant::now(),
+            ));
+        }
+        3 => {
             app.notify = !app.notify;
             for ch in tx.values() {
                 let _ = ch.send(Command::SetNotify(app.notify));
@@ -1767,7 +1822,7 @@ mod tests {
     fn settings_notify_row_broadcasts_to_all_watchers() {
         let mut app = test_app();
         app.show_settings = true;
-        app.settings_sel = 2;
+        app.settings_sel = 3;
         let (tx_a, rx_a) = std::sync::mpsc::channel();
         let (tx_b, rx_b) = std::sync::mpsc::channel();
         let mut map = BTreeMap::new();
@@ -1783,7 +1838,7 @@ mod tests {
     fn settings_pause_all_only_flips_hosts_that_need_it() {
         let mut app = test_app();
         app.show_settings = true;
-        app.settings_sel = 3;
+        app.settings_sel = 4;
         app.masters.insert("a".into(), Health::Up);
         app.masters.insert("b".into(), Health::Up);
         app.paused.insert("a".into(), true); // a already paused, b not
@@ -2256,5 +2311,37 @@ mod tests {
         let form = app.add_modal.expect("add modal opened");
         assert_eq!(form.host, "a");
         assert_eq!(form.kind, FwdKind::Dynamic);
+    }
+
+    #[test]
+    fn u_requests_a_manual_update_check() {
+        let mut app = test_app();
+        key(&mut app, KeyCode::Char('u'));
+        assert!(app.pending_update_check);
+    }
+
+    #[test]
+    fn update_modal_enter_queues_install_and_esc_closes() {
+        let mut app = test_app();
+        let release = crate::update::Release {
+            tag: "v0.4.0".into(),
+            version: crate::update::Version::parse("v0.4.0").unwrap(),
+            asset_name: "wicket-v0.4.0-linux-x86_64.tar.gz".into(),
+            asset_url: "https://github.com/x".into(),
+            checksum_url: "https://github.com/x.sha256".into(),
+        };
+        app.update_modal = Some(release.clone());
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.pending_install.as_ref().map(|r| r.tag.as_str()),
+            Some("v0.4.0")
+        );
+        key(&mut app, KeyCode::Esc);
+        assert!(app.update_modal.is_none());
+        // the install request stays queued for the UI loop to spawn
+        assert_eq!(
+            app.pending_install.as_ref().map(|r| r.tag.as_str()),
+            Some("v0.4.0")
+        );
     }
 }
