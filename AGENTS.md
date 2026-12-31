@@ -156,7 +156,9 @@ watcher thread per host; the TUI routes commands by host).
   hosts → forwards → log · `/` filter · `S` sort · `a` retry a
   conflicted/privileged local port on a free unprivileged port (>=1024) ·
   `m` restart selected host's
-  master · `p` pause selected host · `c`/`y` copy ssh command (or log line
+  master · `p` pause selected host · `x` disconnect the targeted host
+  (host browser selection → host rail → selected forward → filter → only host)
+  · `c`/`y` copy ssh command (or log line
   when the log is focused) · `u` check for updates · `i` toggle inspector
   on narrow terminals · `I` toggle Nerd Font process icons (default on) ·
   right-click opens a context menu on a forward or host.
@@ -176,14 +178,18 @@ watcher thread per host; the TUI routes commands by host).
 - `[`/`]` or dragging the border with the mouse resize the log panel;
   `Esc` resets the panel size and cancels prompts
 - `F2`/`Ctrl-s` opens the settings panel: process icons, log level,
-  auto-update, notifications (broadcast `Command::SetNotify` to all
-  watchers), pause/resume all hosts
+  auto-update, view titles, notifications (broadcast `Command::SetNotify` to
+  all watchers), pause/resume all hosts
 - `s` toggles the `~/.ssh/config` host browser; `Enter` on a host connects
   (spawns a watcher via the closure `main` passes to `tui::run` — thread
   spawning stays in `main`) or, when already watched, disconnects after a
   prompt (`y` also drops the host's forwards, `n` keeps them via
   ControlPersist; the watcher exits on `Command::Stop`). With no host given
   anywhere (args/config), the TUI starts in the browser instead of exiting.
+  Connecting from the browser closes it and jumps to the PORTS view filtered
+  to the new host. `view_titles` (default on) shows a top `PORTS`/`HOSTS`
+  heading plus the focused pane (`hosts · forwards · log`) and the host's
+  `x disconnect` hint.
 
 ## Operational notes
 
@@ -191,8 +197,8 @@ watcher thread per host; the TUI routes commands by host).
   (CLI `--poll` still wins), include/exclude, forward_always, per-host
   bind/map (new forwards only), the `remote` allowlist (delisted pairs
   are cancelled by the desired-set sweep in the tick loop), notify,
-  askpass_max, icons (default on; `icons = false` opts out), auto_update
-  and log level (the TUI-facing ones travel in
+  askpass_max, icons (default on; `icons = false` opts out), auto_update,
+  view_titles and log level (the TUI-facing ones travel in
   `Event::Config(ConfigUpdate)`), plus `host.dynamic` (like `remote`).
   host/hosts/import need a restart. `view` is accepted but ignored.
 - `auto_update` checks GitHub releases at startup and on `u`; the modal

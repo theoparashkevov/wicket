@@ -207,6 +207,7 @@ pub struct ConfigUpdate {
     pub notify: Option<bool>,
     pub icons: Option<bool>,
     pub auto_update: Option<bool>,
+    pub view_titles: Option<bool>,
     pub askpass_max: Option<u32>,
 }
 
@@ -540,6 +541,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
     let mut last_notify = Some(settings.notify);
     let mut last_icons = None::<bool>;
     let mut last_auto_update = None::<bool>;
+    let mut last_view_titles = None::<bool>;
     let mut last_askpass_max = None::<u32>;
     let mut warned_restart_keys = false;
     let mut lp = Loop {
@@ -769,6 +771,10 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 last_auto_update = Some(cfg.auto_update);
                 update.auto_update = Some(cfg.auto_update);
             }
+            if last_view_titles != Some(cfg.view_titles) {
+                last_view_titles = Some(cfg.view_titles);
+                update.view_titles = Some(cfg.view_titles);
+            }
             if last_notify != Some(cfg.notify) {
                 last_notify = Some(cfg.notify);
                 settings.notify = cfg.notify;
@@ -800,6 +806,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 || update.notify.is_some()
                 || update.icons.is_some()
                 || update.auto_update.is_some()
+                || update.view_titles.is_some()
                 || update.askpass_max.is_some()
             {
                 let _ = tx.send(Event::Config(update));
