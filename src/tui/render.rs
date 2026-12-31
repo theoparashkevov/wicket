@@ -7,6 +7,7 @@ use super::app::{
     fmt_total, palette_matches, resize_hover, App, Focus, FwdKind, Region, SortMode, Target,
     ACCENT, MUTED, PALETTE_COMMANDS, VIEWS,
 };
+use crate::explorer::{PortEntry, PortSource};
 use crate::watcher::{Health, Level};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -250,6 +251,8 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
             let panes = [
                 ("hosts", Focus::Hosts),
                 ("forwards", Focus::Forwards),
+                ("local", Focus::Local),
+                ("remote", Focus::Remote),
                 ("log", Focus::Log),
             ];
             for (i, (name, focus)) in panes.iter().enumerate() {
@@ -257,6 +260,9 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                     spans.push(Span::styled(" · ", Style::default().fg(MUTED)));
                 }
                 let active = app.focus == *focus && (*focus != Focus::Hosts || wide);
+                let cursor =
+                    header_area.x + spans.iter().map(|sp| sp.width()).sum::<usize>() as u16;
+                let w = Span::raw(*name).width() as u16;
                 spans.push(Span::styled(
                     *name,
                     if active {
@@ -265,6 +271,10 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                         Style::default().fg(MUTED)
                     },
                 ));
+                app.regions.push(Region {
+                    rect: Rect::new(cursor, row_y, w, 1),
+                    target: Target::Pane(*focus),
+                });
             }
         }
         f.render_widget(
@@ -360,8 +370,10 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         }
     }
 
-    // --- port table / host browser ---
-    if app.showing_hosts() {
+    // --- port table / host browser / port explorers ---
+    if !app.showing_hosts() && matches!(app.focus, Focus::Local | Focus::Remote) {
+        render_explorer_table(f, list_chunk, app);
+    } else if app.showing_hosts() {
         let items: Vec<ListItem> = app
             .ssh_hosts
             .iter()
@@ -649,7 +661,27 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         }
     }
     if let Some(card) = card_chunk {
-        render_detail_card(f, card, app);
+        if matches!(app.focus, Focus::Local | Focus::Remote) {
+            if let Some(entry) = app.selected_port_entry().cloned() {
+                render_port_inspector(f, card, app, &entry);
+            } else {
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        "  no process selected",
+                        Style::default().fg(MUTED),
+                    )))
+                    .block(
+                        Block::default()
+                            .title(" process ")
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(MUTED)),
+                    ),
+                    card,
+                );
+            }
+        } else {
+            render_detail_card(f, card, app);
+        }
     }
     if let Some(act) = actions_chunk {
         render_actions_panel(f, act, app);
@@ -2275,6 +2307,266 @@ fn render_actions_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     });
 }
 
+fn render_explorer_table(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    let vis = app.visible_ports();
+    let selected = app.list_state.selected();
+    let inner_h = area.height.saturating_sub(3) as usize;
+    let offset = if inner_h == 0 {
+        0
+    } else {
+        let cur = app.table_offset.min(vis.len().saturating_sub(1));
+        match selected {
+            Some(sel) if sel >= cur + inner_h => sel + 1 - inner_h,
+            Some(sel) if sel < cur => sel,
+            _ => cur,
+        }
+    };
+    app.table_offset = offset;
+    let rows = app.explorer_rows();
+    let title_host = match app.focus {
+        Focus::Local => "local".to_string(),
+        _ => app
+            .host_filter
+            .clone()
+            .unwrap_or_else(|| "all hosts".into()),
+    };
+    let header = Row::new(vec![
+        Cell::from("  "),
+        Cell::from("APP"),
+        Cell::from("PORT"),
+        Cell::from("USER"),
+        Cell::from("BIND/PROTO"),
+        Cell::from("CMD"),
+    ])
+    .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD));
+    let widths = [
+        Constraint::Length(2),
+        Constraint::Length(16),
+        Constraint::Length(7),
+        Constraint::Length(9),
+        Constraint::Length(13),
+        Constraint::Min(12),
+    ];
+    let mut table_rows: Vec<Row> = Vec::new();
+    let mut click_rows: Vec<(u16, usize)> = Vec::new();
+    let sel_color = Style::default().add_modifier(Modifier::REVERSED);
+    for (r, &i) in vis.iter().enumerate().skip(offset).take(inner_h) {
+        let e = &rows[i];
+        let p = e.primary();
+        let name = p
+            .map(|k| proc_display(app, &k.info))
+            .unwrap_or_else(|| "—".into());
+        let user = p.map(|k| k.details.user.clone()).unwrap_or_default();
+        let cmd = p.map(|k| k.details.argv.clone()).unwrap_or_default();
+        let badge = if e.source == PortSource::Remote {
+            if app.entries.iter().any(|fe| {
+                fe.host == e.host && !fe.fwd.reverse && !fe.fwd.dynamic && fe.fwd.remote == e.port
+            }) {
+                "→"
+            } else if app
+                .entries
+                .iter()
+                .any(|fe| fe.host == e.host && fe.fwd.reverse && fe.fwd.port == e.port)
+            {
+                "R"
+            } else if app
+                .entries
+                .iter()
+                .any(|fe| fe.host == e.host && fe.fwd.dynamic && fe.fwd.port == e.port)
+            {
+                "D"
+            } else {
+                " "
+            }
+        } else {
+            " "
+        };
+        let mark_color = match badge {
+            "→" => Color::Green,
+            "R" => Color::LightBlue,
+            "D" => Color::Magenta,
+            _ => MUTED,
+        };
+        let bind_proto = format!("{} {}", e.bind, e.proto);
+        let row = Row::new(vec![
+            Cell::from(Span::styled(
+                format!("{badge} "),
+                Style::default().fg(mark_color),
+            )),
+            Cell::from(Span::styled(
+                ellipsize(&name, 16),
+                Style::default().fg(if name == "—" { MUTED } else { Color::White }),
+            )),
+            Cell::from(Span::styled(
+                format!(":{}", e.port),
+                Style::default().fg(ACCENT),
+            )),
+            Cell::from(ellipsize(&user, 9)),
+            Cell::from(ellipsize(&bind_proto, 13)),
+            Cell::from(Span::styled(
+                ellipsize(&cmd, 40),
+                Style::default().fg(MUTED),
+            )),
+        ]);
+        let styled = if selected == Some(i) {
+            row.style(sel_color)
+        } else {
+            row
+        };
+        table_rows.push(styled);
+        let y = area.y + 2 + r as u16;
+        if y + 1 < area.y + area.height {
+            click_rows.push((y, i));
+        }
+    }
+    for (y, i) in click_rows {
+        app.regions.push(Region {
+            rect: Rect::new(area.x + 1, y, area.width.saturating_sub(2), 1),
+            target: Target::PortRow(i),
+        });
+    }
+    let mut title = format!(
+        " {} ports · {} ",
+        if app.focus == Focus::Local {
+            "local"
+        } else {
+            "remote"
+        },
+        title_host
+    );
+    if app.explorer_sort != super::app::ExplorerSort::Port {
+        title.push_str(&format!("⇅:{} ", app.explorer_sort.label()));
+    }
+    if let Some(f) = &app.filter {
+        title.push_str(&format!("⌕\"{}\" ", ellipsize(f, 12)));
+    }
+    if app.filter.is_some() || app.explorer_sort != super::app::ExplorerSort::Port {
+        title.push_str("(Esc clear) ");
+    }
+    let table = Table::new(table_rows, widths).header(header).block(
+        Block::default()
+            .title(title)
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(ACCENT)),
+    );
+    let mut tstate = TableState::default().with_selected(selected.map(|s| s - offset));
+    f.render_stateful_widget(table, area, &mut tstate);
+    if vis.is_empty() {
+        let msg = if app.focus == Focus::Local {
+            "  no local listeners found"
+        } else {
+            "  no remote listeners found"
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(msg, Style::default().fg(MUTED))),
+            Rect::new(area.x + 1, area.y + 2, area.width.saturating_sub(2), 1),
+        );
+    }
+}
+
+fn render_port_inspector(f: &mut ratatui::Frame, area: Rect, app: &App, entry: &PortEntry) {
+    let p = entry.primary();
+    let mut lines = vec![
+        section_line("PROCESS"),
+        kv_line(
+            "host",
+            &if entry.source == PortSource::Local {
+                "local machine".to_string()
+            } else {
+                entry.host.clone()
+            },
+            area.width.saturating_sub(4) as usize,
+        ),
+        kv_line(
+            "port",
+            &entry.port.to_string(),
+            area.width.saturating_sub(4) as usize,
+        ),
+    ];
+    if let Some(p) = p {
+        let name = proc_display(app, &p.info);
+        lines.push(kv_line(
+            "process",
+            &format!(
+                "{} pid {}",
+                name,
+                p.info
+                    .pid
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "?".into())
+            ),
+            area.width.saturating_sub(4) as usize,
+        ));
+        let d = &p.details;
+        if !d.user.is_empty() {
+            lines.push(kv_line(
+                "user",
+                &d.user,
+                area.width.saturating_sub(4) as usize,
+            ));
+        }
+        if let Some(ppid) = d.ppid {
+            lines.push(kv_line(
+                "ppid",
+                &ppid.to_string(),
+                area.width.saturating_sub(4) as usize,
+            ));
+        }
+        if !d.exe.is_empty() {
+            lines.push(kv_line(
+                "exe",
+                &d.exe,
+                area.width.saturating_sub(4) as usize,
+            ));
+        }
+        if !d.cwd.is_empty() {
+            lines.push(kv_line(
+                "cwd",
+                &d.cwd,
+                area.width.saturating_sub(4) as usize,
+            ));
+        }
+        if !d.cgroup.is_empty() {
+            lines.push(kv_line(
+                "container",
+                &d.cgroup,
+                area.width.saturating_sub(4) as usize,
+            ));
+        }
+        lines.extend(kv_wrapped(
+            "cmd",
+            &d.argv,
+            area.width.saturating_sub(4) as usize,
+        ));
+        if entry.owners.len() > 1 {
+            lines.push(kv_line(
+                "owners",
+                &format!("+{} more", entry.owners.len() - 1),
+                area.width.saturating_sub(4) as usize,
+            ));
+        }
+    } else {
+        lines.push(kv_line(
+            "process",
+            "not visible to your user",
+            area.width.saturating_sub(4) as usize,
+        ));
+    }
+    if entry.source == PortSource::Remote {
+        lines.push(Line::from(Span::styled(
+            " Enter details · A forward this port",
+            Style::default().fg(MUTED),
+        )));
+    }
+    let para = Paragraph::new(lines).block(
+        Block::default()
+            .title(" process ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(MUTED)),
+    );
+    f.render_widget(para, area);
+}
+
 fn render_detail_card(f: &mut ratatui::Frame, area: ratatui::layout::Rect, app: &App) {
     use ratatui::widgets::Wrap;
 
@@ -3753,5 +4045,41 @@ mod tests {
         form.rport = "3000".into();
         app.add_modal = Some(form);
         screenshot_svg(&mut app, &dir.join("add-forward.svg"), 150, 42);
+    }
+
+    #[test]
+    fn explorer_table_and_inspector_render_local_and_remote() {
+        let mut app = test_app();
+        app.masters.insert("dev-box".into(), Health::Up);
+        app.host_filter = Some("dev-box".into());
+        let entry = crate::explorer::PortEntry {
+            source: crate::explorer::PortSource::Remote,
+            host: "dev-box".into(),
+            port: 3000,
+            proto: "tcp".into(),
+            bind: "127.0.0.1".into(),
+            state: "LISTEN".into(),
+            owners: vec![crate::process::KnownProc {
+                info: crate::process::ProcInfo {
+                    name: "node".into(),
+                    pid: Some(42),
+                },
+                details: crate::process::ProcDetails {
+                    user: "demo".into(),
+                    argv: "node server.js --port 3000".into(),
+                    ..Default::default()
+                },
+            }],
+        };
+        app.port_entries.insert("dev-box".into(), vec![entry]);
+        app.focus = Focus::Remote;
+        app.list_state.select(Some(0));
+        let s = draw(&mut app, 130, 32);
+        assert!(s.contains("remote ports · dev-box"));
+        assert!(s.contains("node"));
+        assert!(s.contains(":3000"));
+        assert!(s.contains("node server.js"));
+        assert!(s.contains("PROCESS"));
+        assert!(s.contains("demo"));
     }
 }

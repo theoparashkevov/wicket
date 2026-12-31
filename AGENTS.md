@@ -28,6 +28,11 @@ binary, and repo directory are all named `wicket`.
   wrapper script (`install_helper`, written next to the socket) that
   re-execs wicket with the hidden `--askpass` flag — pointing it at the
   binary directly would start a full TUI with the prompt as its host.
+- `src/explorer.rs` — local/remote port explorer data: `PortEntry`,
+  `scan_local` (`ss -tlnHp`/`lsof`), `scan_remote(ListenerScan)`, and
+  `search_terms`. Local scanning runs on a thread spawned by `main` and emits
+  `Event::Ports("local", …)` every ~5s; each watcher emits
+  `Event::Ports(host, …)` after its remote listener scan.
 - `src/update.rs` — self-update: pure-Rust HTTP (`ureq` + rustls) checks
   GitHub releases, verifies the `.sha256` asset with `sha2`, extracts with
   system `tar`, and replaces the executable with rollback. Thread spawning
@@ -55,7 +60,9 @@ binary, and repo directory are all named `wicket`.
   math, watcher-`Event` handling), `input.rs` (keyboard/mouse → state +
   `Command`s), `render.rs` (all drawing). The UI is a single dashboard:
   host rail (wide terminals) | port table | inspector + actions panel, with
-  the log below. Render records clickable `Region`s each frame; mouse
+  the log below. The center table has three PORTS-view modes selected via
+  `Focus`: `Forwards` (managed forwards), `Local`, and `Remote` port
+  explorers; `/` filters and `S` cycles `ExplorerSort` in explorer modes. Render records clickable `Region`s each frame; mouse
   handling resolves regions and returns `MouseOutcome`s (an action or a
   key) so clicks go through the same guarded paths as keys.
 - `gh-pages/` — Astro website source for `https://wicket.parashkevov.me`

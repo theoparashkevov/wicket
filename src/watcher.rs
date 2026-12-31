@@ -190,6 +190,8 @@ pub enum Event {
     Meta(String, u64),
     /// hot config reload: runtime-safe keys that changed (TUI-facing)
     Config(ConfigUpdate),
+    /// full listener/process table for the port explorers
+    Ports(String, Vec<crate::explorer::PortEntry>),
     /// self-update status from the update checker thread
     Update(crate::update::UpdateStatus),
     /// ssh needs a secret (password / key passphrase): host, prompt, reply
@@ -868,6 +870,8 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
         // --- settings.poll listeners, diff, act ---
         match ssh.remote_listeners() {
             Some(scan) => {
+                let explorer_ports = crate::explorer::scan_remote(&scan, &host);
+                let _ = tx.send(Event::Ports(host.clone(), explorer_ports));
                 let listeners = scan.listeners;
                 last_poll_error = None;
                 // health is Up only when the settings.poll succeeds; a healthy master
@@ -878,7 +882,7 @@ pub fn run(ssh: Ssh, mut settings: Settings, tx: Sender<Event>, rx: Receiver<Com
                 let mut listener_details: BTreeMap<u16, crate::process::ProcDetails> =
                     BTreeMap::new();
                 for l in &listeners {
-                    if let Some(proc) = &l.proc {
+                    if let Some(proc) = l.first_proc() {
                         if let Some(port) =
                             parse_ports(std::slice::from_ref(&l.addr_port), &[], &[])
                                 .first()

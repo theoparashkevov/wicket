@@ -250,7 +250,14 @@ pub fn local_details(pid: u32) -> ProcDetails {
 pub struct Listener {
     /// `addr:port`, the format the watcher's port parser consumes
     pub addr_port: String,
-    pub proc: Option<ProcInfo>,
+    /// all owner processes reported by `ss -p` (usually one, sometimes more)
+    pub procs: Vec<ProcInfo>,
+}
+
+impl Listener {
+    pub fn first_proc(&self) -> Option<&ProcInfo> {
+        self.procs.first()
+    }
 }
 
 /// port part of an `ss` / `lsof` endpoint (`0.0.0.0:80`, `[::]:80`, `*:80`)
@@ -264,7 +271,7 @@ pub fn endpoint_port(addr: &str) -> Option<u16> {
 pub fn local_listener_owner_from_ss(out: &str, port: u16) -> Option<ProcInfo> {
     parse_ss_listeners(out).into_iter().find_map(|l| {
         (endpoint_port(&l.addr_port) == Some(port))
-            .then_some(l.proc)
+            .then_some(l.first_proc().cloned())
             .flatten()
     })
 }
@@ -494,10 +501,10 @@ pub fn parse_ss_listeners(out: &str) -> Vec<Listener> {
         let Some(local) = cols.next() else { continue };
         let _peer = cols.next();
         let proc_field = after_fields(line, 5);
-        let proc = parse_ss_procs(proc_field).into_iter().next();
+        let procs = parse_ss_procs(proc_field);
         listeners.push(Listener {
             addr_port: local.to_string(),
-            proc,
+            procs,
         });
     }
     listeners
@@ -660,11 +667,11 @@ LISTEN 0 128 127.0.0.1:5432 0.0.0.0:*
         let l = parse_ss_listeners(out);
         assert_eq!(l.len(), 3);
         assert_eq!(l[0].addr_port, "0.0.0.0:3000");
-        assert_eq!(l[0].proc.as_ref().unwrap().name, "node");
+        assert_eq!(l[0].first_proc().unwrap().name, "node");
         assert_eq!(l[1].addr_port, "[::]:8080");
-        assert_eq!(l[1].proc.as_ref().unwrap().name, "python3");
+        assert_eq!(l[1].first_proc().unwrap().name, "python3");
         assert_eq!(l[2].addr_port, "127.0.0.1:5432");
-        assert!(l[2].proc.is_none());
+        assert!(l[2].first_proc().is_none());
     }
 
     #[test]
@@ -711,7 +718,7 @@ curl 200 teo 3u IPv4 0x2 0t0 TCP 127.0.0.1:51001->127.0.0.1:3000 (ESTABLISHED)
         let out = "LISTEN 0 128 127.0.0.1:3000 0.0.0.0:* users:((\"node\",pid=42,fd=20))\n===WICKET-PROCS===\nWICKET_PID 42\nWICKET_USER teo\nWICKET_EXE /usr/bin/node\nWICKET_CWD /home/teo/app\nWICKET_PPID 1\nWICKET_START 123456\nWICKET_CGROUP 0::/system.slice/app.service\nWICKET_CMD node server.js --port 3000\n";
         let scan = parse_listener_scan(out);
         assert_eq!(scan.listeners.len(), 1);
-        assert_eq!(scan.listeners[0].proc.as_ref().unwrap().pid, Some(42));
+        assert_eq!(scan.listeners[0].first_proc().unwrap().pid, Some(42));
         let d = scan.details.get(&42).unwrap();
         assert_eq!(d.user, "teo");
         assert_eq!(d.exe, "/usr/bin/node");

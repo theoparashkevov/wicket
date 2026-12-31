@@ -93,6 +93,11 @@ wicket --host dev-teo --poll 3    # same thing via the flag
   view once the connection is actually up.
 - A port table that shows app/process icons, local port, target, connection
   count, traffic rate and age.
+- Local and Remote port explorers (`local` / `remote` panes): tables of every
+  listening port with its app, PID, user, bind/protocol and command. `/`
+  filters by app/port/pid/user/cmd and `S` sorts by port, app, or pid;
+  selecting a row shows the process in the inspector, and `A` on a remote row
+  opens add-forward prefilled for that host/port.
 - A resizable log, filterable and scrollable, with line-level details.
 - A footer with host health and up to three clickable suggested actions,
   ranked by focus and usage.
@@ -136,6 +141,7 @@ restart. `host`/`hosts`/`import` still need one.
 | `q` | quit (forwards survive via ControlPersist) |
 | `↑`/`↓`/`jk` | select forward / host / log line |
 | `Enter` | port-details modal for the selected forward |
+| `local`/`remote` | switch to the local/remote port explorers (also in `Tab` cycle) |
 | `A` / `R` / `D` | add local / reverse / dynamic SOCKS5 forward |
 | `d` | drop selected forward |
 | `Tab` | cycle focus: hosts → forwards → log |

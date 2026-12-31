@@ -107,6 +107,8 @@ pub fn run(
         view_menu: None,
         view_anchor: (0, 0),
         pending_connect: None,
+        port_entries: BTreeMap::new(),
+        explorer_sort: app::ExplorerSort::Port,
         ssh_hosts: crate::sshconfig::parse(),
         term_height: 0,
         term_width: 0,
