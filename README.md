@@ -27,7 +27,7 @@ the forward disappears.
 - **Every forwarding direction** — local `-L`, reverse `-R`, and dynamic
   `-D` SOCKS5 proxies, with an optional verified self-update.
 
-Docs (coming soon): <https://theoparashkevov.github.io/wicket>
+Docs: <https://theoparashkevov.github.io/wicket/>
 
 ## Install
 
@@ -200,4 +200,4 @@ ControlPersist.
 - [x] Modal dialogs, mouse targeting, usage-ranked action suggestions
 - [x] Rich process details and icons on by default
 - [x] Auto-update check and verified self-install
-- [ ] GitHub Pages documentation site (`docs/` groundwork is in place)
+- [x] GitHub Pages website (`gh-pages/`, deployed via GitHub Actions)

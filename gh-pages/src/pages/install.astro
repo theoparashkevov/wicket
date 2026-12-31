@@ -1,0 +1,41 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+import InstallCard from '../components/InstallCard.astro';
+---
+<BaseLayout title="Install — wicket" description="Install wicket from GitHub releases or from source.">
+  <section class="prose">
+    <h1>Install wicket</h1>
+    <p class="sub">Linux and macOS are supported. The only hard runtime requirement is the OpenSSH client.</p>
+
+    <InstallCard />
+
+    <h2>Installer options</h2>
+    <p>The bundled <code>install.sh</code> verifies the archive against the release's <code>.sha256</code> asset before installing.</p>
+    <pre># install into ~/.local/bin (default)
+sh install.sh
+
+# dry run: download and verify only
+sh install.sh --check
+
+# pin a specific version or prefix
+sh install.sh --tag v0.4.0 --prefix "$HOME/.local/bin"
+
+# install to /usr/local/bin
+sh install.sh --system</pre>
+
+    <h2>Build from source</h2>
+    <pre>cargo install --path .                 # from a checkout
+cargo install --git https://github.com/theoparashkevov/wicket.git
+cargo build --release --offline        # once dependencies are cached</pre>
+
+    <h2>SSH requirements</h2>
+    <p>Each host you watch must be in <code>~/.ssh/config</code> with ControlMaster enabled:</p>
+    <pre>Host dev-teo
+  HostName dev.example.com
+  User teo
+  ControlMaster auto
+  ControlPath ~/.ssh/cm-%r@%h:%p
+  ControlPersist 30m</pre>
+    <p>For listener discovery the remote machine needs <code>ss</code>. Process details come from <code>/proc</code> and are limited to processes your SSH user can inspect — never sudo prompts.</p>
+  </section>
+</BaseLayout>

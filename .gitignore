@@ -1,3 +1,7 @@
 /target
 /.backlog
 /.decisions
+
+/gh-pages/node_modules/
+/gh-pages/dist/
+

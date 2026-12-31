@@ -1,0 +1,39 @@
+---
+import BaseLayout from '../layouts/BaseLayout.astro';
+---
+<BaseLayout title="Configuration — wicket" description="wicket config file reference and hot reload.">
+  <section class="prose">
+    <h1>Configuration</h1>
+    <p class="sub">Lives in <code>$XDG_CONFIG_HOME/wicket/config.toml</code> (fallback <code>~/.config/wicket/config.toml</code>). Changes hot-reload.</p>
+
+    <pre>host = "dev-teo"
+hosts = ["dev-teo", "prod"]
+import = "dev-*"
+poll = 5
+dev-teo.poll = 2
+dev-teo.bind = "0.0.0.0"
+dev-teo.map = "8080=80"
+dev-teo.remote = "9090=3000"
+dev-teo.dynamic = "1080"
+icons = true
+log_level = "info"
+include = [3000, 8080]
+exclude = [5432]
+forward_always = [3000]
+notify = true
+auto_update = true
+askpass_max = 3</pre>
+
+    <h2>Runtime behavior</h2>
+    <ul>
+      <li><strong>Forward always</strong> keeps a local listener up before the remote app starts.</li>
+      <li><strong>include / exclude</strong> filter which discovered ports are forwarded; port <code>22</code> is skipped by default.</li>
+      <li><strong>remote / dynamic</strong> start <code>-R</code> and <code>-D</code> forwards and keep them alive across master restarts.</li>
+      <li><strong>icons</strong> uses Nerd Font glyphs and falls back to plain text; set <code>icons = false</code> on plain fonts.</li>
+      <li><strong>auto_update</strong> checks GitHub releases at startup and on <code>u</code>, offering Update now / Later / Skip.</li>
+    </ul>
+
+    <h2>Hot reload vs restart</h2>
+    <p><code>poll</code>, include/exclude, <code>forward_always</code>, per-host <code>bind</code>/<code>map</code> (new forwards), <code>remote</code>, <code>dynamic</code>, <code>notify</code>, <code>askpass_max</code>, <code>icons</code>, <code>auto_update</code> and <code>log_level</code> apply live. <code>host</code>, <code>hosts</code> and <code>import</code> need a restart.</p>
+  </section>
+</BaseLayout>

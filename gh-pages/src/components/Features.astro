@@ -1,0 +1,18 @@
+---
+const features = [
+  ['OpenSSH all the way down', 'ControlMaster, keys, agent and ~/.ssh/config are inherited unchanged. No libssh2, no crypto reimplementation.'],
+  ['Self-healing', 'The watcher owns the master connection and re-forwards everything after network blips.'],
+  ['Process-aware ports', 'See which process listens on a port — name, pid, user, exe, cwd and full command line — plus local clients.'],
+  ['A real dashboard', 'Host rail, port table, inspector, actions panel, context menus, palette, and usage-ranked suggestions.'],
+  ['Every direction', 'Local -L, reverse -R and dynamic -D SOCKS5 proxies with modals and config allowlists.'],
+  ['Safe updates', 'Checks GitHub releases, verifies the .sha256 before replacing the binary, and restores on failure.'],
+];
+---
+<div class="grid">
+  {features.map(([title, body]) => (
+    <div class="card">
+      <h3>{title}</h3>
+      <p>{body}</p>
+    </div>
+  ))}
+</div>

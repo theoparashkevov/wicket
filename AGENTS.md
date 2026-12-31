@@ -86,6 +86,21 @@ watcher thread per host; the TUI routes commands by host).
   `development`. Releases merge `development` into `main`.
 - Never commit features directly on `main` or `development`.
 
+## CI/CD separation (Forgejo vs GitHub Pages)
+
+- Internal CI and releases run on Forgejo Actions from `.forgejo/workflows/`
+  (`ci.yml`: Rust fmt/test/clippy; `release.yml`: tag releases) and via
+  `scripts/release.sh`. `.forgejo` CI ignores `gh-pages/**` and `docs/**` so
+  website edits never run Rust CI. `docs/assets/` holds README images only.
+- The public website is an Astro static project in `/gh-pages/` (`site` =
+  `https://theoparashkevov.github.io`, `base` = `/wicket`; local link helper
+  uses `import.meta.env.BASE_URL`). It builds and deploys only via GitHub
+  Actions in `.github/workflows/gh-pages.yml` (`.github/` is ignored by
+  Forgejo), uploading `gh-pages/dist` via `upload-pages-artifact` and
+  `deploy-pages`. Pages source on GitHub must be set to **GitHub Actions**;
+  there is no `gh-pages` branch. Commit `package-lock.json`, never
+  `node_modules` or `dist`.
+
 ## Releases
 
 - `scripts/release.sh <version>` (e.g. `0.2.0`) is the release flow:
