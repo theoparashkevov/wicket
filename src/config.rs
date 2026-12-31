@@ -386,6 +386,9 @@ fn parse_string_list(value: &str) -> Result<Vec<String>, String> {
 mod tests {
     use super::{load_from_str, log_path, open_log_file, parse_port_list, parse_string_list};
 
+    /// tests that mutate XDG_STATE_HOME must not race each other
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn askpass_max_parses_defaults_and_clamps() {
         let cfg = load_from_str("askpass_max = 5\n", "test");
@@ -430,6 +433,7 @@ mod tests {
 
     #[test]
     fn log_path_lives_under_xdg_state_home_with_timestamp() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let old = std::env::var("XDG_STATE_HOME").ok();
         std::env::set_var("XDG_STATE_HOME", "/tmp/wicket-test-state");
         let path = log_path();
@@ -453,6 +457,7 @@ mod tests {
 
     #[test]
     fn open_log_file_resumes_todays_session() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let old = std::env::var("XDG_STATE_HOME").ok();
         let dir = std::env::temp_dir().join(format!("wicket-logtest-{}", std::process::id()));
         std::env::set_var("XDG_STATE_HOME", &dir);
