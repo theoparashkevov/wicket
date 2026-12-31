@@ -186,8 +186,10 @@ watcher thread per host; the TUI routes commands by host).
   prompt (`y` also drops the host's forwards, `n` keeps them via
   ControlPersist; the watcher exits on `Command::Stop`). With no host given
   anywhere (args/config), the TUI starts in the browser instead of exiting.
-  Connecting from the browser closes it and jumps to the PORTS view filtered
-  to the new host. `view_titles` (default on) shows a padded header with
+  Connecting from the browser waits for `Event::Master(host, Up)` (so password
+  prompts can be answered) and only then closes the browser and jumps to the
+  PORTS view filtered to the new host; a failed/down master stays in the
+  browser, and cancelling the askpass prompt clears the pending redirect. `view_titles` (default on) shows a padded header with
   clickable `PORTS`/`HOSTS` view tabs (active tab/`▾`/`v` opens the view
   dropdown; inactive tab switches directly) plus the focused pane
   (`hosts · forwards · log`) and the host's `x disconnect` hint. Views come

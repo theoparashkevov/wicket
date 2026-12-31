@@ -103,6 +103,7 @@ pub fn run(
         },
         view_menu: None,
         view_anchor: (0, 0),
+        pending_connect: None,
         ssh_hosts: crate::sshconfig::parse(),
         term_height: 0,
         term_width: 0,

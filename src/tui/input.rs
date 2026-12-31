@@ -527,6 +527,9 @@ pub(super) fn handle_key(
                     }
                     KeyCode::Esc => {
                         let _ = reply.send(None);
+                        if app.pending_connect.as_deref() == Some(host.as_str()) {
+                            app.pending_connect = None;
+                        }
                         app.askpass = app.askpass_queue.pop_front();
                     }
                     KeyCode::Backspace => {
@@ -889,19 +892,12 @@ pub(super) fn handle_key(
                         match spawn_host(alias.clone()) {
                             Some(sender) => {
                                 tx.insert(alias.clone(), sender);
-                                // jump straight to the host's ports dashboard
-                                app.set_view(View::Ports);
-                                app.focus = Focus::Forwards;
-                                app.host_filter = Some(alias.clone());
-                                if let Some(pos) = app.hosts_list().iter().position(|h| *h == alias)
-                                {
-                                    app.hosts_state.select(Some(pos + 1));
-                                }
-                                app.list_state.select(Some(0));
-                                app.log_cursor = None;
+                                // stay in the browser until the connection is
+                                // actually up; then redirect to the ports view
+                                app.pending_connect = Some(alias.clone());
                                 app.flash = Some((
-                                    format!("+ watching {alias}"),
-                                    Color::Green,
+                                    format!("connecting to {alias}…"),
+                                    Color::Yellow,
                                     Instant::now(),
                                 ));
                             }
@@ -2140,10 +2136,27 @@ mod tests {
         assert!(spawned.get());
         assert!(map.contains_key("new"));
         assert!(app.confirm_stop.is_none());
-        // connecting redirects to the new host's ports view
-        assert!(!app.showing_hosts());
+        // wait for the connection to succeed before leaving the browser
+        assert!(app.showing_hosts());
+        assert_eq!(app.pending_connect.as_deref(), Some("new"));
+        // a failed/down master must not switch views
+        super::super::app::handle_event(
+            &mut app,
+            crate::watcher::Event::Master("new".into(), Health::Down),
+            &mut None,
+        );
+        assert!(app.showing_hosts());
+        assert_eq!(app.pending_connect.as_deref(), Some("new"));
+        // once the master is up, redirect to the host's ports view
+        super::super::app::handle_event(
+            &mut app,
+            crate::watcher::Event::Master("new".into(), Health::Up),
+            &mut None,
+        );
+        assert_eq!(app.view, View::Ports);
         assert_eq!(app.host_filter.as_deref(), Some("new"));
         assert_eq!(app.focus, Focus::Forwards);
+        assert!(app.pending_connect.is_none());
     }
 
     #[test]

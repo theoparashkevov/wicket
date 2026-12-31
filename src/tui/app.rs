@@ -338,6 +338,8 @@ pub(super) struct App {
     pub(super) view_menu: Option<usize>,
     /// row/column anchor of the active view tab (dropdown placement)
     pub(super) view_anchor: (u16, u16),
+    /// host initiated from the browser; redirect to PORTS once it connects
+    pub(super) pending_connect: Option<String>,
     /// parsed ~/.ssh/config entries for the browser
     pub(super) ssh_hosts: Vec<crate::sshconfig::HostEntry>,
     /// terminal height at last layout, for mouse-drag resize math
@@ -498,6 +500,7 @@ impl App {
         }
         self.view = view;
         self.view_menu = None;
+        self.pending_connect = None;
         self.focus = Focus::Forwards;
         self.log_cursor = None;
         self.list_state.select(if self.active_list_len() == 0 {
@@ -839,6 +842,21 @@ pub(super) fn handle_event(
                     Instant::now(),
                 ));
             }
+            if health == Health::Up && app.pending_connect.as_deref() == Some(host.as_str()) {
+                app.pending_connect = None;
+                app.set_view(View::Ports);
+                app.focus = Focus::Forwards;
+                app.host_filter = Some(host.clone());
+                if let Some(pos) = app.hosts_list().iter().position(|h| *h == host) {
+                    app.hosts_state.select(Some(pos + 1));
+                }
+                app.list_state.select(Some(0));
+                app.flash = Some((
+                    format!("connected {host} — showing ports"),
+                    Color::Green,
+                    Instant::now(),
+                ));
+            }
         }
         Event::Context(host, inbound, role) => {
             app.contexts.insert(host, (inbound, role));
@@ -977,6 +995,7 @@ pub(super) fn test_app() -> App {
         view: View::Ports,
         view_menu: None,
         view_anchor: (0, 0),
+        pending_connect: None,
         ssh_hosts: Vec::new(),
         term_height: 0,
         term_width: 0,
