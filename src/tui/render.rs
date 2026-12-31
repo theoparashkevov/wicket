@@ -2761,6 +2761,112 @@ mod tests {
     use ratatui::Terminal;
 
     /// render the whole UI at `w`x`h` and return the screen as text
+    fn xml(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    fn color_hex(c: &Color, default: &str) -> String {
+        match c {
+            Color::Reset => default.to_string(),
+            Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+            Color::Indexed(i) => match i {
+                0 => "#000000".into(),
+                15 => "#ffffff".into(),
+                16..=231 => {
+                    let n = i - 16;
+                    let (r, g, b) = (n / 36, (n % 36) / 6, n % 6);
+                    let v = |x: u8| if x == 0 { 0 } else { 55 + x * 40 };
+                    format!("#{:02x}{:02x}{:02x}", v(r), v(g), v(b))
+                }
+                _ => default.to_string(),
+            },
+            _ => default.to_string(),
+        }
+    }
+
+    fn screenshot_svg(app: &mut App, path: &std::path::Path, w: u16, h: u16) {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| ui(f, app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let default_bg = "#070d19".to_string();
+        let default_fg = "#e2e8f0".to_string();
+        let cw = 8.4f32;
+        let ch = 18f32;
+        let width = 4.0 + w as f32 * cw + 6.0;
+        let height = 42.0 + h as f32 * ch + 10.0;
+        let mut out = String::new();
+        out.push_str(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
+"##
+        ));
+        out.push_str(&format!(
+            r##"<rect x="2" y="2" width="{}" height="{}" rx="14" fill="#0f172a" stroke="#1e293b" stroke-width="2"/>
+"##,
+            width - 4.0,
+            height - 4.0
+        ));
+        out.push_str(
+            r##"<circle cx="20" cy="22" r="6" fill="#ff5f57"/>
+"##,
+        );
+        out.push_str(
+            r##"<circle cx="38" cy="22" r="6" fill="#febc2e"/>
+"##,
+        );
+        out.push_str(
+            r##"<circle cx="56" cy="22" r="6" fill="#28c840"/>
+"##,
+        );
+        out.push_str(&format!(
+            r##"<text x="72" y="28" fill="#94a3b8" font-family="ui-monospace, Menlo, monospace" font-size="13">{}</text>
+"##,
+            xml(app.view.label())
+        ));
+        for y in 0..h {
+            for x in 0..w {
+                let cell = &buf[(x, y)];
+                let mut fg = cell.fg;
+                let mut bg = cell.bg;
+                if cell.modifier.contains(Modifier::REVERSED) {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                let sx = 4.0 + x as f32 * cw;
+                let sy = 40.0 + y as f32 * ch;
+                let bgc = color_hex(&bg, &default_bg);
+                if bgc != default_bg {
+                    out.push_str(&format!(
+                        r##"<rect x="{:.1}" y="{:.1}" width="{cw}" height="{ch}" fill="{bgc}"/>
+"##,
+                        sx, sy
+                    ));
+                }
+                let symbol = cell.symbol();
+                if symbol != " " {
+                    let fgc = color_hex(&fg, &default_fg);
+                    let bold = if cell.modifier.contains(Modifier::BOLD) {
+                        r##" font-weight="700""##
+                    } else {
+                        ""
+                    };
+                    out.push_str(&format!(
+                        r##"<text x="{:.1}" y="{:.1}" fill="{fgc}" font-family="ui-monospace, Menlo, monospace" font-size="13"{bold}>{}</text>
+"##,
+                        sx + 0.6,
+                        sy + 13.5,
+                        xml(symbol)
+                    ));
+                }
+            }
+        }
+        out.push_str(
+            "</svg>
+",
+        );
+        std::fs::write(path, out).unwrap();
+    }
+
     fn draw(app: &mut App, w: u16, h: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
         terminal.draw(|f| ui(f, app)).unwrap();
@@ -3550,5 +3656,102 @@ mod tests {
         let s = draw(&mut app, 130, 46);
         assert_eq!(app.actions_area.height, 12);
         assert!(s.contains("page 1/"));
+    }
+
+    #[test]
+    #[ignore = "generates docs/assets/screenshots/*.svg on demand"]
+    fn generate_screenshot_svgs() {
+        let dir = std::path::Path::new("docs/assets/screenshots");
+        std::fs::create_dir_all(dir).unwrap();
+        let hosts = [
+            (
+                "dev-box".to_string(),
+                Health::Up,
+                vec![
+                    (3000u16, "node".to_string(), 4211u32),
+                    (5432, "postgres".into(), 188),
+                    (9000, "uvicorn".into(), 3011),
+                ],
+            ),
+            (
+                "prod-api".to_string(),
+                Health::Up,
+                vec![
+                    (3000u16, "node".into(), 4212u32),
+                    (5432, "postgres".into(), 189),
+                    (9000, "uvicorn".into(), 3012),
+                ],
+            ),
+        ];
+        let mut app = test_app();
+        app.view_titles = true;
+        app.icons = true;
+        for (host, health, ports) in &hosts {
+            app.masters.insert(host.clone(), *health);
+            app.polls.insert(host.clone(), 2);
+            for (port, name, pid) in ports {
+                let mut e = test_entry(host, *port);
+                e.fwd.remote = *port;
+                e.fwd.conns = Some(1);
+                e.fwd.remote_proc = Some(crate::process::ProcInfo {
+                    name: name.clone(),
+                    pid: Some(*pid),
+                });
+                e.fwd.remote_details = Some(crate::process::ProcDetails {
+                    user: "demo".into(),
+                    ppid: Some(1),
+                    exe: format!("/usr/bin/{name}"),
+                    cwd: format!("/srv/{name}"),
+                    argv: format!("{name} --port {port}"),
+                    started: 0,
+                    cgroup: format!("0::/system.slice/{name}.service"),
+                });
+                app.entries.push(e);
+            }
+        }
+        app.entries
+            .sort_by(|a, b| a.host.cmp(&b.host).then(a.fwd.port.cmp(&b.fwd.port)));
+        app.list_state.select(Some(1));
+        screenshot_svg(&mut app, &dir.join("dashboard.svg"), 150, 40);
+
+        // host browser
+        app.set_view(View::Hosts);
+        app.ssh_hosts = vec![
+            crate::sshconfig::HostEntry {
+                alias: "dev-box".into(),
+                hostname: Some("demo.internal".into()),
+                user: Some("demo".into()),
+                port: Some(22),
+                control_master: Some("auto".into()),
+                control_path: Some("/tmp/wicket-screens/control-%r@%h:%p".into()),
+                control_persist: Some("30m".into()),
+            },
+            crate::sshconfig::HostEntry {
+                alias: "prod-api".into(),
+                hostname: Some("api.internal".into()),
+                user: Some("demo".into()),
+                port: Some(22),
+                control_master: Some("auto".into()),
+                control_path: Some("/tmp/wicket-screens/control-%r@%h:%p".into()),
+                control_persist: Some("30m".into()),
+            },
+        ];
+        app.list_state.select(Some(0));
+        screenshot_svg(&mut app, &dir.join("hosts.svg"), 150, 40);
+
+        // port details modal
+        app.set_view(View::Ports);
+        app.list_state.select(Some(1));
+        app.show_details = true;
+        screenshot_svg(&mut app, &dir.join("details.svg"), 150, 42);
+
+        // add-forward modal (local -L)
+        app.show_details = false;
+        let mut form = super::super::app::AddForm::new("dev-box".into(), FwdKind::Local);
+        form.local = "8080".into();
+        form.rhost = "127.0.0.1".into();
+        form.rport = "3000".into();
+        app.add_modal = Some(form);
+        screenshot_svg(&mut app, &dir.join("add-forward.svg"), 150, 42);
     }
 }
