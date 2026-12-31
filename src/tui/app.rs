@@ -2,6 +2,7 @@
 //! and the handler that folds watcher `Event`s into state.
 
 use super::actions::ActionId;
+use crate::update::{Release, UpdateStatus};
 use crate::watcher::{Event, Forward, Health, Level};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
@@ -166,6 +167,7 @@ pub(super) enum Target {
     PaletteRow(usize),
     HelpRow(usize),
     ContextRow(usize),
+    UpdateBanner,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -244,6 +246,18 @@ pub(super) struct App {
     pub(super) hover: Option<Target>,
     /// selected row in the actions sheet (`?`)
     pub(super) help_sel: usize,
+    /// self-update: auto-check toggle (config `auto_update`)
+    pub(super) auto_update: bool,
+    /// last update status reported by the checker thread
+    pub(super) update_status: Option<UpdateStatus>,
+    /// update prompt modal content (None = closed)
+    pub(super) update_modal: Option<Release>,
+    /// version the user skipped this session/run
+    pub(super) update_skipped: Option<String>,
+    /// install request picked up by the UI loop (thread spawn lives in main)
+    pub(super) pending_install: Option<Release>,
+    /// manual update-check request picked up by the UI loop
+    pub(super) pending_update_check: bool,
     /// right-click context menu
     pub(super) context_menu: Option<ContextMenu>,
     /// full port-details modal (Enter on a forward)
@@ -728,9 +742,30 @@ pub(super) fn handle_event(
         Event::Meta(host, secs) => {
             app.polls.insert(host, secs);
         }
+        Event::Update(status) => {
+            let newer = matches!(&status, UpdateStatus::Newer(_));
+            if let UpdateStatus::Newer(release) = &status {
+                if app.update_skipped.as_deref() != Some(release.tag.as_str()) {
+                    app.update_modal = Some(release.clone());
+                }
+            }
+            if matches!(
+                &status,
+                UpdateStatus::Installed(_) | UpdateStatus::Failed(_)
+            ) {
+                app.update_modal = None;
+            }
+            if newer || matches!(&status, UpdateStatus::Checking) {
+                app.flash = None;
+            }
+            app.update_status = Some(status);
+        }
         Event::Config(update) => {
             if let Some(i) = update.icons {
                 app.icons = i;
+            }
+            if let Some(au) = update.auto_update {
+                app.auto_update = au;
             }
             if let Some(l) = update.log_level {
                 if let Some(level) = parse_level(&l) {
@@ -804,6 +839,12 @@ pub(super) fn test_app() -> App {
         regions: Vec::new(),
         hover: None,
         help_sel: 0,
+        auto_update: true,
+        update_status: None,
+        update_modal: None,
+        update_skipped: None,
+        pending_install: None,
+        pending_update_check: false,
         context_menu: None,
         show_details: false,
         detail_scroll: 0,

@@ -25,6 +25,7 @@ pub enum ActionId {
     OpenBrowser,
     ToggleIcons,
     ToggleFocus,
+    CheckForUpdates,
     FilterForwards,
     FilterLog,
     SortNext,
@@ -51,6 +52,7 @@ impl ActionId {
             ActionId::OpenBrowser => "open_browser",
             ActionId::ToggleIcons => "toggle_icons",
             ActionId::ToggleFocus => "toggle_focus",
+            ActionId::CheckForUpdates => "check_updates",
             ActionId::FilterForwards => "filter_forwards",
             ActionId::FilterLog => "filter_log",
             ActionId::SortNext => "sort_next",
@@ -168,6 +170,12 @@ pub const ACTIONS: &[Action] = &[
         name: "switch focus hosts/forwards/log",
         key: "Tab",
         id: ActionId::ToggleFocus,
+        contexts: ANY,
+    },
+    Action {
+        name: "check for updates",
+        key: "u",
+        id: ActionId::CheckForUpdates,
         contexts: ANY,
     },
     Action {

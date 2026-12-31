@@ -686,6 +686,24 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         format!("{:?}", app.log_level).to_lowercase()
     )));
     let mut used: usize = spans.iter().map(|s| s.width()).sum();
+    if let Some(crate::update::UpdateStatus::Newer(release)) = &app.update_status {
+        let banner = format!(" ⬆ v{} available ", release.tag.trim_start_matches('v'));
+        let bw = Span::raw(&banner).width() as u16;
+        if used + bw as usize + 12 < width {
+            spans.push(Span::styled(
+                banner,
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            app.regions.push(Region {
+                rect: Rect::new(used as u16, chunks[2].y, bw, 1),
+                target: Target::UpdateBanner,
+            });
+            used += bw as usize;
+        }
+    }
     let reserve = 11usize;
     let suggestions = app.footer_suggestions();
     for (i, &ai) in suggestions.iter().enumerate() {
@@ -719,6 +737,11 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
 
     if let Some(menu) = app.context_menu.clone() {
         let (area, regs) = render_context_menu(f, &menu);
+        app.modal_area = area;
+        app.regions.extend(regs);
+    }
+    if let Some(release) = app.update_modal.clone() {
+        let (area, regs) = render_update_modal(f, &release, &app.update_status, app.hover);
         app.modal_area = area;
         app.regions.extend(regs);
     }
@@ -1264,6 +1287,131 @@ fn render_confirm_buttons(
         rect: right,
         target: Target::ModalButton(1),
     });
+}
+
+fn render_update_modal(
+    f: &mut ratatui::Frame,
+    release: &crate::update::Release,
+    status: &Option<crate::update::UpdateStatus>,
+    hover: Option<Target>,
+) -> (Rect, Vec<Region>) {
+    use ratatui::widgets::Clear;
+    let area = centered_modal(f, 58, 11);
+    let mut regs = Vec::new();
+    let installing = matches!(status, Some(crate::update::UpdateStatus::Installing(_)));
+    let (title, body_style) = if installing {
+        (" updating ", Color::Yellow)
+    } else {
+        (" update available ", Color::Green)
+    };
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  current ", Style::default().fg(MUTED)),
+            Span::raw(crate::update::current_version().to_string()),
+            Span::styled("  →  ", Style::default().fg(MUTED)),
+            Span::styled("latest  ", Style::default().fg(MUTED)),
+            Span::styled(
+                release.tag.trim_start_matches('v'),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        kv_line(
+            "asset",
+            &release.asset_name,
+            area.width.saturating_sub(4) as usize,
+        ),
+    ];
+    let note_owned;
+    let note = match status {
+        Some(crate::update::UpdateStatus::Installing(rel)) => {
+            note_owned = format!("downloading {} and verifying its checksum", rel.asset_name);
+            note_owned.as_str()
+        }
+        Some(crate::update::UpdateStatus::Latest(v)) => {
+            return render_plain_update_result(
+                f,
+                &format!("you are running the latest version (v{v})"),
+                area,
+            );
+        }
+        Some(crate::update::UpdateStatus::Unavailable(err)) => {
+            return render_plain_update_result(
+                f,
+                &format!("update check unavailable: {err}"),
+                area,
+            );
+        }
+        Some(crate::update::UpdateStatus::Installed(v)) => {
+            return render_plain_update_result(
+                f,
+                &format!("installed v{v} — restart wicket to use it"),
+                area,
+            );
+        }
+        Some(crate::update::UpdateStatus::Failed(err)) => {
+            return render_plain_update_result(f, err, area);
+        }
+        _ => "downloaded archive is verified against its .sha256 asset before install",
+    };
+    lines.push(Line::from(Span::styled(
+        format!("  {note}"),
+        Style::default().fg(body_style),
+    )));
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    let y = area.y + area.height.saturating_sub(2);
+    let buttons: [(&str, Target); 3] = [
+        ("Esc Later", Target::ModalButton(0)),
+        ("Enter Update", Target::ModalButton(1)),
+        ("s Skip", Target::ModalButton(2)),
+    ];
+    let mut spans = vec![Span::raw(" ".repeat(2))];
+    let mut x = area.x + 2;
+    for (label, target) in buttons {
+        let hovered = hover == Some(target);
+        let w = (Span::raw(label).width() + 2) as u16;
+        spans.push(button_spans(label, hovered));
+        spans.push(Span::raw("  "));
+        regs.push(Region {
+            rect: Rect::new(x, y, w, 1),
+            target,
+        });
+        x += w + 2;
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect::new(area.x, y, area.width, 1),
+    );
+    (area, regs)
+}
+
+fn render_plain_update_result(
+    f: &mut ratatui::Frame,
+    message: &str,
+    area: Rect,
+) -> (Rect, Vec<Region>) {
+    use ratatui::widgets::Clear;
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  {message}"),
+            Style::default().fg(ACCENT),
+        )),
+        Line::from(""),
+        Line::from(Span::styled("  Esc closes", Style::default().fg(MUTED))),
+    ];
+    let block = Block::default()
+        .title(" update ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT));
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    (area, Vec::new())
 }
 
 fn render_add_modal(
@@ -1947,7 +2095,7 @@ fn render_askpass(
     f.render_widget(para, area);
 }
 
-pub(super) const SETTINGS_ROWS: usize = 4;
+pub(super) const SETTINGS_ROWS: usize = 5;
 
 fn render_settings(f: &mut ratatui::Frame, app: &App) -> (Rect, Vec<Region>) {
     use ratatui::layout::Alignment;
@@ -1972,6 +2120,10 @@ fn render_settings(f: &mut ratatui::Frame, app: &App) -> (Rect, Vec<Region>) {
             format!("‹ {} ›", if app.icons { "on" } else { "off" }),
         ),
         ("log level", format!("‹ {} ›", app.log_level.label())),
+        (
+            "auto-update",
+            format!("‹ {} ›", if app.auto_update { "on" } else { "off" }),
+        ),
         (
             "notifications",
             format!("‹ {} ›", if app.notify { "on" } else { "off" }),
@@ -2324,6 +2476,7 @@ mod tests {
         assert!(s.contains("settings"));
         assert!(s.contains("‹ off ›"));
         assert!(s.contains("‹ info ›"));
+        assert!(s.contains("auto-update"));
         assert!(s.contains("notifications"));
     }
 
@@ -2737,5 +2890,32 @@ mod tests {
             .regions
             .iter()
             .any(|r| matches!(r.target, Target::ContextRow(0))));
+    }
+
+    #[test]
+    fn update_modal_shows_versions_and_banner() {
+        let mut app = test_app();
+        let release = crate::update::Release {
+            tag: "v0.4.0".into(),
+            version: crate::update::Version::parse("v0.4.0").unwrap(),
+            asset_name: "wicket-v0.4.0-linux-x86_64.tar.gz".into(),
+            asset_url: "https://github.com/theoparashkevov/wicket/releases/download/v0.4.0/wicket-v0.4.0-linux-x86_64.tar.gz".into(),
+            checksum_url: "https://github.com/theoparashkevov/wicket/releases/download/v0.4.0/wicket-v0.4.0-linux-x86_64.tar.gz.sha256".into(),
+        };
+        app.update_modal = Some(release.clone());
+        let s = draw(&mut app, 100, 30);
+        assert!(s.contains("update available"));
+        assert!(s.contains("0.4.0"));
+        assert!(s.contains("Enter Update"));
+        assert!(s.contains("s Skip"));
+        // footer advertises the update and is clickable
+        let mut app = test_app();
+        app.update_status = Some(crate::update::UpdateStatus::Newer(release));
+        let s = draw(&mut app, 140, 30);
+        assert!(s.contains("v0.4.0 available"));
+        assert!(app
+            .regions
+            .iter()
+            .any(|r| matches!(r.target, Target::UpdateBanner)));
     }
 }
