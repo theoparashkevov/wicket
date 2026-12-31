@@ -98,8 +98,9 @@ wicket --host dev-teo --poll 3    # same thing via the flag
 - Local and Remote port explorers (`local` / `remote` panes): tables of every
   listening port with its app, PID, user, bind/protocol and command. `/`
   filters by app/port/pid/user/cmd and `S` sorts by port, app, or pid;
-  selecting a row shows the process in the inspector, and `A` on a remote row
-  opens add-forward prefilled for that host/port.
+  selecting a row shows the process in the inspector; `Enter` or `A` opens
+  add-forward prefilled for that host/port (remote row → `-L`, local row →
+  `-R` to the selected host).
 - A resizable log, filterable and scrollable, with line-level details.
 - A footer with host health and up to three clickable suggested actions,
   ranked by focus and usage.
@@ -142,7 +143,7 @@ restart. `host`/`hosts`/`import` still need one.
 |-----|--------|
 | `q` | quit (forwards survive via ControlPersist) |
 | `↑`/`↓`/`jk` | select forward / host / log line |
-| `Enter` | port-details modal for the selected forward |
+| `Enter` | port-details modal (forwards) / open add-forward for the selected explorer row |
 | `local`/`remote` | switch to the local/remote port explorers (also in `Tab` cycle) |
 | `A` / `R` / `D` | add local / reverse / dynamic SOCKS5 forward (addresses validated live) |
 | `d` | drop selected forward |

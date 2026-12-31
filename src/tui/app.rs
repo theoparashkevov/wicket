@@ -246,6 +246,7 @@ pub(super) enum ContextItem {
     Copy,
     Open,
     Add(FwdKind),
+    ForwardPort,
     Drop,
     Disconnect,
 }
@@ -259,6 +260,7 @@ impl ContextItem {
             ContextItem::Add(FwdKind::Local) => "Add local forward (-L)",
             ContextItem::Add(FwdKind::Dynamic) => "Add SOCKS proxy (-D)",
             ContextItem::Add(FwdKind::Reverse) => "Add reverse forward (-R)",
+            ContextItem::ForwardPort => "Forward this port",
             ContextItem::Drop => "Drop forward",
             ContextItem::Disconnect => "Disconnect host",
         }

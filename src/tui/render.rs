@@ -2567,12 +2567,14 @@ fn render_port_inspector(f: &mut ratatui::Frame, area: Rect, app: &App, entry: &
             area.width.saturating_sub(4) as usize,
         ));
     }
-    if entry.source == PortSource::Remote {
-        lines.push(Line::from(Span::styled(
-            " Enter details · A forward this port",
-            Style::default().fg(MUTED),
-        )));
-    }
+    lines.push(Line::from(Span::styled(
+        if entry.source == PortSource::Remote {
+            " Enter/A forward this port"
+        } else {
+            " Enter/A expose this port on the remote host"
+        },
+        Style::default().fg(MUTED),
+    )));
     let para = Paragraph::new(lines).block(
         Block::default()
             .title(" process ")
@@ -4130,5 +4132,37 @@ mod tests {
         assert_eq!(app.host_label("dev-box"), "dev-box (demo@demo.internal)");
         let s = draw(&mut app, 130, 34);
         assert!(s.contains("dev-box"));
+    }
+
+    #[test]
+    fn inspector_hints_forward_direction_for_explorer_rows() {
+        let mut app = test_app();
+        app.masters.insert("dev-box".into(), Health::Up);
+        app.host_filter = Some("dev-box".into());
+        app.focus = Focus::Remote;
+        app.port_entries.insert(
+            "dev-box".into(),
+            vec![crate::explorer::PortEntry {
+                source: crate::explorer::PortSource::Remote,
+                host: "dev-box".into(),
+                port: 3000,
+                proto: "tcp".into(),
+                bind: "127.0.0.1".into(),
+                state: "LISTEN".into(),
+                owners: vec![crate::process::KnownProc {
+                    info: crate::process::ProcInfo {
+                        name: "node".into(),
+                        pid: Some(42),
+                    },
+                    details: crate::process::ProcDetails {
+                        user: "demo".into(),
+                        ..Default::default()
+                    },
+                }],
+            }],
+        );
+        app.list_state.select(Some(0));
+        let s = draw(&mut app, 130, 32);
+        assert!(s.contains("Enter/A forward this port"));
     }
 }
