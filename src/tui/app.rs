@@ -179,6 +179,12 @@ impl AddForm {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ResizeDrag {
+    Log,
+    Actions,
+}
+
 /// a clickable screen region recorded during render
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Target {
@@ -200,6 +206,8 @@ pub(super) enum Target {
     ViewTab(usize),
     ViewChevron,
     ViewMenuItem(usize),
+    ActionsPrev,
+    ActionsNext,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -301,6 +309,12 @@ pub(super) struct App {
     pub(super) modal_area: Rect,
     /// scroll offset of the side actions panel
     pub(super) actions_scroll: usize,
+    /// user-resized actions panel height; None = responsive default
+    pub(super) actions_height_override: Option<u16>,
+    /// geometry of the actions panel at last render
+    pub(super) actions_area: ratatui::layout::Rect,
+    /// height of the whole right column (inspector + actions) at last render
+    pub(super) right_column_height: u16,
     /// host rail selection: 0 = all hosts, n = hosts[n-1]
     pub(super) hosts_state: ListState,
     /// host rail filter (None = all hosts)
@@ -346,8 +360,8 @@ pub(super) struct App {
     pub(super) term_height: u16,
     /// last known mouse position (column, row), for hover feedback
     pub(super) mouse: Option<(u16, u16)>,
-    /// true while the log-border resize drag is active
-    pub(super) resize_drag: bool,
+    /// which border is being dragged, if any
+    pub(super) resize_drag: Option<ResizeDrag>,
     /// last left-click on a list row (index, when) — double-click drops
     pub(super) last_click: Option<(usize, Instant)>,
     /// main list panel geometry at last render (for mouse hit-testing)
@@ -411,6 +425,58 @@ fn resize_border_row(app: &App) -> Option<u16> {
     Some(log_bottom.saturating_sub(effective_log_height(app)))
 }
 
+/// responsive default actions height for a right column of `right_h` rows
+pub(super) fn default_actions_height(right_h: u16) -> u16 {
+    let max = right_h.saturating_sub(10).max(4).min(right_h.max(4));
+    ((right_h / 4).clamp(4, 14)).min(max).max(4)
+}
+
+pub(super) fn effective_actions_height(app: &App, right_h: u16) -> u16 {
+    let max = right_h.saturating_sub(10).max(4).min(right_h.max(4));
+    app.actions_height_override
+        .unwrap_or_else(|| default_actions_height(right_h))
+        .clamp(4, max)
+}
+
+/// the actions panel's top border row, if it is on screen
+fn actions_border_row(app: &App) -> Option<u16> {
+    (!app.actions_area.is_empty()).then_some(app.actions_area.y)
+}
+
+/// is `row` within the ±1 grab zone of the inspector/actions border?
+pub(super) fn in_actions_resize_grab_zone(app: &App, col: u16, row: u16) -> bool {
+    actions_border_row(app).is_some_and(|r| {
+        row.abs_diff(r) <= 1
+            && col >= app.actions_area.x
+            && col < app.actions_area.x + app.actions_area.width
+    })
+}
+
+/// mouse is hovering the actions border (and not currently dragging)
+pub(super) fn actions_resize_hover(app: &App) -> bool {
+    if app.resize_drag.is_some() {
+        return false;
+    }
+    match app.mouse {
+        Some((col, row)) => in_actions_resize_grab_zone(app, col, row),
+        None => false,
+    }
+}
+
+/// set the actions height so its top border lands on `row`
+pub(super) fn set_actions_height_at(app: &mut App, row: u16) {
+    if app.actions_area.is_empty() {
+        return;
+    }
+    let bottom = app.actions_area.y + app.actions_area.height;
+    let max = app
+        .right_column_height
+        .saturating_sub(10)
+        .max(4)
+        .min(app.right_column_height.max(4));
+    app.actions_height_override = Some(bottom.saturating_sub(row).clamp(4, max));
+}
+
 /// is `row` within the ±1 grab zone of the resize border?
 pub(super) fn in_resize_grab_zone(app: &App, row: u16) -> bool {
     resize_border_row(app).is_some_and(|r| row.abs_diff(r) <= 1)
@@ -418,7 +484,7 @@ pub(super) fn in_resize_grab_zone(app: &App, row: u16) -> bool {
 
 /// mouse is hovering the resize grab zone (and not currently dragging)
 pub(super) fn resize_hover(app: &App) -> bool {
-    if app.resize_drag {
+    if app.resize_drag.is_some() {
         return false;
     }
     match (app.mouse, resize_border_row(app)) {
@@ -976,6 +1042,9 @@ pub(super) fn test_app() -> App {
         detail_scroll: 0,
         modal_area: Rect::default(),
         actions_scroll: 0,
+        actions_height_override: None,
+        actions_area: ratatui::layout::Rect::default(),
+        right_column_height: 0,
         hosts_state: ListState::default(),
         host_filter: None,
         hosts_area: ratatui::layout::Rect::default(),
@@ -1002,7 +1071,7 @@ pub(super) fn test_app() -> App {
         pending: std::collections::BTreeSet::new(),
         pending_master: std::collections::BTreeSet::new(),
         mouse: None,
-        resize_drag: false,
+        resize_drag: None,
         last_click: None,
         list_area: ratatui::layout::Rect::default(),
         log_area: ratatui::layout::Rect::default(),
@@ -1263,10 +1332,10 @@ mod tests {
         app.mouse = Some((200, 15));
         assert!(!resize_hover(&app));
         app.mouse = Some((5, 15));
-        app.resize_drag = true;
+        app.resize_drag = Some(ResizeDrag::Log);
         assert!(!resize_hover(&app));
         // no log panel → no border at all
-        app.resize_drag = false;
+        app.resize_drag = None;
         app.log_area = ratatui::layout::Rect::default();
         assert!(!in_resize_grab_zone(&app, 15));
     }
@@ -1435,5 +1504,28 @@ mod tests {
         assert_eq!(app.log_level, Level::Debug);
         assert!(app.notify);
         assert_eq!(app.askpass_max, 7);
+    }
+
+    #[test]
+    fn actions_height_defaults_scale_and_drag_clamps() {
+        assert_eq!(default_actions_height(12), 4);
+        assert_eq!(default_actions_height(20), 5);
+        assert_eq!(default_actions_height(40), 10);
+        let mut app = test_app();
+        app.right_column_height = 30;
+        app.actions_area = ratatui::layout::Rect::new(80, 0, 42, 8);
+        // top border at row 0, bottom at row 8 -> drag to row - impossible;
+        // move panel to y=10 for realistic math
+        app.actions_area = ratatui::layout::Rect::new(80, 10, 42, 8);
+        set_actions_height_at(&mut app, 8);
+        assert_eq!(app.actions_height_override, Some(10));
+        set_actions_height_at(&mut app, 17);
+        assert_eq!(app.actions_height_override, Some(4)); // min clamp
+        set_actions_height_at(&mut app, 1);
+        assert_eq!(app.actions_height_override, Some(17)); // max leaves inspector >=10
+        app.actions_area = ratatui::layout::Rect::new(80, 17, 42, 4);
+        app.mouse = Some((85, 17));
+        assert!(in_actions_resize_grab_zone(&app, 85, 17));
+        assert!(!in_actions_resize_grab_zone(&app, 10, 17));
     }
 }

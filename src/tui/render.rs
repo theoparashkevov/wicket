@@ -3,8 +3,9 @@
 
 use super::actions::ACTIONS;
 use super::app::{
-    effective_log_height, fmt_bytes, fmt_elapsed, fmt_total, palette_matches, resize_hover, App,
-    Focus, FwdKind, Region, SortMode, Target, ACCENT, MUTED, PALETTE_COMMANDS, VIEWS,
+    actions_resize_hover, effective_actions_height, effective_log_height, fmt_bytes, fmt_elapsed,
+    fmt_total, palette_matches, resize_hover, App, Focus, FwdKind, Region, SortMode, Target,
+    ACCENT, MUTED, PALETTE_COMMANDS, VIEWS,
 };
 use crate::watcher::{Health, Level};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -127,6 +128,8 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let mut table_chunk = chunks[0];
     let mut card_chunk = None;
     let mut actions_chunk = None;
+    app.actions_area = Rect::default();
+    app.right_column_height = chunks[0].height;
     if !app.showing_hosts() {
         if wide {
             let horiz = Layout::default()
@@ -139,12 +142,14 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 .split(chunks[0]);
             hosts_chunk = horiz[0];
             table_chunk = horiz[1];
+            let actions_h = effective_actions_height(app, chunks[0].height);
             let right = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(10), Constraint::Length(4)])
+                .constraints([Constraint::Min(10), Constraint::Length(actions_h)])
                 .split(horiz[2]);
             card_chunk = Some(right[0]);
             actions_chunk = Some(right[1]);
+            app.actions_area = right[1];
         } else if !small && app.inspect_overlay && area.width >= 72 {
             let horiz = Layout::default()
                 .direction(Direction::Horizontal)
@@ -732,7 +737,7 @@ pub(super) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         if let Some(flt) = &app.log_filter {
             title.push_str(&format!("⌕\"{}\" ", ellipsize(flt, 16)));
         }
-        let border_color = if app.resize_drag {
+        let border_color = if app.resize_drag == Some(super::app::ResizeDrag::Log) {
             title.push_str("⇕ resize ");
             Color::Green
         } else if resize_hover(app) {
@@ -2147,14 +2152,15 @@ fn process_cell(app: &App, fwd: &crate::watcher::Forward) -> String {
 fn render_actions_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     let items = app.action_panel();
     let inner_h = area.height.saturating_sub(2) as usize;
-    let max_scroll = items.len().saturating_sub(inner_h);
+    let page_rows = inner_h.max(1);
+    let max_scroll = items.len().saturating_sub(page_rows);
     app.actions_scroll = app.actions_scroll.min(max_scroll);
     let mut lines: Vec<Line> = Vec::new();
     for (r, &ai) in items
         .iter()
         .enumerate()
         .skip(app.actions_scroll)
-        .take(inner_h)
+        .take(page_rows)
     {
         let a = &ACTIONS[ai];
         let hovered = app.hover == Some(Target::ActionEntry(r));
@@ -2190,22 +2196,70 @@ fn render_actions_panel(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         format!(
             " actions {}-{}/{} ",
             app.actions_scroll + 1,
-            (app.actions_scroll + inner_h).min(items.len()),
+            (app.actions_scroll + page_rows).min(items.len()),
             items.len()
         )
     } else {
         " actions ".into()
     };
-    let para = Paragraph::new(lines).block(
-        Block::default()
-            .title(scroll_mark)
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(MUTED)),
-    );
-    f.render_widget(para, area);
+    let border_color = if app.resize_drag == Some(super::app::ResizeDrag::Actions) {
+        Color::Green
+    } else if actions_resize_hover(app) {
+        Color::Yellow
+    } else {
+        MUTED
+    };
+    let mut title = scroll_mark;
+    if app.resize_drag == Some(super::app::ResizeDrag::Actions) {
+        title.push_str("⇕ resize ");
+    } else if actions_resize_hover(app) {
+        title.push_str("⇕ drag ");
+    }
+    let pages = items.len().div_ceil(page_rows).max(1);
+    let page = (app.actions_scroll / page_rows + 1).min(pages);
+    let at_start = app.actions_scroll == 0;
+    let at_end = app.actions_scroll >= max_scroll;
+    let prev_hover = app.hover == Some(Target::ActionsPrev);
+    let next_hover = app.hover == Some(Target::ActionsNext);
+    let style_for = |enabled: bool, hovered: bool| {
+        if !enabled {
+            Style::default().fg(Color::Rgb(52, 64, 84))
+        } else if hovered {
+            Style::default()
+                .fg(Color::Black)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(ACCENT)
+        }
+    };
+    let page_text = format!(" page {page}/{pages} ");
+    let page_w = Span::raw(&page_text).width() as u16;
+    let pager = Line::from(vec![
+        Span::styled(" ▲ prev ", style_for(!at_start, prev_hover)),
+        Span::styled(page_text, Style::default().fg(MUTED)),
+        Span::styled(" next ▼ ", style_for(!at_end, next_hover)),
+    ]);
+    let block = Block::default()
+        .title(title)
+        .title_bottom(pager)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(border_color));
+    f.render_widget(Paragraph::new(lines).block(block), area);
+    let pager_y = area.y + area.height.saturating_sub(1);
+    let prev_x = area.x + 1;
+    let next_x = area.x + 1 + 8 + page_w;
     app.regions.push(Region {
         rect: area,
         target: Target::ActionsArea,
+    });
+    app.regions.push(Region {
+        rect: Rect::new(prev_x, pager_y, 8, 1),
+        target: Target::ActionsPrev,
+    });
+    app.regions.push(Region {
+        rect: Rect::new(next_x, pager_y, 8, 1),
+        target: Target::ActionsNext,
     });
 }
 
@@ -3457,5 +3511,32 @@ mod tests {
             .regions
             .iter()
             .any(|r| matches!(r.target, Target::ViewMenuItem(1))));
+    }
+
+    #[test]
+    fn actions_panel_shows_pager_and_grows_with_height() {
+        let mut app = test_app();
+        app.entries = vec![test_entry("dev-a", 8080)];
+        let short = draw(&mut app, 130, 32);
+        let short_h = app.actions_area.height;
+        let _ = draw(&mut app, 130, 46);
+        let tall_h = app.actions_area.height;
+        assert!(tall_h > short_h, "{tall_h} > {short_h}");
+        assert!(short.contains("page 1/"));
+        assert!(short.contains("▲ prev"));
+        assert!(short.contains("next ▼"));
+        assert!(app
+            .regions
+            .iter()
+            .any(|r| matches!(r.target, Target::ActionsNext)));
+        assert!(app
+            .regions
+            .iter()
+            .any(|r| matches!(r.target, Target::ActionsPrev)));
+        // resizing the panel larger shows more actions and clamps scroll
+        app.actions_height_override = Some(12);
+        let s = draw(&mut app, 130, 46);
+        assert_eq!(app.actions_area.height, 12);
+        assert!(s.contains("page 1/"));
     }
 }

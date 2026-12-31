@@ -3,9 +3,9 @@
 
 use super::actions::ACTIONS;
 use super::app::{
-    effective_log_height, in_resize_grab_zone, palette_matches, set_log_height_at, AddForm, App,
-    ContextItem, ContextMenu, FilterTarget, Focus, FwdKind, PaletteId, Target, MUTED,
-    PALETTE_COMMANDS,
+    effective_log_height, in_actions_resize_grab_zone, in_resize_grab_zone, palette_matches,
+    set_actions_height_at, set_log_height_at, AddForm, App, ContextItem, ContextMenu, FilterTarget,
+    Focus, FwdKind, PaletteId, ResizeDrag, Target, MUTED, PALETTE_COMMANDS,
 };
 use super::render::SETTINGS_ROWS;
 use crate::watcher::{Command, Level};
@@ -169,7 +169,7 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
     app.hover = under;
     app.mouse = Some((m.column, m.row));
     if matches!(m.kind, MouseEventKind::Up(_)) {
-        app.resize_drag = false;
+        app.resize_drag = None;
     }
 
     if app.view_menu.is_some() {
@@ -289,12 +289,23 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
         MouseEventKind::Down(MouseButton::Left)
             if !app.log_area.is_empty() && in_resize_grab_zone(app, m.row) =>
         {
-            app.resize_drag = true;
+            app.resize_drag = Some(ResizeDrag::Log);
             set_log_height_at(app, m.row);
             None
         }
-        MouseEventKind::Drag(_) if app.resize_drag => {
+        MouseEventKind::Down(MouseButton::Left)
+            if in_actions_resize_grab_zone(app, m.column, m.row) =>
+        {
+            app.resize_drag = Some(ResizeDrag::Actions);
+            set_actions_height_at(app, m.row);
+            None
+        }
+        MouseEventKind::Drag(_) if app.resize_drag == Some(ResizeDrag::Log) => {
             set_log_height_at(app, m.row);
+            None
+        }
+        MouseEventKind::Drag(_) if app.resize_drag == Some(ResizeDrag::Actions) => {
+            set_actions_height_at(app, m.row);
             None
         }
         MouseEventKind::Down(MouseButton::Left) => {
@@ -350,6 +361,16 @@ pub(super) fn handle_mouse(app: &mut App, m: MouseEvent) -> Option<MouseOutcome>
                 }
                 Some(Target::ViewChevron) => {
                     app.view_menu = Some(app.view.index());
+                }
+                Some(Target::ActionsPrev) => {
+                    let page = app.actions_area.height.saturating_sub(2).max(1) as usize;
+                    app.actions_scroll = app.actions_scroll.saturating_sub(page);
+                }
+                Some(Target::ActionsNext) => {
+                    let page = app.actions_area.height.saturating_sub(2).max(1) as usize;
+                    let len = app.action_panel().len();
+                    let max_scroll = len.saturating_sub(page);
+                    app.actions_scroll = (app.actions_scroll + page).min(max_scroll);
                 }
                 _ => {}
             }
@@ -942,6 +963,7 @@ pub(super) fn handle_key(
                 app.filter_input = None;
             } else {
                 app.log_height_override = None;
+                app.actions_height_override = None;
                 app.log_cursor = None;
                 app.confirm_drop = None;
                 app.confirm_stop = None;
@@ -2315,13 +2337,13 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         handle_mouse(&mut app, ev(MouseEventKind::Down(MouseButton::Left), 15));
-        assert!(app.resize_drag);
+        assert!(app.resize_drag.is_some());
         assert_eq!(app.log_height_override, Some(7)); // 23-15-1
                                                       // drag follows the cursor even outside the log panel
         handle_mouse(&mut app, ev(MouseEventKind::Drag(MouseButton::Left), 10));
         assert_eq!(app.log_height_override, Some(12));
         handle_mouse(&mut app, ev(MouseEventKind::Up(MouseButton::Left), 10));
-        assert!(!app.resize_drag);
+        assert!(app.resize_drag.is_none());
     }
 
     #[test]
@@ -2543,5 +2565,68 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         assert_eq!(app.view, View::Hosts);
         assert!(app.view_menu.is_none());
+    }
+
+    #[test]
+    fn actions_pager_arrows_and_border_drag() {
+        let mut app = test_app();
+        app.actions_area = ratatui::layout::Rect::new(80, 10, 42, 6);
+        app.right_column_height = 20;
+        let total = app.action_panel().len();
+        assert!(total > 4);
+        app.regions = vec![
+            Region {
+                rect: ratatui::layout::Rect::new(90, 15, 8, 1),
+                target: Target::ActionsNext,
+            },
+            Region {
+                rect: ratatui::layout::Rect::new(81, 15, 8, 1),
+                target: Target::ActionsPrev,
+            },
+        ];
+        let click = |app: &mut App, col, row| {
+            handle_mouse(
+                app,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: col,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+        };
+        click(&mut app, 92, 15);
+        assert_eq!(app.actions_scroll, 4);
+        click(&mut app, 90, 15);
+        assert_eq!(app.actions_scroll, 8.min(total.saturating_sub(4)));
+        click(&mut app, 83, 15);
+        assert_eq!(app.actions_scroll, 4.min(total.saturating_sub(4)));
+
+        // dragging the border above the actions panel resizes it
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 85,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, down);
+        assert_eq!(app.resize_drag, Some(ResizeDrag::Actions));
+        assert_eq!(app.actions_height_override, Some(6));
+        let drag = MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 85,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, drag);
+        assert_eq!(app.actions_height_override, Some(8));
+        let up = MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 85,
+            row: 8,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut app, up);
+        assert!(app.resize_drag.is_none());
     }
 }
